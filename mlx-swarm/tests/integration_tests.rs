@@ -778,3 +778,29 @@ fn single_worker_repairs_fast_compiler_error_on_deep() {
     assert_eq!(deep_calls.load(Ordering::Relaxed), 1);
     let _ = fs::remove_dir_all(repo);
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_patch_ops_reject_symlinks_and_traversal_before_writing() {
+    let root = make_temp_git_repo("patch-paths");
+    let worktree = root.join("tree");
+    fs::create_dir(&worktree).unwrap();
+    fs::write(root.join("outside"), "original").unwrap();
+    std::os::unix::fs::symlink(&root, worktree.join("link")).unwrap();
+    for path in ["link/outside", "../outside"] {
+        let ops = [
+            PatchOp::NewFile {
+                rel_path: "inside".into(),
+                content: "first".into(),
+            },
+            PatchOp::NewFile {
+                rel_path: path.into(),
+                content: "second".into(),
+            },
+        ];
+        assert!(patch::apply_patches_atomic(&worktree, &ops).is_err());
+        assert!(!worktree.join("inside").exists());
+        assert_eq!(fs::read_to_string(root.join("outside")).unwrap(), "original");
+    }
+    let _ = fs::remove_dir_all(root);
+}
