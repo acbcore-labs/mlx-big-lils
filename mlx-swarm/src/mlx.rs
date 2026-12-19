@@ -694,10 +694,10 @@ Repeat the full block for every change. Use only paths from the target files.",
         max_tokens: usize,
     ) -> Result<AuditVerdict, String> {
         let sys = "You are a strict adversarial code auditor. Inspect the git diff against the task and invariants for bugs, race conditions, undefined behavior, regressions, or incomplete fixes.\n\
-                   Output ONLY valid JSON with exact keys:\n\
+                   Output ONLY valid RFC 8259 JSON with exact keys:\n\
                    - \"approved\": boolean (true only if safe to merge)\n\
                    - \"risk_level\": \"low\" | \"medium\" | \"high\"\n\
-                   - \"findings\": array of concise strings (empty if clean)";
+                   - \"findings\": array of concise strings (empty if clean; use single quotes for code snippets, never unescaped double quotes)";
 
         let mut user = format!("Task: {task}\nOracle status: {oracle_summary}\n");
         if !invariants.is_empty() {

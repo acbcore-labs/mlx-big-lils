@@ -8,6 +8,52 @@
   },
   "models": [
     {
+      "id": "mlx-community/gemma-4-12b-it-4bit",
+      "tier": "deep",
+      "status": "cached",
+      "download_gb": 6.74,
+      "peak_metal_gb": 7.1,
+      "thinking_tags": ["<|channel>thought", "<channel|>"],
+      "recommended_edit_mode": "auto",
+      "recommended_thinking": false,
+      "empirical_pilot_24": {
+        "paired_with": "mlx-community/Qwen3.5-2B-MLX-4bit",
+        "combined_verified_solve": "21/24 (87.5%)",
+        "python": "8/8 (100%)",
+        "cpp": "8/8 (100%)",
+        "rust": "5/8 (62.5%)",
+        "unseen_holdout": "5/6 (83.3%)",
+        "unpinned_applies": 0,
+        "notes": "Requires angle-bracket-free ### FILE: multi-file header to avoid <|channel> token collision. Caught subtle 3/4-byte UTF-8 bug as Adversarial Auditor on rs_04."
+      },
+      "roles": ["primary_max_iq_implementer", "architect_planner", "adversarial_auditor"],
+      "pairs_with_fast_tier_total_gb": 8.3
+    },
+    {
+      "id": "mlx-community/Qwen3.5-9B-MLX-4bit",
+      "tier": "deep",
+      "status": "cached",
+      "download_gb": 5.6,
+      "peak_metal_gb": 5.8,
+      "thinking_tags": ["<think>", "</think>"],
+      "recommended_edit_mode": "auto",
+      "recommended_thinking": false,
+      "empirical_pilot_24": {
+        "paired_with": "mlx-community/Qwen3.5-2B-MLX-4bit",
+        "verified_solve": "17/24 (70.8%)",
+        "visible_pass": "19/24",
+        "python": "5/8 (62.5%)",
+        "cpp": "7/8 (87.5%)",
+        "rust": "5/8 (62.5%)",
+        "unseen_holdout": "3/6 (50.0%)",
+        "median_s": 9.2,
+        "fixes_per_min": 2.94,
+        "unpinned_applies": 0
+      },
+      "roles": ["fast_daily_driver_coder", "multi_file_editor", "low_latency_deep_tier"],
+      "pairs_with_fast_tier_total_gb": 7.0
+    },
+    {
       "id": "mlx-community/Qwen3.5-2B-MLX-4bit",
       "tier": "fast",
       "status": "cached",
@@ -18,20 +64,9 @@
       "thinking_tags": ["<think>", "</think>"],
       "recommended_edit_mode": "whole",
       "recommended_thinking": false,
-      "roles": ["fast_tier_implementer_wave1", "macro_reflector", "offline_smoke_test"]
-    },
-    {
-      "id": "mlx-community/bitnet-b1.58-2B-4T-4bit",
-      "tier": "ultra_fast",
-      "status": "cached",
-      "download_gb": 0.72,
-      "peak_metal_gb": 0.75,
-      "measured_tok_s": 90.03,
-      "warm_ttft_s": 1.072,
-      "thinking_tags": [],
-      "recommended_edit_mode": "whole",
-      "recommended_thinking": false,
-      "roles": ["ultra_low_ram_triage", "benchmark_baseline"]
+      "max_recommended_temperature": 0.2,
+      "roles": ["fast_tier_worker0_wave1", "macro_reflector", "offline_smoke_test"],
+      "notes": "Keep at T <= 0.2 on worker-0 only; degenerates into repetition loops at T >= 0.45."
     },
     {
       "id": "mlx-community/gemma-4-e2b-it-4bit",
@@ -47,66 +82,58 @@
       "roles": ["multimodal_edge", "lightweight_fallback_planner"]
     },
     {
-      "id": "mlx-community/Qwen3.5-9B-MLX-4bit",
-      "tier": "deep",
+      "id": "mlx-community/bitnet-b1.58-2B-4T-4bit",
+      "tier": "ultra_fast",
       "status": "cached",
-      "download_gb": 5.6,
-      "peak_metal_gb": 5.8,
-      "thinking_tags": ["<think>", "</think>"],
-      "recommended_edit_mode": "auto",
+      "download_gb": 0.72,
+      "peak_metal_gb": 0.75,
+      "measured_tok_s": 90.03,
+      "warm_ttft_s": 1.072,
+      "thinking_tags": [],
+      "recommended_edit_mode": "whole",
       "recommended_thinking": false,
-      "roles": ["primary_daily_driver_coder", "multi_file_editor", "cpp_rust_python_implementer"],
-      "pairs_with_fast_tier_total_gb": 7.0
-    },
-    {
-      "id": "mlx-community/gemma-4-12b-it-4bit",
-      "tier": "deep",
-      "status": "cached",
-      "download_gb": 6.74,
-      "peak_metal_gb": 7.1,
-      "thinking_tags": ["<|channel>thought", "<channel|>"],
-      "recommended_edit_mode": "auto",
-      "recommended_thinking": false,
-      "roles": ["architect_planner", "adversarial_auditor", "hard_coder"],
-      "pairs_with_fast_tier_total_gb": 8.3
+      "roles": ["ultra_low_ram_triage", "benchmark_baseline"]
     },
     {
       "id": "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
-      "tier": "deep_tight_fit",
+      "tier": "experimental_24gb_plus",
       "status": "cached",
       "download_gb": 13.5,
       "peak_metal_gb": 13.8,
       "thinking_tags": [],
       "recommended_edit_mode": "auto",
       "recommended_thinking": false,
-      "roles": ["solo_heavyweight_escalation", "deep_milestone_specialist"],
-      "notes": "Solo only. Close browsers/Docker, raise wired_limit_mb=13312, and set MLX_PROMPT_CACHE_SIZE=2."
+      "roles": ["experimental_24gb_plus_solo"],
+      "notes": "OOM-killed (SIGKILL / Killed: 9) on first request on 16GB M1 Pro under default macOS wired GPU limit. Recommend 24GB+ Apple Silicon."
     }
   ],
   "recommended_pairings_16gb": {
-    "daily_driver_9b": {
-      "profile": "wifi-9b",
-      "deep_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
-      "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
-      "est_total_metal_gb": 7.0
-    },
-    "max_iq_12b": {
+    "max_iq_12b_default": {
       "profile": "wifi-12b",
       "deep_model": "mlx-community/gemma-4-12b-it-4bit",
       "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
-      "est_total_metal_gb": 8.3
+      "est_total_metal_gb": 8.3,
+      "pilot_24_verified": "21/24 (87.5%)"
     },
-    "solo_moe_24b": {
-      "profile": "wifi-lfm24b",
-      "deep_model": "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
-      "fast_model": null,
-      "est_total_metal_gb": 13.8
+    "daily_driver_9b_fast": {
+      "profile": "wifi-9b",
+      "deep_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
+      "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
+      "est_total_metal_gb": 7.0,
+      "pilot_24_verified": "17/24 (70.8%), 9.2s median"
     },
     "ultra_light_2b": {
       "profile": "single-2b",
       "deep_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
       "fast_model": null,
       "est_total_metal_gb": 1.16
+    },
+    "solo_moe_24b_experimental": {
+      "profile": "wifi-lfm24b",
+      "deep_model": "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
+      "fast_model": null,
+      "est_total_metal_gb": 13.8,
+      "recommended_ram_gb": 24
     }
   }
 }

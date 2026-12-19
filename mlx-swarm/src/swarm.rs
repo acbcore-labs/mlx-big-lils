@@ -1040,8 +1040,10 @@ fn run_worker_wave(
                     break;
                 }
 
+                // Only worker 0 (low temperature) uses the 2B fast tier; higher-temperature
+                // exploratory workers (worker_id > 0) run directly on Deep to prevent 2B loops.
                 let (impl_client, fast) = router.implementer(
-                    use_fast_implementer, fast_attempts, max_repairs, attempt,
+                    use_fast_implementer && worker_id == 0, fast_attempts, max_repairs, attempt,
                 );
                 let tier = if fast { "FAST" } else { "DEEP" };
                 println!("  [{agent_str}] attempt {attempt}/{max_repairs} tier={tier}");
