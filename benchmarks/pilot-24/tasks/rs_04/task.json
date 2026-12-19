@@ -1,0 +1,12 @@
+{
+  "task_id": "rs_04",
+  "language": "rust",
+  "category": "boundary",
+  "holdout": true,
+  "target_files": [
+    "lib.rs"
+  ],
+  "prompt": "Fix `truncate_utf8(s: &str, max_bytes: usize) -> &str` in `lib.rs` so it never panics when `max_bytes` lands inside a multi-byte UTF-8 character.",
+  "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+}

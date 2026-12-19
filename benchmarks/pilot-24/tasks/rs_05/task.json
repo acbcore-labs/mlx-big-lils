@@ -1,0 +1,12 @@
+{
+  "task_id": "rs_05",
+  "language": "rust",
+  "category": "boundary",
+  "holdout": false,
+  "target_files": [
+    "lib.rs"
+  ],
+  "prompt": "Fix `safe_path_join(rel: &str) -> Result<String, &'static str>` in `lib.rs` so it rejects absolute paths, `..` traversal components, and empty paths.",
+  "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+}

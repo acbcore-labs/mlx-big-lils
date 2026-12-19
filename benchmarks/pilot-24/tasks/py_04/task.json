@@ -1,0 +1,12 @@
+{
+  "task_id": "py_04",
+  "language": "python",
+  "category": "boundary",
+  "holdout": true,
+  "target_files": [
+    "window.py"
+  ],
+  "prompt": "Fix `moving_average(values, k)` in `window.py` so it raises ValueError when k <= 0 and returns an empty list when len(values) < k.",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

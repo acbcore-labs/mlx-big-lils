@@ -1,0 +1,12 @@
+{
+  "task_id": "cpp_03",
+  "language": "cpp",
+  "category": "localized",
+  "holdout": false,
+  "target_files": [
+    "clamp.hpp"
+  ],
+  "prompt": "Fix `clamp_val(x, lo, hi)` in `clamp.hpp` so values above `hi` return `hi` and values below `lo` return `lo`.",
+  "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+}

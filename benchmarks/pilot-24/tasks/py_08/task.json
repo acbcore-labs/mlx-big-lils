@@ -1,0 +1,13 @@
+{
+  "task_id": "py_08",
+  "language": "python",
+  "category": "caller",
+  "holdout": true,
+  "target_files": [
+    "validator.py",
+    "pipeline.py"
+  ],
+  "prompt": "Update `validate_record(rec)` in `validator.py` to return `(ok: bool, reason: str)` instead of just `bool`, and update `filter_valid` in `pipeline.py` to unpack it cleanly.",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

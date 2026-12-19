@@ -1,10 +1,12 @@
 use mlx_swarm::blackboard::Blackboard;
 use mlx_swarm::cartographer::{Language, RepoGraph};
-use mlx_swarm::config::{normalize_endpoint, SwarmConfig};
+use mlx_swarm::config::{is_allowed_jev_host, normalize_endpoint, SwarmConfig};
 use mlx_swarm::daemon;
+use mlx_swarm::finalize::AuditOutcome;
 use mlx_swarm::json::JsonValue;
 use mlx_swarm::lsp::HeadlessLsp;
 use mlx_swarm::memory::RepoMemory;
+use mlx_swarm::region::EditMode;
 use mlx_swarm::router::SwarmRouter;
 use mlx_swarm::swarm;
 use mlx_swarm::worktree;
@@ -15,7 +17,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "mlx-swarm v0.3.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
+        "mlx-swarm v0.5.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
          USAGE:\n\
          \x20 mlx-swarm run --task <DESC> [OPTIONS]\n\
          \x20 mlx-swarm plan --task <DESC> [--repo <DIR>] [--file <REL>] [--config <FILE>]\n\
@@ -29,23 +31,27 @@ fn print_usage() {
          \x20 mlx-swarm note --text <LESSON> [--tag <TAG>] [--repo <DIR>]\n\
          \x20 mlx-swarm notes [--repo <DIR>] [--task <QUERY>]\n\
          \x20 mlx-swarm apply --patch <FILE> [--repo <DIR>]\n\
-         \x20 mlx-swarm jev-ping [--config <FILE>]\n\
-         \x20 mlx-swarm doctor [--config <FILE>]\n\n\
+         \x20 mlx-swarm jev-ping [--config <FILE>] [--env-file <PATH>]\n\
+         \x20 mlx-swarm doctor [--config <FILE>] [--env-file <PATH>]\n\n\
          RUN OPTIONS:\n\
          \x20 --repo <DIR>          Target git repository (default: . or $SWARM_REPO)\n\
          \x20 --file <REL>          Focus file relative to repo (repeatable)\n\
          \x20 --task <DESC>         Task description (or $SWARM_TASK)\n\
-         \x20 --oracle <CMD>        Verification command (default: auto-detected)\n\
-         \x20 --workers <N>         Parallel git worktree workers (default: 3)\n\
+         \x20 --oracle <CMD>        Verification command (default: auto-detected; fails if none)\n\
+         \x20 --edit-mode <MODE>    auto | whole | region | patch (default: auto)\n\
+         \x20 --thinking <on|off>   Control worker reasoning tokens (default: off)\n\
+         \x20 --workers <N>         Parallel git worktree workers (default: 3; 1-file escalates 1->3)\n\
          \x20 --quorum <N>          Early-stop once N workers pass oracle (default: 0 = run all)\n\
          \x20 --max-repairs <N>     Max compiler repair turns per worker (default: 3)\n\
          \x20 --deep                Enable Meso milestone decomposition on isolated staging worktree\n\
          \x20 --no-auto-tier        Always use Deep tier (disable Jev/heuristic fast-tier routing)\n\
          \x20 --deep-url <URL>      Deep-tier MLX server (default: 127.0.0.1:8080)\n\
-         \x20 --deep-model <ID>     Deep-tier model ID\n\
+         \x20 --deep-model <ID>     Deep-tier model ID (default: default_model)\n\
          \x20 --fast-url <URL>      Fast-tier MLX server (default: 127.0.0.1:8081)\n\
-         \x20 --fast-model <ID>     Fast-tier model ID\n\
+         \x20 --fast-model <ID>     Fast-tier model ID (default: default_model)\n\
          \x20 --config <FILE>       JSON config file\n\
+         \x20 --env-file <FILE>     Explicit trusted .env file for Jev credentials\n\
+         \x20 --allow-jev-host      Allow non-default Jev API hosts\n\
          \x20 --tdd                 Enable Red-Team Test Engineer stage\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip Architect Planner (requires --file)\n\
@@ -94,10 +100,13 @@ fn main() -> ExitCode {
 
 struct ParsedArgs {
     config_file: Option<PathBuf>,
+    env_file: Option<PathBuf>,
     repo: Option<PathBuf>,
     files: Vec<String>,
     task: Option<String>,
     oracle: Option<String>,
+    edit_mode: Option<EditMode>,
+    thinking: Option<bool>,
     workers: Option<usize>,
     quorum: Option<usize>,
     max_repairs: Option<usize>,
@@ -116,6 +125,7 @@ struct ParsedArgs {
     run_id: Option<String>,
     text: Option<String>,
     tags: Vec<String>,
+    allow_jev_host: bool,
     deep: bool,
     no_auto_tier: bool,
     tdd: bool,
@@ -129,10 +139,13 @@ struct ParsedArgs {
 fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
     let mut p = ParsedArgs {
         config_file: None,
+        env_file: None,
         repo: None,
         files: Vec::new(),
         task: None,
         oracle: None,
+        edit_mode: None,
+        thinking: None,
         workers: None,
         quorum: None,
         max_repairs: None,
@@ -151,6 +164,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         run_id: None,
         text: None,
         tags: Vec::new(),
+        allow_jev_host: false,
         deep: false,
         no_auto_tier: false,
         tdd: false,
@@ -173,10 +187,23 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
 
         match flag {
             "--config" => p.config_file = Some(PathBuf::from(next_val(&mut i, "--config")?)),
+            "--env-file" => p.env_file = Some(PathBuf::from(next_val(&mut i, "--env-file")?)),
             "--repo" => p.repo = Some(PathBuf::from(next_val(&mut i, "--repo")?)),
             "--file" => p.files.push(next_val(&mut i, "--file")?),
             "--task" => p.task = Some(next_val(&mut i, "--task")?),
             "--oracle" => p.oracle = Some(next_val(&mut i, "--oracle")?),
+            "--edit-mode" => {
+                let raw = next_val(&mut i, "--edit-mode")?;
+                p.edit_mode = Some(EditMode::parse(&raw)?);
+            }
+            "--thinking" => {
+                let raw = next_val(&mut i, "--thinking")?;
+                p.thinking = match raw.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    other => return Err(format!("invalid --thinking `{other}` (use on|off)")),
+                };
+            }
             "--workers" => {
                 p.workers = Some(
                     next_val(&mut i, "--workers")?
@@ -238,6 +265,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--run" => p.run_id = Some(next_val(&mut i, "--run")?),
             "--text" => p.text = Some(next_val(&mut i, "--text")?),
             "--tag" => p.tags.push(next_val(&mut i, "--tag")?),
+            "--allow-jev-host" => p.allow_jev_host = true,
             "--deep" => p.deep = true,
             "--no-auto-tier" => p.no_auto_tier = true,
             "--tdd" => p.tdd = true,
@@ -254,15 +282,22 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
 }
 
 fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
-    let mut cfg = SwarmConfig::load(p.config_file.as_deref())?;
+    let mut cfg = SwarmConfig::load_with_env_file(p.config_file.as_deref(), p.env_file.as_deref())?;
     if let Some(ref r) = p.repo {
         cfg.repo_root = r.clone();
     }
     if let Some(ref o) = p.oracle {
         cfg.oracle_cmd = Some(o.clone());
     }
+    if let Some(em) = p.edit_mode {
+        cfg.edit_mode = em;
+    }
+    if let Some(th) = p.thinking {
+        cfg.worker_thinking = Some(th);
+    }
     if let Some(w) = p.workers {
         cfg.workers = w.max(1);
+        cfg.workers_explicit = true;
     }
     if let Some(q) = p.quorum {
         cfg.quorum = q;
@@ -287,6 +322,9 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     }
     if let Some(ref bin) = p.lsp_bin {
         cfg.lsp_bin = Some(bin.clone());
+    }
+    if p.allow_jev_host {
+        cfg.allow_jev_host = true;
     }
     if p.deep {
         cfg.deep_decompose = true;
@@ -336,21 +374,39 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     println!("\n=== SWARM SUMMARY ({}) ===", outcome.run_id);
     println!(
-        "Judge: {} | Winner: {:?} | Confidence: {:.2} | Elapsed: {:.2}s | Jev Cost: ${:.6}",
+        "Solved: {} | Judge: {} | Winner: {:?} | Merge: {:?} | Confidence: {:.2} | Elapsed: {:.2}s | Jev Cost: ${:.6}",
+        if outcome.solved { "YES" } else { "NO" },
         outcome.judge_engine,
         outcome.winner_id,
+        outcome.merge_decision,
         outcome.confidence,
         outcome.elapsed_s,
         outcome.jev_cost_usd
     );
-    if let Some(ref av) = outcome.audit {
-        println!(
-            "Adversarial Auditor: {} (risk={})",
-            if av.approved { "APPROVED" } else { "VETOED" },
-            av.risk_level
-        );
-        for f in &av.findings {
-            println!("  - {f}");
+    match &outcome.audit {
+        AuditOutcome::Approved(av) => {
+            println!("Adversarial Auditor: APPROVED (risk={})", av.risk_level);
+            for f in &av.findings {
+                println!("  - {f}");
+            }
+        }
+        AuditOutcome::Vetoed(av) => {
+            println!("Adversarial Auditor: VETOED (risk={})", av.risk_level);
+            for f in &av.findings {
+                println!("  - {f}");
+            }
+        }
+        AuditOutcome::Unavailable(reason) => {
+            println!("Adversarial Auditor: UNAVAILABLE (fail-closed: {reason})");
+        }
+        AuditOutcome::Disabled => {
+            println!("Adversarial Auditor: DISABLED");
+        }
+    }
+    if !outcome.pin_violations.is_empty() {
+        println!("Mechanical Pin Violations:");
+        for v in &outcome.pin_violations {
+            println!("  - {v}");
         }
     }
     if let Some(ref pf) = outcome.patch_file {
@@ -366,6 +422,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 c.id, c.temperature, c.attempts, c.oracle_summary
             );
         }
+    }
+
+    // F16: Return non-zero exit status whenever no verified, approved solution was produced
+    if !outcome.solved {
+        return Err(format!(
+            "swarm run {} did not produce an approved verified patch (audit={}, pins={})",
+            outcome.run_id,
+            outcome.audit.label(),
+            outcome.pin_violations.len()
+        ));
     }
     Ok(())
 }
@@ -581,8 +647,9 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
 fn cmd_jev_ping(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
+    cfg.validate_jev_host()?;
     let jev = mlx_swarm::decision::JevClient::from_config(&cfg)
-        .ok_or("Jev is not configured (set JEV_API_KEY and JEV_API_URL in .env or env)")?;
+        .ok_or("Jev is not configured (set JEV_API_KEY and JEV_API_URL in trusted .env or env)")?;
     let t0 = std::time::Instant::now();
     let (model, prob, cost) = jev.ping()?;
     println!(
@@ -596,29 +663,39 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
     let router = SwarmRouter::from_config(&cfg);
-    println!("mlx-swarm doctor:");
+    println!("mlx-swarm v0.5.0 doctor:");
     println!(
-        "  Deep MLX ({}) : {}",
+        "  Deep MLX ({}) : {} (request_model={})",
         router.deep.base_url,
-        if router.deep.is_healthy() { "ONLINE" } else { "OFFLINE" }
+        if router.deep.is_healthy() { "ONLINE" } else { "OFFLINE" },
+        cfg.deep_model
     );
     println!(
-        "  Fast MLX ({}) : {}",
+        "  Fast MLX ({}) : {} (request_model={})",
         cfg.fast_url,
-        if router.fast_available { "ONLINE (dedicated 2-tier)" } else { "OFFLINE (falls back to Deep)" }
+        if router.fast_available { "ONLINE (dedicated 2-tier)" } else { "OFFLINE (falls back to Deep)" },
+        cfg.fast_model
     );
     println!(
         "  Jev 1.16 Judge : {}",
         if cfg.offline_only {
             "DISABLED (--offline)".to_string()
         } else if cfg.jev_api_key.is_some() && cfg.jev_api_url.is_some() {
+            let url = cfg.jev_api_url.as_deref().unwrap_or("");
+            let host_status = if cfg.allow_jev_host || is_allowed_jev_host(url) {
+                "allowlisted"
+            } else {
+                "BLOCKED (non-allowlisted host)"
+            };
             format!(
-                "CONFIGURED (model={} | endpoint={})",
+                "CONFIGURED (model={} | endpoint={} | host={} | source={})",
                 cfg.jev_model,
-                cfg.jev_api_url.as_deref().unwrap_or("")
+                url,
+                host_status,
+                cfg.jev_credential_source.as_deref().unwrap_or("unknown")
             )
         } else {
-            "OFFLINE FALLBACK (set JEV_API_KEY + JEV_API_URL in .env)".to_string()
+            "OFFLINE FALLBACK (set JEV_API_KEY + JEV_API_URL in tool-home .env or --env-file)".to_string()
         }
     );
     Ok(())

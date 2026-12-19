@@ -1,0 +1,12 @@
+{
+  "task_id": "py_01",
+  "language": "python",
+  "category": "localized",
+  "holdout": false,
+  "target_files": [
+    "math_utils.py"
+  ],
+  "prompt": "Fix `sum_to_n(n)` in `math_utils.py` so it returns the inclusive sum 1 + 2 + ... + n (and 0 for n <= 0).",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

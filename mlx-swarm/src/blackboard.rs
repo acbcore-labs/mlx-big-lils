@@ -25,6 +25,8 @@ pub struct RunSummaryRecord {
     pub winner_id: Option<usize>,
     pub confidence: f64,
     pub auditor_approved: Option<bool>,
+    pub auditor_status: String,
+    pub solved: bool,
     pub passed_workers: usize,
     pub total_workers: usize,
     pub total_repair_turns: usize,
@@ -67,6 +69,8 @@ CREATE TABLE IF NOT EXISTS runs (
     winner_id INTEGER,
     confidence REAL,
     auditor_approved INTEGER,
+    auditor_status TEXT NOT NULL DEFAULT 'disabled',
+    solved INTEGER NOT NULL DEFAULT 0,
     passed_workers INTEGER NOT NULL DEFAULT 0,
     total_workers INTEGER NOT NULL DEFAULT 0,
     total_repair_turns INTEGER NOT NULL DEFAULT 0,
@@ -95,7 +99,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail TEXT
 );
 "#;
-        self.exec_sql(sql)
+        self.exec_sql(sql)?;
+        // Forward-compatible migration for existing v0.3.0 DBs
+        let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN auditor_status TEXT NOT NULL DEFAULT 'disabled';");
+        let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN solved INTEGER NOT NULL DEFAULT 0;");
+        Ok(())
     }
 
     pub fn log_event(
@@ -121,7 +129,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
             sql_escape(status),
             sql_escape(&truncated_detail),
         );
-        let _ = self.exec_sql(&sql);
+        if let Err(e) = self.exec_sql(&sql) {
+            eprintln!("[blackboard] warning: failed writing event ({stage}/{status}): {e}");
+        }
     }
 
     /// Records an attributable, auditable agent action (identity + action + resource + outcome).
@@ -150,7 +160,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
             sql_escape(status),
             sql_escape(&clipped),
         );
-        let _ = self.exec_sql(&sql);
+        if let Err(e) = self.exec_sql(&sql) {
+            eprintln!("[blackboard] warning: failed writing audit_log ({agent_id}/{action}): {e}");
+        }
     }
 
     pub fn record_run(&self, rec: &RunSummaryRecord) -> Result<(), String> {
@@ -172,9 +184,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
         let sql = format!(
             "INSERT OR REPLACE INTO runs (\
              run_id, created_at, task, deep_model, fast_model, judge_engine, winner_id, \
-             confidence, auditor_approved, passed_workers, total_workers, total_repair_turns, \
-             elapsed_s, jev_cost_usd, applied, patch_file\
-             ) VALUES ('{}', {}, '{}', '{}', '{}', '{}', {}, {:.4}, {}, {}, {}, {}, {:.3}, {:.6}, {}, {});",
+             confidence, auditor_approved, auditor_status, solved, passed_workers, total_workers, \
+             total_repair_turns, elapsed_s, jev_cost_usd, applied, patch_file\
+             ) VALUES ('{}', {}, '{}', '{}', '{}', '{}', {}, {:.4}, {}, '{}', {}, {}, {}, {}, {:.3}, {:.6}, {}, {});",
             sql_escape(&rec.run_id),
             ts,
             sql_escape(&rec.task),
@@ -184,6 +196,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
             winner_sql,
             rec.confidence,
             audit_sql,
+            sql_escape(&rec.auditor_status),
+            if rec.solved { 1 } else { 0 },
             rec.passed_workers,
             rec.total_workers,
             rec.total_repair_turns,
@@ -203,6 +217,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
             ("fast_model", JsonValue::from(rec.fast_model.as_str())),
             ("judge_engine", JsonValue::from(rec.judge_engine.as_str())),
             ("confidence", JsonValue::from(rec.confidence)),
+            ("auditor_status", JsonValue::from(rec.auditor_status.as_str())),
+            ("solved", JsonValue::from(rec.solved)),
             ("passed_workers", JsonValue::from(rec.passed_workers)),
             ("total_workers", JsonValue::from(rec.total_workers)),
             ("total_repair_turns", JsonValue::from(rec.total_repair_turns)),
@@ -234,20 +250,21 @@ CREATE TABLE IF NOT EXISTS audit_log (
         let sql = format!(
             ".headers on\n.mode column\n\
              SELECT substr(run_id,1,12) AS run, deep_model, passed_workers || '/' || total_workers AS pass, \
+             auditor_status AS audit, CASE WHEN solved=1 THEN 'yes' ELSE 'no' END AS solved, \
              total_repair_turns AS turns, round(elapsed_s,1) AS sec, round(jev_cost_usd,5) AS jev_usd, \
-             CASE WHEN applied=1 THEN 'yes' ELSE 'no' END AS applied, substr(task,1,42) AS task \
+             CASE WHEN applied=1 THEN 'yes' ELSE 'no' END AS applied, substr(task,1,38) AS task \
              FROM runs ORDER BY created_at DESC LIMIT {limit};"
         );
         self.query_sql(&sql)
     }
 
-    /// Empirical head-to-head model comparison table (pass rate, avg repairs, speed, Jev cost per pass).
+    /// Empirical head-to-head model comparison table (F16: only counts verified + audit-approved solves).
     pub fn model_stats(&self) -> Result<String, String> {
         let sql = ".headers on\n.mode column\n\
             SELECT deep_model AS model, \
                    COUNT(*) AS runs, \
-                   SUM(CASE WHEN winner_id IS NOT NULL THEN 1 ELSE 0 END) AS solved, \
-                   round(100.0 * SUM(CASE WHEN winner_id IS NOT NULL THEN 1 ELSE 0 END) / COUNT(*), 1) AS solve_pct, \
+                   SUM(CASE WHEN solved = 1 THEN 1 ELSE 0 END) AS solved, \
+                   round(100.0 * SUM(CASE WHEN solved = 1 THEN 1 ELSE 0 END) / COUNT(*), 1) AS solve_pct, \
                    round(AVG(total_repair_turns), 2) AS avg_turns, \
                    round(AVG(elapsed_s), 2) AS avg_sec, \
                    round(SUM(jev_cost_usd), 5) AS total_jev_usd \

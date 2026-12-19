@@ -1,0 +1,12 @@
+{
+  "task_id": "rs_06",
+  "language": "rust",
+  "category": "boundary",
+  "holdout": false,
+  "target_files": [
+    "lib.rs"
+  ],
+  "prompt": "Fix `median_sorted(xs: &[i32]) -> Option<f64>` in `lib.rs` so empty slices return `None` and even-length slices return the average of the two middle elements.",
+  "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+}

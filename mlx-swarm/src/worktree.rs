@@ -1,6 +1,8 @@
-//! Isolated `git worktree` sandbox manager with RAII Drop cleanup.
-//! Guarantees temporary worktrees are pruned even on panic or early error.
+//! Isolated `git worktree` sandbox manager with RAII Drop cleanup,
+//! dirty-working-tree snapshotting via temporary `GIT_INDEX_FILE` (F2),
+//! and touched-path-only diff generation (F5).
 
+use crate::finalize;
 use crate::patch::{self, PatchOp};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,14 +12,135 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone)]
+pub struct TreeSnapshot {
+    pub commit_hash: String,
+    pub tree_hash: String,
+    pub is_dirty: bool,
+}
+
+/// Captures the exact current working tree (tracked edits + untracked source files, excluding `.mlx-swarm/`)
+/// into a detached git commit object using a temporary `GIT_INDEX_FILE` without touching the user's real index (F2).
+pub fn snapshot_working_tree(repo_root: &Path) -> Result<TreeSnapshot, String> {
+    let head_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
+    if !head_out.status.success() {
+        return Err(format!(
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&head_out.stderr).trim()
+        ));
+    }
+    let head_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let head_tree_out = Command::new("git")
+        .args(["rev-parse", "HEAD^{tree}"])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD^{{tree}} failed: {e}"))?;
+    let head_tree = String::from_utf8_lossy(&head_tree_out.stdout)
+        .trim()
+        .to_string();
+
+    let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_index = std::env::temp_dir().join(format!(
+        "mlx-swarm-idx-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_index);
+
+    let read_res = Command::new("git")
+        .args(["read-tree", "HEAD"])
+        .current_dir(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .output();
+    if !read_res.as_ref().is_ok_and(|o| o.status.success()) {
+        let _ = fs::remove_file(&tmp_index);
+        return Ok(TreeSnapshot {
+            commit_hash: head_commit,
+            tree_hash: head_tree,
+            is_dirty: false,
+        });
+    }
+
+    let _ = Command::new("git")
+        .args(["add", "-A", "--", ".", ":!.mlx-swarm"])
+        .current_dir(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .output();
+
+    let tree_out = Command::new("git")
+        .args(["write-tree"])
+        .current_dir(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .output();
+    let _ = fs::remove_file(&tmp_index);
+
+    let tree_out = tree_out.map_err(|e| format!("git write-tree failed: {e}"))?;
+    if !tree_out.status.success() {
+        return Err(format!(
+            "git write-tree failed: {}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        ));
+    }
+    let tree_hash = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    if tree_hash == head_tree {
+        return Ok(TreeSnapshot {
+            commit_hash: head_commit,
+            tree_hash,
+            is_dirty: false,
+        });
+    }
+
+    let commit_out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=mlx-swarm",
+            "-c",
+            "user.email=swarm@local",
+            "commit-tree",
+            &tree_hash,
+            "-p",
+            &head_commit,
+            "-m",
+            "mlx-swarm dirty working-tree snapshot",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git commit-tree failed: {e}"))?;
+    if !commit_out.status.success() {
+        return Err(format!(
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr).trim()
+        ));
+    }
+    let commit_hash = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string();
+
+    Ok(TreeSnapshot {
+        commit_hash,
+        tree_hash,
+        is_dirty: true,
+    })
+}
+
 pub struct WorktreeSandbox {
     repo_root: PathBuf,
     worktree_dir: PathBuf,
+    base_ref: String,
     cleaned: bool,
 }
 
 impl WorktreeSandbox {
     pub fn create(repo_root: &Path, label: &str) -> Result<Self, String> {
+        Self::create_at_ref(repo_root, label, "HEAD")
+    }
+
+    pub fn create_at_ref(repo_root: &Path, label: &str, git_ref: &str) -> Result<Self, String> {
         let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -32,7 +155,7 @@ impl WorktreeSandbox {
                 "add",
                 "--detach",
                 dir.to_str().ok_or("invalid temp path")?,
-                "HEAD",
+                git_ref,
             ])
             .current_dir(repo_root)
             .output()
@@ -46,6 +169,7 @@ impl WorktreeSandbox {
         Ok(Self {
             repo_root: repo_root.to_path_buf(),
             worktree_dir: dir,
+            base_ref: git_ref.to_string(),
             cleaned: false,
         })
     }
@@ -64,11 +188,10 @@ impl WorktreeSandbox {
         patch::apply_patches_atomic(&self.worktree_dir, ops)
     }
 
-    /// Resets worktree back to clean HEAD (used before applying a fresh candidate patch
-    /// when a previous repair attempt left partial state).
+    /// Resets worktree back to its clean base commit (used before each fresh repair attempt).
     pub fn reset_hard(&self) -> Result<(), String> {
         let out = Command::new("git")
-            .args(["reset", "--hard", "HEAD"])
+            .args(["reset", "--hard", &self.base_ref])
             .current_dir(&self.worktree_dir)
             .output()
             .map_err(|e| format!("git reset failed: {e}"))?;
@@ -85,16 +208,37 @@ impl WorktreeSandbox {
         Ok(())
     }
 
-    /// Returns unified diff including any newly created untracked files (staged with `-N`).
-    pub fn diff(&self) -> Result<String, String> {
-        // Mark untracked files with intent-to-add so `git diff` captures new test/source files too
-        let _ = Command::new("git")
-            .args(["add", "-N", "."])
-            .current_dir(&self.worktree_dir)
-            .output();
+    /// Returns unified diff strictly scoped to `touched` paths (F5).
+    /// Build artifacts like `__pycache__/*.pyc`, `target/`, or `build/` are never swept into the patch.
+    pub fn diff_paths(&self, touched: &[String]) -> Result<String, String> {
+        if touched.is_empty() {
+            return Ok(String::new());
+        }
+        let mut add_cmd = Command::new("git");
+        add_cmd.args(["add", "-N", "--"]).current_dir(&self.worktree_dir);
+        for p in touched {
+            add_cmd.arg(p);
+        }
+        let _ = add_cmd.output();
 
+        let mut diff_cmd = Command::new("git");
+        diff_cmd
+            .args(["diff", &self.base_ref, "--"])
+            .current_dir(&self.worktree_dir);
+        for p in touched {
+            diff_cmd.arg(p);
+        }
+        let out = diff_cmd
+            .output()
+            .map_err(|e| format!("git diff failed: {e}"))?;
+
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// Returns unified diff of tracked files only (never runs `git add -N .`).
+    pub fn diff(&self) -> Result<String, String> {
         let out = Command::new("git")
-            .args(["diff", "HEAD"])
+            .args(["diff", &self.base_ref])
             .current_dir(&self.worktree_dir)
             .output()
             .map_err(|e| format!("git diff failed: {e}"))?;
@@ -133,13 +277,36 @@ impl Drop for WorktreeSandbox {
     }
 }
 
+/// Strips optional `# mlx-swarm-base-tree: <hash>` header before handing diff to `git apply`.
+fn strip_pin_header(patch_text: &str) -> &str {
+    if patch_text.starts_with("# mlx-swarm-base-tree:") {
+        if let Some(nl) = patch_text.find('\n') {
+            return &patch_text[nl + 1..];
+        }
+    }
+    patch_text
+}
+
 /// Applies a unified diff patch cleanly to `repo_root` via `git apply`,
-/// guarded by an OS-kernel `flock` so concurrent swarms can never overwrite each other.
-pub fn apply_diff_to_repo(repo_root: &Path, diff_text: &str) -> Result<(), String> {
+/// verifying any `# mlx-swarm-base-tree:` pin against the current working tree first,
+/// and guarded by an OS-kernel `flock` so concurrent swarms can never overwrite each other.
+pub fn apply_diff_to_repo(repo_root: &Path, patch_text: &str) -> Result<(), String> {
     use crate::custody::FileLock;
     use std::io::Write;
     use std::process::Stdio;
 
+    if let Some(expected_tree) = finalize::parse_pinned_base_tree(patch_text) {
+        if let Ok(curr) = snapshot_working_tree(repo_root) {
+            if curr.tree_hash != expected_tree {
+                return Err(format!(
+                    "working tree drifted since patch was verified (expected base tree {expected_tree}, current {})",
+                    curr.tree_hash
+                ));
+            }
+        }
+    }
+
+    let diff_text = strip_pin_header(patch_text);
     let lock_path = repo_root.join(".mlx-swarm/locks/repo-apply.lock");
     let _repo_lock = FileLock::exclusive(&lock_path, "git-apply")?;
 

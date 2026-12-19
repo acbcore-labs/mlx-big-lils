@@ -1,0 +1,12 @@
+{
+  "task_id": "cpp_05",
+  "language": "cpp",
+  "category": "boundary",
+  "holdout": false,
+  "target_files": [
+    "sat_add.hpp"
+  ],
+  "prompt": "Fix `saturating_add_u32(a, b)` in `sat_add.hpp` so it returns `UINT32_MAX` instead of wrapping around on overflow.",
+  "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+}

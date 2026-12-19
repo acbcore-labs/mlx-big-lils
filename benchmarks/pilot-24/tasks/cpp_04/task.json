@@ -1,0 +1,12 @@
+{
+  "task_id": "cpp_04",
+  "language": "cpp",
+  "category": "boundary",
+  "holdout": true,
+  "target_files": [
+    "ring.hpp"
+  ],
+  "prompt": "Fix `RingBuf::push` in `ring.hpp` so pushing when full returns false instead of overwriting unread items, and `pop` wraps the head index cleanly.",
+  "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+}

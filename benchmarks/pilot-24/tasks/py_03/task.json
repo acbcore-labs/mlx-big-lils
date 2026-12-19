@@ -1,0 +1,12 @@
+{
+  "task_id": "py_03",
+  "language": "python",
+  "category": "localized",
+  "holdout": false,
+  "target_files": [
+    "cache.py"
+  ],
+  "prompt": "Fix `LRUCache.get` in `cache.py` so accessing an existing key refreshes its recency (moving it to most-recently-used) before eviction.",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

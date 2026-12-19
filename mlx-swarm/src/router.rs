@@ -1,11 +1,12 @@
 //! 2-Tier Fast/Deep MLX Router for 16GB Apple Silicon.
-//! - Deep Tier (:8080): Gemma 4 12B / Qwen3.5-9B / Mellum2.1-12B-A2.5B (or Qwen3.5-2B today)
-//! - Fast Tier (:8081): Always-resident Qwen3.5-2B (1.16 GB, 112 tok/s) for diagnostic compression & triage
+//! - Deep Tier (:8080): Gemma 4 / Qwen3.5-9B / Mellum (or Qwen3.5-2B today)
+//! - Fast Tier (:8081): Always-resident Qwen3.5-2B (1.16 GB, 112 tok/s)
 //!
 //! Gracefully falls back to single-tier routing if only the Deep server is running.
 
 use crate::config::SwarmConfig;
 use crate::mlx::MlxClient;
+use crate::oracle;
 
 #[derive(Debug, Clone)]
 pub struct SwarmRouter {
@@ -19,7 +20,8 @@ impl SwarmRouter {
         let deep = MlxClient::new(&cfg.deep_url, &cfg.deep_model, cfg.http_timeout_s);
         let fast_candidate = MlxClient::new(&cfg.fast_url, &cfg.fast_model, cfg.http_timeout_s);
 
-        let same_endpoint = cfg.fast_url.trim_end_matches('/') == cfg.deep_url.trim_end_matches('/');
+        let same_endpoint =
+            cfg.fast_url.trim_end_matches('/') == cfg.deep_url.trim_end_matches('/');
         let fast_available = if same_endpoint {
             false
         } else {
@@ -39,18 +41,61 @@ impl SwarmRouter {
         }
     }
 
-    /// Uses the 2B Fast Tier to distill noisy C++ template / ASan / Cargo compiler output
-    /// down to exact root causes so the Deep Tier spends zero context on log noise.
-    pub fn compress_diagnostic(&self, raw_error: &str) -> String {
-        if raw_error.len() < 500 {
-            return raw_error.to_string();
+    /// Tier selection is per attempt, independent of parallel worker waves.
+    /// Reserve at least one Deep repair whenever there is a repair budget.
+    pub fn implementer(
+        &self,
+        routed_fast: bool,
+        fast_attempts: usize,
+        max_attempts: usize,
+        attempt: usize,
+    ) -> (&MlxClient, bool) {
+        let limit = fast_attempts.min(max_attempts.saturating_sub(1).max(1));
+        if routed_fast && self.fast_available && attempt <= limit {
+            (&self.fast, true)
+        } else {
+            (&self.deep, false)
         }
-        let sys = "Extract ONLY the exact file:line, root compiler/sanitizer/test error, and expected vs actual type or value. Max 6 concise bullet points. Zero fluff.";
-        let clipped: String = raw_error.chars().take(4500).collect();
+    }
 
-        match self.fast.chat(sys, &clipped, 0.0, 256) {
-            Ok(comp) if !comp.content.trim().is_empty() => comp.content,
-            _ => raw_error.chars().take(1500).collect(),
-        }
+    /// Deterministic diagnostic extractor for repair turns (zero extra LLM round-trip).
+    pub fn compress_diagnostic(&self, raw_error: &str) -> String {
+        oracle::extract_repair_diagnostic(raw_error, 1600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_worker_reserves_deep_repairs_after_fast_start() {
+        let mut cfg = SwarmConfig {
+            workers: 1,
+            workers_explicit: true,
+            ..Default::default()
+        };
+        let router = SwarmRouter {
+            fast: MlxClient::new("fast", "2B", 1),
+            deep: MlxClient::new("deep", "9B", 1),
+            fast_available: true,
+        };
+        let tiers = |cfg: &SwarmConfig, routed_fast| {
+            (1..=cfg.max_repairs)
+                .map(|attempt| {
+                    router
+                        .implementer(routed_fast, cfg.fast_attempts, cfg.max_repairs, attempt)
+                        .0
+                        .model
+                        .as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tiers(&cfg, true), ["2B", "9B", "9B"]);
+        assert_eq!(tiers(&cfg, false), ["9B", "9B", "9B"]);
+        cfg.fast_attempts = 3;
+        assert_eq!(tiers(&cfg, true), ["2B", "2B", "9B"]);
+        cfg.max_repairs = 1;
+        assert_eq!(tiers(&cfg, true), ["2B"]);
     }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smart 1-Tier / 2-Tier MLX server launcher for 16GB M1 Pro.
-# Enforces HF_HUB_OFFLINE=1 by default so it NEVER burns hotspot data.
+# Enforces HF_HUB_OFFLINE=1 by default so it NEVER burns hotspot data,
+# bounds prompt cache RAM (--prompt-cache-size 4), and writes `.mlx-swarm/servers.json`.
 #
 # Usage:
 #   ./scripts/start_servers.sh                  # Default: cached today (gemma-4-e2b :8080 + Qwen3.5-2B :8081, ~3.7 GB)
@@ -23,6 +24,7 @@ PROFILE="${1:-today}"
 DEEP_PORT="${MLX_DEEP_PORT:-8080}"
 FAST_PORT="${MLX_FAST_PORT:-8081}"
 FAST_MODEL="${MLX_FAST_MODEL:-mlx-community/Qwen3.5-2B-MLX-4bit}"
+PROMPT_CACHE_SIZE="${MLX_PROMPT_CACHE_SIZE:-4}"
 SINGLE_TIER=0
 
 case "$PROFILE" in
@@ -54,6 +56,12 @@ esac
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 unset HF_HUB_ENABLE_HF_TRANSFER || true
 
+# Check whether mlx_lm.server supports --prompt-cache-size
+CACHE_ARGS=()
+if "$MLX_SERVER" --help 2>&1 | grep -q -- "--prompt-cache-size"; then
+  CACHE_ARGS=(--prompt-cache-size "$PROMPT_CACHE_SIZE")
+fi
+
 PIDS=()
 cleanup() {
   echo ""
@@ -61,16 +69,17 @@ cleanup() {
   for pid in "${PIDS[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
+  rm -f "$ROOT_DIR/.mlx-swarm/servers.json"
 }
 trap cleanup EXIT INT TERM
 
 echo "Starting Deep Tier ($DEEP_MODEL) on 127.0.0.1:${DEEP_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
-"$MLX_SERVER" --model "$DEEP_MODEL" --host 127.0.0.1 --port "$DEEP_PORT" &
+"$MLX_SERVER" --model "$DEEP_MODEL" --host 127.0.0.1 --port "$DEEP_PORT" "${CACHE_ARGS[@]}" &
 PIDS+=($!)
 
 if [[ "$SINGLE_TIER" -eq 0 ]]; then
   echo "Starting Fast Tier ($FAST_MODEL) on 127.0.0.1:${FAST_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
-  "$MLX_SERVER" --model "$FAST_MODEL" --host 127.0.0.1 --port "$FAST_PORT" &
+  "$MLX_SERVER" --model "$FAST_MODEL" --host 127.0.0.1 --port "$FAST_PORT" "${CACHE_ARGS[@]}" &
   PIDS+=($!)
 fi
 
@@ -92,6 +101,20 @@ if [[ "$SINGLE_TIER" -eq 0 ]]; then
   wait_for_port "$FAST_PORT" "Fast Tier ($FAST_MODEL)"
 fi
 
+mkdir -p "$ROOT_DIR/.mlx-swarm"
+cat > "$ROOT_DIR/.mlx-swarm/servers.json" <<EOF
+{
+  "profile": "$PROFILE",
+  "deep_host": "127.0.0.1",
+  "deep_port": $DEEP_PORT,
+  "deep_model": "$DEEP_MODEL",
+  "fast_host": "127.0.0.1",
+  "fast_port": $FAST_PORT,
+  "fast_model": "$FAST_MODEL",
+  "single_tier": $( [[ "$SINGLE_TIER" -eq 1 ]] && echo "true" || echo "false" )
+}
+EOF
+
 echo ""
-echo "Servers live. Press Ctrl-C to stop."
+echo "Servers live (metadata written to .mlx-swarm/servers.json). Press Ctrl-C to stop."
 wait

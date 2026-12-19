@@ -1,6 +1,6 @@
 [package]
 name = "mlx-swarm"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 description = "Zero-dependency local MLX multi-role coding swarm orchestrator with git worktree sandboxes, compiler/sanitizer oracles, headless LSP, SQLite blackboard, and Jev 1.16 decision routing."
 
