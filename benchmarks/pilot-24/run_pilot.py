@@ -75,13 +75,40 @@ def init_git_repo(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "buggy baseline"], cwd=dst_dir, check=True)
 
 
-def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int) -> dict:
+def summarize(stdout, stderr, visible, hidden, timed_out, out_of_scope, rc):
+    def compact(message):
+        return " ".join(message.split())[-320:]
+
+    if timed_out:
+        return "timeout", "swarm timeout"
+    if out_of_scope:
+        return "pin_violation", compact(", ".join(out_of_scope))
+    if "Mechanical Pin Violations:" in stdout:
+        return "pin_violation", compact(stdout.split("Mechanical Pin Violations:")[-1].strip().partition("\n")[0])
+    if rc == 0:
+        if visible.returncode == hidden.returncode == 0:
+            return "solved", ""
+        failed = visible if visible.returncode else hidden
+        return "oracle_fail", compact(failed.stdout + failed.stderr)
+    for line in reversed(stdout.splitlines()):
+        if "patch apply failed attempt" in line:
+            return "patch_apply_fail", compact(line)
+        if "generation failed attempt" in line:
+            stage = "parse_fail" if "parse error:" in line else "gen_fail"
+            return stage, compact(line)
+        if "FAIL on attempt" in line:
+            return "oracle_fail", compact(stdout.split("No candidate passed verification.")[-1])
+    return "swarm_fail", compact(stderr or stdout)
+
+
+def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path) -> dict:
     tid = meta["task_id"]
     lang = meta["language"]
     tdir = BASE / "tasks" / tid
     ext = {"python": "py", "cpp": "cpp", "rust": "rs"}[lang]
     hidden_src = tdir / f"test_hidden.{ext}"
     env = enriched_env()
+    env["MLX_SWARM_TRACE_OUTPUT"] = "1"
 
     with tempfile.TemporaryDirectory(prefix=f"pilot-{arm_name}-{tid}-") as tmp:
         repo = pathlib.Path(tmp) / "repo"
@@ -106,24 +133,38 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
             timed_out = False
             rc = proc.returncode
-        except subprocess.TimeoutExpired:
+            stdout, stderr = proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b"").decode(errors="replace")
+            stderr = (exc.stderr or b"").decode(errors="replace")
             timed_out = True
             rc = 124
         elapsed = time.monotonic() - t0
 
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(f"=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}")
+
         diff_names = subprocess.run(
-            ["git", "diff", "--name-only"],
+            ["git", "diff", "HEAD", "--name-only"],
+            check=True,
             cwd=repo,
             capture_output=True,
             text=True,
         ).stdout.splitlines()
+        diff_names.extend(subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "--exclude=.mlx-swarm/"],
+            cwd=repo, text=True,
+        ).splitlines())
         out_of_scope = [p for p in diff_names if p not in meta["target_files"]]
 
         vis = subprocess.run(meta["visible_oracle"], shell=True, cwd=repo, capture_output=True, text=True, env=env)
         shutil.copy2(hidden_src, repo / hidden_src.name)
         hid = subprocess.run(meta["hidden_oracle"], shell=True, cwd=repo, capture_output=True, text=True, env=env)
 
+        stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
         return {
+            "failure_stage": stage,
+            "last_error": error,
             "arm": arm_name,
             "task_id": tid,
             "language": lang,
@@ -136,8 +177,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             "out_of_scope_files": out_of_scope,
             "visible_pass": vis.returncode == 0,
             "hidden_pass": hid.returncode == 0,
-            "verified_solve": (vis.returncode == 0 and hid.returncode == 0 and not out_of_scope),
-            "unpinned_apply": bool(out_of_scope),
+            "verified_solve": stage == "solved",
+            "unpinned_apply": bool(out_of_scope or (diff_names and rc != 0)),
         }
 
 
@@ -179,11 +220,12 @@ def main() -> None:
     ap.add_argument("--tasks", default="", help="comma-separated task IDs override (e.g. py_01,cpp_02,rs_01)")
     ap.add_argument("--include-holdout", action="store_true")
     ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--server-metadata", type=pathlib.Path, help="servers.json for manually started servers")
     ap.add_argument("--out-dir", default=str(BASE / "results"))
     args = ap.parse_args()
 
     swap_gb = read_swap_used_gb()
-    server_meta = read_server_metadata()
+    server_meta = json.loads(args.server_metadata.read_text()) if args.server_metadata else read_server_metadata()
     if swap_gb is not None:
         print(f"[host] swap used: {swap_gb:.2f} GB")
         if swap_gb > 4.0:
@@ -210,17 +252,20 @@ def main() -> None:
     rows = []
     for spec in args.arm:
         arm_name, flag_str = spec.split(":", 1)
+        if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", arm_name):
+            ap.error("invalid arm name")
         flags = shlex.split(flag_str)
         print(f"\n=== Arm: {arm_name} ({flag_str}) [{len(manifest)} tasks] ===")
         for meta in manifest:
-            res = run_task(args.swarm_bin, arm_name, flags, meta, args.timeout)
+            log_path = out_dir / "logs" / arm_name / f"{meta['task_id']}.log"
+            res = run_task(args.swarm_bin, arm_name, flags, meta, args.timeout, log_path)
             res["server_profile"] = server_meta.get("profile", "unknown")
             res["deep_model"] = server_meta.get("deep_model", "unknown")
             rows.append(res)
             with jsonl_path.open("a") as f:
                 f.write(json.dumps(res) + "\n")
             status = "SOLVED" if res["verified_solve"] else ("TIMEOUT" if res["timed_out"] else "FAIL")
-            print(f"  [{status:7s}] {meta['task_id']} ({res['elapsed_s']}s)")
+            print(f"  [{status:7s}] {meta['task_id']} ({res['elapsed_s']}s) {res['failure_stage']}")
 
     write_scorecard(rows, out_dir / "SCORECARD.md", server_meta, swap_gb)
     print(f"\nWrote scorecard to {out_dir / 'SCORECARD.md'}")

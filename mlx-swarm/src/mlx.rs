@@ -144,6 +144,14 @@ impl MlxClient {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
+        // Opt-in only: model output may contain source code.
+        if std::env::var("MLX_SWARM_TRACE_OUTPUT").as_deref() == Ok("1") {
+            eprintln!(
+                "[mlx port={}] finish={finish_reason} tokens={completion_tokens}/{max_tokens} cached={cached_tokens} reasoning_bytes={} content={raw_content:?}",
+                self.base_url.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or_default(),
+                separate_reasoning.len()
+            );
+        }
         let split = thinking::split_thinking(raw_content);
         let combined_reasoning = if !separate_reasoning.is_empty() {
             separate_reasoning.to_string()
@@ -489,7 +497,8 @@ impl MlxClient {
         );
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
-        let mut updated = region::extract_single_code_block(&comp.content)?;
+        let mut updated = region::extract_single_code_block(&comp.content)
+            .map_err(|e| format!("parse error: {e}"))?;
         if base_content.ends_with('\n') && !updated.ends_with('\n') {
             updated.push('\n');
         }
@@ -556,7 +565,8 @@ impl MlxClient {
         );
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
-        let replacement = region::extract_single_code_block(&comp.content)?;
+        let replacement = region::extract_single_code_block(&comp.content)
+            .map_err(|e| format!("parse error: {e}"))?;
         let spliced = region::splice_region(base_content, reg, &replacement)?;
         let rel = patch::sanitize_rel_path(&reg.file_path)?;
         Ok((
@@ -623,7 +633,8 @@ impl MlxClient {
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
-        let ops = patch::parse_patches(&comp.content, default_file)?;
+        let ops = patch::parse_patches(&comp.content, default_file)
+            .map_err(|e| format!("parse error: {e}"))?;
         Ok((ops, comp))
     }
 
