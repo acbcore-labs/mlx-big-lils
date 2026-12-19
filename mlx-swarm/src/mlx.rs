@@ -396,6 +396,13 @@ impl MlxClient {
         lsp_context: Option<&str>,
     ) -> String {
         let mut sys = format!("{role_header}\n\nTask:\n{task}\n");
+        if file_snapshots.len() > 1 {
+            sys.push_str(
+                "\nWhen updating callers, change their implementation. Preserve their signatures unless explicitly requested. \
+                 Pass specified literals directly at call sites. Propagate the new behavior through every caller, \
+                 including missing inputs and error paths. Fail-closed checks must reject missing evidence.\n",
+            );
+        }
         if !plan.invariants.is_empty() {
             sys.push_str("\nMandatory invariants:\n");
             for inv in &plan.invariants {
@@ -640,12 +647,19 @@ Repeat the full block for every change. Use only paths from the target files.",
             repo_lessons,
             lsp_context,
         );
+        let mut closing = format!("\n{task}\nProduce minimal patches. Include every requested caller change and check boundary cases.");
+        if let Some((path, _)) = file_snapshots.iter().find(|(_, body)| !body.is_empty()) {
+            closing.push_str(&format!(
+                "\nUse <<<SEARCH for original lines, >>>REPLACE for corrected lines and >>>END_FILE to close each change. \
+                 Example opening for `{path}`:\n<<<FILE: {path}\n<<<SEARCH"
+            ));
+        }
         let user = Self::build_dynamic_user_prompt(
             strategy_hint,
             peer_notes,
             prior_diff,
             prior_error,
-            &format!("\n{task}\nProduce minimal patches against the original files. Include every requested caller change and check missing and boundary values."),
+            &closing,
         );
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
