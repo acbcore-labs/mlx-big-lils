@@ -33,155 +33,98 @@ impl PatchOp {
     }
 }
 
+/// Read a complete block or reject it. A later file's markers must never
+/// terminate an earlier, truncated hunk.
+fn read_section<'a>(
+    lines: &mut std::str::Lines<'a>,
+    ends: &[&str],
+    path: &str,
+) -> Result<(String, &'a str), String> {
+    let mut body = Vec::new();
+    for line in lines {
+        let marker = line.trim();
+        if ends.contains(&marker) {
+            return Ok((body.join("\n"), marker));
+        }
+        if marker.starts_with("<<<") || marker.starts_with(">>>") {
+            break;
+        }
+        body.push(line);
+    }
+    Err(format!(
+        "expected {} on its own line for {path}",
+        ends.join(" or ")
+    ))
+}
+
 pub fn parse_patches(raw: &str, default_file: Option<&str>) -> Result<Vec<PatchOp>, String> {
     let cleaned = thinking::split_thinking(raw).content;
+    let mut lines = cleaned.lines();
     let mut ops = Vec::new();
-    let mut cursor = 0usize;
-
-    while cursor < cleaned.len() {
-        let rest = &cleaned[cursor..];
-        let next_file = rest.find("<<<FILE:");
-        let next_new = rest.find("<<<NEW_FILE:");
-
-        let is_file_op = match (next_file, next_new) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(fi), Some(ni)) => fi < ni,
-        };
-
-        if is_file_op {
-            let fi = next_file.unwrap();
-            let abs_start = cursor + fi;
-            let after_tag = &cleaned[abs_start + "<<<FILE:".len()..];
-            let nl = after_tag
-                .find('\n')
-                .ok_or_else(|| "missing newline after <<<FILE:".to_string())?;
-            let rel_path = sanitize_rel_path(after_tag[..nl].trim())?;
-            let body = &after_tag[nl + 1..];
-
-            let s_idx = body
-                .find("<<<SEARCH")
-                .ok_or_else(|| format!("missing <<<SEARCH for {rel_path}"))?;
-            let after_search = &body[s_idx + "<<<SEARCH".len()..];
-            let mid = find_separator(after_search)
-                .ok_or_else(|| format!("missing === separator for {rel_path}"))?;
-            let search = trim_one_leading_newline(&after_search[..mid]).to_string();
-
-            let after_sep = &after_search[mid..];
-            let sep_len = separator_len(after_sep);
-            let replace_zone = &after_sep[sep_len..];
-            let end = replace_zone
-                .find("\n>>>REPLACE")
-                .or_else(|| replace_zone.find(">>>REPLACE"))
-                .ok_or_else(|| format!("missing >>>REPLACE for {rel_path}"))?;
-            let replace = replace_zone[..end].to_string();
-
-            let consumed_in_body = s_idx
-                + "<<<SEARCH".len()
-                + mid
-                + sep_len
-                + end
-                + if replace_zone[end..].starts_with('\n') {
-                    "\n>>>REPLACE".len()
-                } else {
-                    ">>>REPLACE".len()
-                };
-
-            ops.push(PatchOp::SearchReplace {
+    let mut current_file = default_file;
+    while let Some(line) = lines.next() {
+        let mut marker = line.trim();
+        if marker.is_empty() || marker.starts_with("```") {
+            continue;
+        }
+        if let Some(path) = marker.strip_prefix("<<<NEW_FILE:") {
+            let rel_path = sanitize_rel_path(path)?;
+            let (body, _) = read_section(&mut lines, &[">>>END_FILE"], &rel_path)?;
+            ops.push(PatchOp::NewFile {
                 rel_path,
-                search,
-                replace,
+                content: format!("{body}\n"),
             });
-            cursor = abs_start + "<<<FILE:".len() + nl + 1 + consumed_in_body;
+            current_file = None;
+            continue;
+        }
+        if let Some(path) = marker.strip_prefix("<<<FILE:") {
+            current_file = Some(path);
+            marker = lines.find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        }
+        if marker != "<<<SEARCH" {
+            return Err("expected <<<FILE: path followed by <<<SEARCH on its own line".into());
+        }
+        let rel_path =
+            sanitize_rel_path(current_file.ok_or("missing <<<FILE: path before <<<SEARCH")?)?;
+        // Qwen also emits >>>REPLACE as the separator and >>>END_FILE
+        // as the terminator. Match the pair, never guess at EOF.
+        let (search, sep) =
+            read_section(&mut lines, &["===", ">>>REPLACE", "<<<REPLACE"], &rel_path)?;
+        if search.trim().is_empty() {
+            return Err(format!("empty SEARCH for {rel_path}"));
+        }
+        let ends: &[&str] = if sep == "===" {
+            &[">>>REPLACE", ">>>REPL"]
         } else {
-            let ni = next_new.unwrap();
-            let abs_start = cursor + ni;
-            let after_tag = &cleaned[abs_start + "<<<NEW_FILE:".len()..];
-            let nl = after_tag
-                .find('\n')
-                .ok_or_else(|| "missing newline after <<<NEW_FILE:".to_string())?;
-            let rel_path = sanitize_rel_path(after_tag[..nl].trim())?;
-            let body = &after_tag[nl + 1..];
-            let end = body
-                .find("\n>>>END_FILE")
-                .or_else(|| body.find(">>>END_FILE"))
-                .ok_or_else(|| format!("missing >>>END_FILE for {rel_path}"))?;
-            let content = format!("{}\n", body[..end].trim_end_matches('\n'));
-
-            let end_len = if body[end..].starts_with('\n') {
-                "\n>>>END_FILE".len()
-            } else {
-                ">>>END_FILE".len()
-            };
-            ops.push(PatchOp::NewFile { rel_path, content });
-            cursor = abs_start + "<<<NEW_FILE:".len() + nl + 1 + end + end_len;
-        }
+            &[">>>END_FILE"]
+        };
+        let (replace, _) = read_section(&mut lines, ends, &rel_path)?;
+        ops.push(PatchOp::SearchReplace {
+            rel_path,
+            search,
+            replace,
+        });
     }
-
-    // Fallback: single-file <<<SEARCH ... === ... >>>REPLACE without <<<FILE:
     if ops.is_empty() {
-        if let (Some(def_file), Some(s_idx)) = (default_file, cleaned.find("<<<SEARCH")) {
-            let rel_path = sanitize_rel_path(def_file)?;
-            let after_search = &cleaned[s_idx + "<<<SEARCH".len()..];
-            let mid = find_separator(after_search)
-                .ok_or_else(|| format!("missing === separator for {rel_path}"))?;
-            let search = trim_one_leading_newline(&after_search[..mid]).to_string();
-            let after_sep = &after_search[mid..];
-            let sep_len = separator_len(after_sep);
-            let replace_zone = &after_sep[sep_len..];
-            let end = replace_zone
-                .find("\n>>>REPLACE")
-                .or_else(|| replace_zone.find(">>>REPLACE"))
-                .ok_or_else(|| format!("missing >>>REPLACE for {rel_path}"))?;
-            let replace = replace_zone[..end].to_string();
-            ops.push(PatchOp::SearchReplace {
-                rel_path,
-                search,
-                replace,
-            });
-        }
+        return Err("no patch blocks found in model output".into());
     }
-
-    if ops.is_empty() {
-        return Err("no <<<FILE:/<<<SEARCH or <<<NEW_FILE: patch blocks found in model output".to_string());
-    }
-
-    // Deduplicate consecutive identical blocks (common small-model repetition artifact)
     ops.dedup();
-
     Ok(ops)
 }
 
-fn find_separator(s: &str) -> Option<usize> {
-    s.find("\n===\n").or_else(|| s.find("\n===\r\n"))
-}
-
-fn separator_len(s: &str) -> usize {
-    if s.starts_with("\n===\r\n") {
-        6
-    } else {
-        5
-    }
-}
-
-fn trim_one_leading_newline(s: &str) -> &str {
-    if let Some(r) = s.strip_prefix("\r\n") {
-        r
-    } else if let Some(r) = s.strip_prefix('\n') {
-        r
-    } else {
-        s
-    }
-}
-
 pub fn sanitize_rel_path(raw: &str) -> Result<String, String> {
-    let cleaned = raw.trim().trim_matches('`').trim_matches('"').trim_start_matches("./");
+    let cleaned = raw
+        .trim()
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_start_matches("./");
     if cleaned.is_empty() {
         return Err("empty file path in patch".to_string());
     }
     if cleaned.starts_with('/') || cleaned.contains("..") {
-        return Err(format!("unsafe path traversal rejected in patch: {cleaned}"));
+        return Err(format!(
+            "unsafe path traversal rejected in patch: {cleaned}"
+        ));
     }
     Ok(cleaned.to_string())
 }
@@ -193,6 +136,20 @@ pub fn apply_patches_atomic(worktree_dir: &Path, ops: &[PatchOp]) -> Result<Vec<
     let mut backups: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
 
+    // Validate the entire batch before the first write, including direct callers.
+    for op in ops {
+        let path = op.rel_path();
+        if sanitize_rel_path(path)? != path {
+            return Err(format!("noncanonical patch path: {path}"));
+        }
+        let mut full = worktree_dir.to_path_buf();
+        for part in Path::new(path).components() {
+            full.push(part);
+            if full.is_symlink() {
+                return Err(format!("refusing symlink in patch path: {path}"));
+            }
+        }
+    }
     for op in ops {
         let full = worktree_dir.join(op.rel_path());
         let prev = fs::read_to_string(&full).ok();
@@ -215,8 +172,7 @@ pub fn apply_patches_atomic(worktree_dir: &Path, ops: &[PatchOp]) -> Result<Vec<
                 let current = fs::read_to_string(&full)
                     .map_err(|e| format!("reading {rel_path} failed: {e}"))?;
                 let updated = apply_single_search_replace(&current, search, replace, rel_path)?;
-                fs::write(&full, updated)
-                    .map_err(|e| format!("writing {rel_path} failed: {e}"))
+                fs::write(&full, updated).map_err(|e| format!("writing {rel_path} failed: {e}"))
             }
         })();
 
@@ -249,8 +205,16 @@ fn apply_single_search_replace(
     replace: &str,
     rel_path: &str,
 ) -> Result<String, String> {
-    // 1. Exact match (preferred; must be unambiguous or first exact hit)
+    if search.trim().is_empty() {
+        return Err(format!("empty SEARCH for {rel_path}"));
+    }
+    // Never silently choose the first of several identical anchors.
     if let Some(pos) = content.find(search) {
+        if content.rfind(search) != Some(pos) {
+            return Err(format!(
+                "ambiguous SEARCH in {rel_path}, include unique surrounding lines"
+            ));
+        }
         let mut out = String::with_capacity(content.len() + replace.len());
         out.push_str(&content[..pos]);
         out.push_str(replace);
@@ -335,5 +299,44 @@ mod tests {
     fn rejects_path_traversal() {
         let raw = "<<<FILE: ../../etc/passwd\n<<<SEARCH\na\n===\nb\n>>>REPLACE";
         assert!(parse_patches(raw, None).is_err());
+    }
+
+    #[test]
+    fn parses_qwen_markers_and_fenced_crlf_without_final_newline() {
+        let raw = "```diff\r\n<<<FILE: a\r\n<<<SEARCH\r\n  x\r\n>>>REPLACE\r\n  y\r\n>>>END_FILE\r\n```\n<<<FILE: b\n<<<SEARCH\na\n===\nb\n>>>REPL";
+        let ops = parse_patches(raw, None).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(
+            ops[0],
+            PatchOp::SearchReplace {
+                rel_path: "a".into(),
+                search: "  x".into(),
+                replace: "  y".into(),
+            }
+        );
+        assert_eq!(ops[1].rel_path(), "b");
+        assert_eq!(
+            parse_patches(&raw.replace(">>>REPLACE", "<<<REPLACE"), None).unwrap(),
+            ops
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_cross_file_and_ambiguous_edits() {
+        let good = "<<<FILE: b\n<<<SEARCH\na\n===\nb\n>>>REPLACE";
+        for bad in [
+            "<<<FILE: a\n<<<SEARCH\nx\n>>>REPLACE\ny",
+            "<<<FILE: a\n<<<SEARCH\nx\n===\n<<<NEW_FILE: a",
+            "<<<FILE: a\n<<<SEARCH\n\n===\ny\n>>>REPLACE",
+        ] {
+            assert!(parse_patches(&format!("{bad}\n{good}"), None).is_err());
+            assert!(parse_patches(&format!("{good}\n{bad}"), None).is_err());
+        }
+        assert!(apply_single_search_replace("a\na", "a", "b", "f").is_err());
+        assert!(apply_single_search_replace("abc", "", "b", "f").is_err());
+        assert_eq!(
+            apply_single_search_replace("a\n  b", "  b ", "  c", "f").unwrap(),
+            "a\n  c"
+        );
     }
 }

@@ -596,26 +596,24 @@ impl MlxClient {
         max_tokens: usize,
         enable_thinking: Option<bool>,
     ) -> Result<(Vec<PatchOp>, ChatCompletion), String> {
-        let role_header = "You are a surgical systems programmer. Modify ONLY what is necessary to satisfy the task and all invariants.\n\
-                   Output ONLY one or more patch blocks in this exact format:\n\
-                   <<<FILE: relative/path\n\
-                   <<<SEARCH\n\
-                   <exact verbatim lines from the current file>\n\
-                   ===\n\
-                   <replacement lines>\n\
-                   >>>REPLACE\n\
-                   To create a new file, use:\n\
-                   <<<NEW_FILE: relative/path\n\
-                   <full file content>\n\
-                   >>>END_FILE\n\
-                   Rules:\n\
-                   - SEARCH lines must match the current file verbatim.\n\
-                   - Keep diffs minimal; do not delete unrelated code.\n\
-                   - Do not output explanations outside the patch blocks.";
+        let mut role_header = String::from(
+            "Fix the task in the listed target files. Preserve unrelated code and tests. Update callers and imports when types change.
+Output only patch blocks. For each change copy unique, complete original lines including indentation, then their replacement. Example:
+<<<FILE: example.py
+<<<SEARCH
+    return old_value
+>>>REPLACE
+    return new_value
+>>>END_FILE
+Repeat the full block for every change. Use only paths from the target files.",
+        );
+        if file_snapshots.iter().any(|(_, body)| body.is_empty()) {
+            role_header.push_str("\nFor an empty or new target only, use:\n<<<NEW_FILE: path\n<full content>\n>>>END_FILE");
+        }
 
         // F13: Static context in `system`, dynamic worker/repair state in `user`
         let sys = Self::build_static_system_prompt(
-            role_header,
+            &role_header,
             task,
             plan,
             file_snapshots,
@@ -632,9 +630,24 @@ impl MlxClient {
         );
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
-        let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
+        if comp.finish_reason == "length" {
+            return Err("truncated patch: use fewer unchanged context lines".into());
+        }
+        let default_file = match file_snapshots {
+            [(path, _)] => Some(path.as_str()),
+            _ => None,
+        };
         let ops = patch::parse_patches(&comp.content, default_file)
             .map_err(|e| format!("parse error: {e}"))?;
+        for op in &ops {
+            let (_, base) = file_snapshots
+                .iter()
+                .find(|(path, _)| path.trim_start_matches("./") == op.rel_path())
+                .ok_or_else(|| format!("out-of-scope patch for {}: edit listed targets only", op.rel_path()))?;
+            if matches!(op, PatchOp::NewFile { .. }) && !base.is_empty() {
+                return Err(format!("use SEARCH to edit existing file {}", op.rel_path()));
+            }
+        }
         Ok((ops, comp))
     }
 
