@@ -31,7 +31,7 @@ A zero-dependency Rust multi-role coding swarm orchestrator (`mlx-swarm`) built 
   +-------+-------+             +-------+-------+             +-------+-------+
           |                             |                             |
           +--------------+--------------+--------------+--------------+
-                         |  2B Fast-Tier Diagnostic    |
+                         |  Local Diagnostic           |
                          |  Compressor + Convergence   |
                          |  Circuit-Breaker (Jev/Off)  |
                          +--------------+--------------+
@@ -63,7 +63,12 @@ A zero-dependency Rust multi-role coding swarm orchestrator (`mlx-swarm`) built 
 - **RAII Worktree Safety**: Every worker runs inside an isolated detached `git worktree` with a `Drop` guard so temporary worktrees never leak even on error or panic.
 - **Thinking-Token Aware**: Deterministic state-machine stripper handles both Gemma 4 (`<|channel>thought...<channel|>`) and Qwen3.5 / Mellum2.1 (`<think>...</think>`) reasoning blocks cleanly without brittle regexes.
 - **Verified Jev 1.16 Schema**: Implements the verified `/api/v1/decisions` schema (`state` capped <28 KB for fast default mode, `instructions` + `criteria`, `choice`, `noul`, `score`, and per-call USD cost accounting).
-- **2-Tier MLX Routing with 1-Tier Fallback**: Uses `:8080` (Deep Tier) + `:8081` (Fast 2B Diagnostic Compressor) when both are running, and gracefully falls back to single-tier routing if only `:8080` is up.
+- **Two-tier routing** gives Fast (`:8081`) one attempt on eligible tasks by default. Deep (`:8080`) handles repairs even with `--workers 1`. The JSON setting `fast_attempts` caps Fast turns within `--max-repairs`, reserving at least one Deep turn if there are two or more attempts. Use `--no-auto-tier` for Deep only.
+- **Automatic editing** uses one fenced block for a single file up to 120 lines. For multiple targets, `auto` requests complete files labeled `<<<FILE: path` up to 250 total lines and an estimated three bytes per output token including label overhead. Larger sets use SEARCH/REPLACE. Explicit `--edit-mode patch` always requests patches.
+
+### Diagnosing Pilot-24 runs
+
+The [pilot runner](benchmarks/pilot-24/run_pilot.py) records `failure_stage` and `last_error` in `results/pilot_runs.jsonl`. It enables `MLX_SWARM_TRACE_OUTPUT=1` for the run so `results/logs/<arm>/<task_id>.log` includes raw model text, port, completion budget, cache hits, stdout and stderr. These local logs can contain source code. Use a fresh `--out-dir` per comparison to preserve earlier logs. For manually started servers, `--server-metadata` accepts the same JSON format as `.mlx-swarm/servers.json`.
 
 ---
 
