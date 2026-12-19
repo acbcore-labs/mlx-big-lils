@@ -289,6 +289,11 @@ pub fn extract_test_count(text: &str) -> Option<usize> {
 
 /// Deterministic structured error extraction for repair prompts (replaces noisy LLM compression).
 pub fn extract_repair_diagnostic(raw: &str, max_chars: usize) -> String {
+    // Short diagnostics already fit. Filtering them can drop the actual
+    // assertion values, compiler source lines and suggested fixes.
+    if raw.chars().count() <= max_chars {
+        return raw.trim().to_string();
+    }
     let mut picked: Vec<&str> = Vec::new();
     for line in raw.lines() {
         let lower = line.to_ascii_lowercase();
@@ -297,6 +302,10 @@ pub fn extract_repair_diagnostic(raw: &str, max_chars: usize) -> String {
             || lower.contains("assert")
             || lower.contains("panicked")
             || lower.contains("traceback")
+            || lower.trim_start().starts_with("left:")
+            || lower.trim_start().starts_with("right:")
+            || lower.trim_start().starts_with("help:")
+            || lower.contains("timeout")
             || lower.contains("undefinedbehavior")
             || lower.contains("addresssanitizer")
             || line.trim_start().starts_with("-->")
@@ -360,4 +369,17 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     let skip = total - max_chars;
     let tail: String = s.chars().skip(skip).collect();
     format!("...[truncated {skip} chars]...\n{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_feedback_keeps_source_and_assertion_values() {
+        let cpp = "a.hpp:4: error: invalid conversion\n  4 | return v;\n    |        ^";
+        assert_eq!(extract_repair_diagnostic(cpp, 1600), cpp);
+        let rust = format!("{}\nassertion failed\n left: 10\n right: 5", "noise\n".repeat(500));
+        assert_eq!(extract_repair_diagnostic(&rust, 1600), "assertion failed\n left: 10\n right: 5");
+    }
 }

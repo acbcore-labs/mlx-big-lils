@@ -539,7 +539,7 @@ fn mechanical_pins_and_region_splice_behave_deterministically() {
     assert_eq!(spliced, "line1\nline2_fixed\nline3\nline4\n");
 }
 
-fn try_start_mock_mlx_server() -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
+fn try_start_mock_mlx_server(patch_calls: Arc<AtomicUsize>) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -553,7 +553,6 @@ fn try_start_mock_mlx_server() -> Option<(String, Arc<AtomicBool>, thread::JoinH
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
-    let patch_calls = Arc::new(AtomicUsize::new(0));
 
     let handle = thread::spawn(move || {
         while !stop_flag.load(Ordering::Relaxed) {
@@ -650,7 +649,9 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
          {\"approved\":true,\"risk_level\":\"low\",\"findings\":[]}"
             .to_string()
     } else {
-        let _n = patch_calls.fetch_add(1, Ordering::Relaxed);
+        if sys.contains("Output only patch blocks") {
+            patch_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let is_repair = user.contains("Previous attempt failed verification");
 
         if temp < 0.25 {
@@ -690,7 +691,7 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
 
 #[test]
 fn end_to_end_cpp_swarm_repair_prune_audit_apply() {
-    let Some((base_url, stop, server_handle)) = try_start_mock_mlx_server() else {
+    let Some((base_url, stop, server_handle)) = try_start_mock_mlx_server(Arc::new(AtomicUsize::new(0))) else {
         return;
     };
 
@@ -740,4 +741,40 @@ fn end_to_end_cpp_swarm_repair_prune_audit_apply() {
     assert!(updated.contains("i <= n"));
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn single_worker_repairs_fast_compiler_error_on_deep() {
+    let fast_calls = Arc::new(AtomicUsize::new(0));
+    let deep_calls = Arc::new(AtomicUsize::new(0));
+    let Some((fast_url, fast_stop, fast_server)) = try_start_mock_mlx_server(fast_calls.clone()) else {
+        return;
+    };
+    let (deep_url, deep_stop, deep_server) = try_start_mock_mlx_server(deep_calls.clone()).unwrap();
+    let repo = setup_buggy_cpp_repo("tier-repair");
+    let cfg = SwarmConfig {
+        repo_root: repo.clone(),
+        fast_url,
+        deep_url,
+        workers: 1,
+        workers_explicit: true,
+        max_repairs: 3,
+        edit_mode: EditMode::SearchReplace,
+        oracle_cmd: Some("clang++ -std=c++23 main.cpp -o test_bin && ./test_bin".into()),
+        enable_planner: false,
+        enable_auditor: false,
+        offline_only: true,
+        ..SwarmConfig::default()
+    };
+    let result = swarm::execute_swarm(&cfg, "Fix sum_to_n", &["main.cpp".into()]);
+    fast_stop.store(true, Ordering::Relaxed);
+    deep_stop.store(true, Ordering::Relaxed);
+    fast_server.join().unwrap();
+    deep_server.join().unwrap();
+    let outcome = result.unwrap();
+    assert!(outcome.solved);
+    assert_eq!(outcome.candidates[0].attempts, 2);
+    assert_eq!(fast_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(deep_calls.load(Ordering::Relaxed), 1);
+    let _ = fs::remove_dir_all(repo);
 }

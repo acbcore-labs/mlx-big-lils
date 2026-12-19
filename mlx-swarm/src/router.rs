@@ -20,7 +20,8 @@ impl SwarmRouter {
         let deep = MlxClient::new(&cfg.deep_url, &cfg.deep_model, cfg.http_timeout_s);
         let fast_candidate = MlxClient::new(&cfg.fast_url, &cfg.fast_model, cfg.http_timeout_s);
 
-        let same_endpoint = cfg.fast_url.trim_end_matches('/') == cfg.deep_url.trim_end_matches('/');
+        let same_endpoint =
+            cfg.fast_url.trim_end_matches('/') == cfg.deep_url.trim_end_matches('/');
         let fast_available = if same_endpoint {
             false
         } else {
@@ -40,8 +41,61 @@ impl SwarmRouter {
         }
     }
 
+    /// Tier selection is per attempt, independent of parallel worker waves.
+    /// Reserve at least one Deep repair whenever there is a repair budget.
+    pub fn implementer(
+        &self,
+        routed_fast: bool,
+        fast_attempts: usize,
+        max_attempts: usize,
+        attempt: usize,
+    ) -> (&MlxClient, bool) {
+        let limit = fast_attempts.min(max_attempts.saturating_sub(1).max(1));
+        if routed_fast && self.fast_available && attempt <= limit {
+            (&self.fast, true)
+        } else {
+            (&self.deep, false)
+        }
+    }
+
     /// Deterministic diagnostic extractor for repair turns (zero extra LLM round-trip).
     pub fn compress_diagnostic(&self, raw_error: &str) -> String {
         oracle::extract_repair_diagnostic(raw_error, 1600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_worker_reserves_deep_repairs_after_fast_start() {
+        let mut cfg = SwarmConfig {
+            workers: 1,
+            workers_explicit: true,
+            ..Default::default()
+        };
+        let router = SwarmRouter {
+            fast: MlxClient::new("fast", "2B", 1),
+            deep: MlxClient::new("deep", "9B", 1),
+            fast_available: true,
+        };
+        let tiers = |cfg: &SwarmConfig, routed_fast| {
+            (1..=cfg.max_repairs)
+                .map(|attempt| {
+                    router
+                        .implementer(routed_fast, cfg.fast_attempts, cfg.max_repairs, attempt)
+                        .0
+                        .model
+                        .as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tiers(&cfg, true), ["2B", "9B", "9B"]);
+        assert_eq!(tiers(&cfg, false), ["9B", "9B", "9B"]);
+        cfg.fast_attempts = 3;
+        assert_eq!(tiers(&cfg, true), ["2B", "2B", "9B"]);
+        cfg.max_repairs = 1;
+        assert_eq!(tiers(&cfg, true), ["2B"]);
     }
 }

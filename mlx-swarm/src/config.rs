@@ -44,6 +44,7 @@ pub struct SwarmConfig {
     pub enable_auditor: bool,
     pub enable_lsp: bool,
     pub auto_tier: bool,
+    pub fast_attempts: usize,
     pub deep_decompose: bool,
     pub edit_mode: EditMode,
     pub worker_thinking: Option<bool>,
@@ -117,6 +118,7 @@ impl Default for SwarmConfig {
             enable_auditor: true,
             enable_lsp: false,
             auto_tier: true,
+            fast_attempts: 1,
             deep_decompose: false,
             edit_mode: EditMode::Auto,
             worker_thinking: Some(false),
@@ -213,6 +215,9 @@ impl SwarmConfig {
         }
         if let Some(b) = v.get("auto_tier").and_then(|x| x.as_bool()) {
             self.auto_tier = b;
+        }
+        if let Some(n) = v.get("fast_attempts").and_then(|x| x.as_usize()) {
+            self.fast_attempts = n;
         }
         if let Some(b) = v.get("deep_decompose").and_then(|x| x.as_bool()) {
             self.deep_decompose = b;

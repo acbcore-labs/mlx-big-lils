@@ -466,7 +466,7 @@ fn execute_single_stage(
 
     // Dynamic Auto-Tier Routing via Jev 1.16 / Deterministic router
     let mut use_fast_implementer = false;
-    if cfg.auto_tier && router.fast_available {
+    if cfg.auto_tier && cfg.fast_attempts > 0 && router.fast_available {
         if let Ok(route) = judge.route_task(task, explicit_files.len()) {
             use_fast_implementer = route.use_fast_tier;
             bb.log_audit(
@@ -976,6 +976,7 @@ fn run_worker_wave(
         let m_tag = milestone_owned.clone();
         let temp = cfg.temperature_for_worker(worker_id);
         let max_repairs = cfg.max_repairs;
+        let fast_attempts = cfg.fast_attempts;
         let max_tokens_patch = cfg.max_tokens_patch;
         let oracle_timeout_s = cfg.oracle_timeout_s;
         let edit_mode = cfg.edit_mode;
@@ -1031,12 +1032,6 @@ fn run_worker_wave(
                 pruned_reason: None,
             };
 
-            let impl_client = if use_fast_implementer {
-                &router.fast
-            } else {
-                &router.deep
-            };
-
             for attempt in 1..=max_repairs {
                 if quorum > 0 && passing_counter.load(Ordering::Relaxed) >= quorum {
                     let msg = format!("quorum ({quorum}) already reached by peers");
@@ -1045,6 +1040,11 @@ fn run_worker_wave(
                     break;
                 }
 
+                let (impl_client, fast) = router.implementer(
+                    use_fast_implementer, fast_attempts, max_repairs, attempt,
+                );
+                let tier = if fast { "FAST" } else { "DEEP" };
+                println!("  [{agent_str}] attempt {attempt}/{max_repairs} tier={tier}");
                 report.attempts = attempt;
                 if let Err(e) = sandbox.reset_hard() {
                     report.oracle_summary = e;
@@ -1114,6 +1114,8 @@ fn run_worker_wave(
                     EditMode::SearchReplace | EditMode::Auto => patch(),
                 };
 
+                // Only pair a failed diff with diagnostics from that same attempt.
+                last_diff = None;
                 match gen_res {
                     Ok((ops, comp)) => {
                         bb.log_event(
@@ -1229,7 +1231,8 @@ fn run_worker_wave(
                                                     }
                                                 }
                                             }
-                                            prev_raw_error = Some(ores.summary.clone());
+                                            // Repeated Fast errors must never prune the Deep repair.
+                                            prev_raw_error = (!fast).then(|| ores.summary.clone());
                                             last_diff = Some(diff);
                                             last_error =
                                                 Some(router.compress_diagnostic(&ores.raw_output));
