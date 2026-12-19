@@ -24,6 +24,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -75,6 +76,21 @@ def init_git_repo(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "buggy baseline"], cwd=dst_dir, check=True)
 
 
+def check_oracle(command, repo, env, timeout_s):
+    # A generated loop may hang on inputs only exercised after swarm exits.
+    with subprocess.Popen(
+        command, shell=True, cwd=repo, env=env, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            return subprocess.CompletedProcess(command, 124, "", "oracle timeout")
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def summarize(stdout, stderr, visible, hidden, timed_out, out_of_scope, rc):
     def compact(message):
         return " ".join(message.split())[-320:]
@@ -88,8 +104,10 @@ def summarize(stdout, stderr, visible, hidden, timed_out, out_of_scope, rc):
     if rc == 0:
         if visible.returncode == hidden.returncode == 0:
             return "solved", ""
-        failed = visible if visible.returncode else hidden
-        return "oracle_fail", compact(failed.stdout + failed.stderr)
+        label, failed = ("visible", visible) if visible.returncode else ("hidden", hidden)
+        lines = (failed.stderr + "\n" + failed.stdout).splitlines()
+        useful = [line for line in lines if re.search(r"assert|panicked|error|timeout", line, re.I)]
+        return "oracle_fail", f"{label}: " + compact(" ".join(useful or lines))
     for line in reversed(stdout.splitlines()):
         if "patch apply failed attempt" in line:
             return "patch_apply_fail", compact(line)
@@ -157,9 +175,9 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         ).splitlines())
         out_of_scope = [p for p in diff_names if p not in meta["target_files"]]
 
-        vis = subprocess.run(meta["visible_oracle"], shell=True, cwd=repo, capture_output=True, text=True, env=env)
+        vis = check_oracle(meta["visible_oracle"], repo, env, timeout_s)
         shutil.copy2(hidden_src, repo / hidden_src.name)
-        hid = subprocess.run(meta["hidden_oracle"], shell=True, cwd=repo, capture_output=True, text=True, env=env)
+        hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)
 
         stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
         return {
