@@ -3,7 +3,8 @@
     "device": "Apple M1 Pro",
     "unified_memory_gb": 16,
     "safe_metal_budget_gb": 11.0,
-    "wired_limit_override_cmd": "sudo sysctl iogpu.wired_limit_mb=13312"
+    "wired_limit_override_cmd": "sudo sysctl iogpu.wired_limit_mb=13312",
+    "swap_warning_threshold_gb": 4.0
   },
   "models": [
     {
@@ -15,7 +16,9 @@
       "measured_tok_s": 112.55,
       "warm_ttft_s": 0.374,
       "thinking_tags": ["<think>", "</think>"],
-      "roles": ["diagnostic_compressor", "fast_triage", "autocomplete", "offline_smoke_test"]
+      "recommended_edit_mode": "whole",
+      "recommended_thinking": false,
+      "roles": ["fast_tier_implementer_wave1", "macro_reflector", "offline_smoke_test"]
     },
     {
       "id": "mlx-community/bitnet-b1.58-2B-4T-4bit",
@@ -26,6 +29,8 @@
       "measured_tok_s": 90.03,
       "warm_ttft_s": 1.072,
       "thinking_tags": [],
+      "recommended_edit_mode": "whole",
+      "recommended_thinking": false,
       "roles": ["ultra_low_ram_triage", "benchmark_baseline"]
     },
     {
@@ -37,54 +42,71 @@
       "measured_tok_s": 78.19,
       "warm_ttft_s": 3.056,
       "thinking_tags": ["<|channel>thought", "<channel|>"],
-      "roles": ["multimodal_edge", "fast_reasoning", "ple_benchmark"]
+      "recommended_edit_mode": "whole",
+      "recommended_thinking": false,
+      "roles": ["multimodal_edge", "lightweight_fallback_planner"]
     },
     {
       "id": "mlx-community/Qwen3.5-9B-MLX-4bit",
       "tier": "deep",
-      "status": "wifi_queue",
+      "status": "cached",
       "download_gb": 5.6,
       "peak_metal_gb": 5.8,
       "thinking_tags": ["<think>", "</think>"],
-      "roles": ["primary_coder", "multi_file_editor", "cpp_rust_implementer"],
+      "recommended_edit_mode": "auto",
+      "recommended_thinking": false,
+      "roles": ["primary_daily_driver_coder", "multi_file_editor", "cpp_rust_python_implementer"],
       "pairs_with_fast_tier_total_gb": 7.0
     },
     {
       "id": "mlx-community/gemma-4-12b-it-4bit",
       "tier": "deep",
-      "status": "wifi_queue",
+      "status": "cached",
       "download_gb": 6.74,
       "peak_metal_gb": 7.1,
       "thinking_tags": ["<|channel>thought", "<channel|>"],
-      "roles": ["architect_planner", "primary_coder", "adversarial_auditor"],
+      "recommended_edit_mode": "auto",
+      "recommended_thinking": false,
+      "roles": ["architect_planner", "adversarial_auditor", "hard_coder"],
       "pairs_with_fast_tier_total_gb": 8.3
     },
     {
       "id": "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
       "tier": "deep_tight_fit",
-      "status": "wifi_queue_optional",
+      "status": "cached",
       "download_gb": 13.5,
       "peak_metal_gb": 13.8,
       "thinking_tags": [],
-      "roles": ["solo_agentic_coder_close_other_apps"],
-      "notes": "Close browsers/Docker and raise wired_limit_mb before running solo on 16GB."
+      "recommended_edit_mode": "auto",
+      "recommended_thinking": false,
+      "roles": ["solo_heavyweight_escalation", "deep_milestone_specialist"],
+      "notes": "Solo only. Close browsers/Docker, raise wired_limit_mb=13312, and set MLX_PROMPT_CACHE_SIZE=2."
     }
   ],
   "recommended_pairings_16gb": {
-    "today_offline_zero_download": {
-      "deep_model": "mlx-community/gemma-4-e2b-it-4bit",
-      "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
-      "est_total_metal_gb": 3.73
-    },
-    "tomorrow_wifi_daily_driver": {
+    "daily_driver_9b": {
+      "profile": "wifi-9b",
       "deep_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
       "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
       "est_total_metal_gb": 7.0
     },
-    "tomorrow_wifi_max_iq": {
+    "max_iq_12b": {
+      "profile": "wifi-12b",
       "deep_model": "mlx-community/gemma-4-12b-it-4bit",
       "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
       "est_total_metal_gb": 8.3
+    },
+    "solo_moe_24b": {
+      "profile": "wifi-lfm24b",
+      "deep_model": "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
+      "fast_model": null,
+      "est_total_metal_gb": 13.8
+    },
+    "ultra_light_2b": {
+      "profile": "single-2b",
+      "deep_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
+      "fast_model": null,
+      "est_total_metal_gb": 1.16
     }
   }
 }
