@@ -11,6 +11,7 @@ use crate::json::{self, JsonValue};
 use crate::patch::{self, PatchOp};
 use crate::region::{self, EditableRegion};
 use crate::thinking;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -45,6 +46,9 @@ pub struct MlxClient {
     pub base_url: String,
     pub model: String,
     pub timeout_s: u64,
+    /// Serializes HTTP inference calls per MLX server endpoint so parallel swarm workers
+    /// never trigger concurrent Metal GPU allocations / crashes inside `mlx_lm.server`.
+    request_lock: Arc<Mutex<()>>,
 }
 
 impl MlxClient {
@@ -53,6 +57,7 @@ impl MlxClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             timeout_s,
+            request_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -105,7 +110,13 @@ impl MlxClient {
             );
         }
 
-        let resp = http::post_json(&url, &payload, None, self.timeout_s)?;
+        let resp = {
+            let _guard = self
+                .request_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            http::post_json(&url, &payload, None, self.timeout_s)?
+        };
         let choice0 = resp
             .get("choices")
             .and_then(|c| c.get_index(0))
