@@ -721,6 +721,7 @@ Repeat the full block for every change. Use only paths from the target files.",
 
         let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens, Some(false))?;
         let parsed = json::parse_first_object(&comp.content)
+            .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
             .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
 
         let approved = parsed
@@ -771,5 +772,72 @@ Repeat the full block for every change. Use only paths from the target files.",
             return Ok(None);
         }
         Ok(Some(trimmed.chars().take(240).collect()))
+    }
+}
+
+/// Escapes unescaped double quotes inside single-backtick inline code spans (e.g. `` `part == "."` ``)
+/// while ignoring multi-backtick markdown fences (```), so local 9B–12B auditor JSON findings parse
+/// cleanly without weakening fail-closed behavior.
+fn escape_backtick_quotes_in_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut chars = raw.chars().peekable();
+    let mut in_backtick = false;
+    let mut prev_backslash = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            let mut count = 1usize;
+            while chars.peek() == Some(&'`') {
+                chars.next();
+                count += 1;
+            }
+            for _ in 0..count {
+                out.push('`');
+            }
+            if count == 1 {
+                in_backtick = !in_backtick;
+            }
+            prev_backslash = false;
+            continue;
+        }
+        if ch == '"' && in_backtick && !prev_backslash {
+            out.push('\\');
+            out.push('"');
+            prev_backslash = false;
+            continue;
+        }
+        prev_backslash = ch == '\\' && !prev_backslash;
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auditor_json_sanitizer_fixes_backticked_quotes_and_preserves_fail_closed() {
+        let malformed_from_gemma = r#"```json
+{
+  "approved": false,
+  "risk_level": "high",
+  "findings": [
+    "The check `part == "."` is inconsistent with the task description."
+  ]
+}
+```"#;
+        assert!(json::parse_first_object(malformed_from_gemma).is_err());
+        let fixed = escape_backtick_quotes_in_json(malformed_from_gemma);
+        let parsed = json::parse_first_object(&fixed).expect("sanitized auditor JSON should parse");
+        assert_eq!(parsed.get("approved").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            parsed.get("risk_level").and_then(|v| v.as_str()),
+            Some("high")
+        );
+
+        // Genuinely broken / truncated JSON must still fail closed
+        let broken = r#"{"approved": true, "risk_level": "low", "findings": ["unterminated"#;
+        assert!(json::parse_first_object(&escape_backtick_quotes_in_json(broken)).is_err());
     }
 }

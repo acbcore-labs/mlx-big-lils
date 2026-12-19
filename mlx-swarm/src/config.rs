@@ -104,7 +104,7 @@ impl Default for SwarmConfig {
             workers: 3,
             workers_explicit: false,
             quorum: 0,
-            temperatures: vec![0.15, 0.45, 0.75],
+            temperatures: vec![0.15, 0.35, 0.55],
             max_repairs: 3,
             max_tokens_plan: 512,
             max_tokens_patch: 1536,
