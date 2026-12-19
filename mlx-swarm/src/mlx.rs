@@ -447,7 +447,7 @@ impl MlxClient {
         }
         if let Some(err) = prior_error {
             user.push_str(&format!(
-                "\nPrevious attempt failed verification with this diagnostic:\n```\n{err}\n```\n"
+                "\nPrevious attempt failed verification:\n```\n{err}\n```\nFix the failure against the original files above. Include all necessary changes again. Preserve tests.\n"
             ));
         }
         user.push_str(closing_instruction);
@@ -479,8 +479,8 @@ impl MlxClient {
                 .map(|(path, _)| format!("<<<FILE: {path}"))
                 .collect::<Vec<_>>().join("\n");
             (
-                format!("Update the implementation AND its callers as requested. Include necessary imports, preserve tests and unrelated code. Output every complete file exactly once. Put each label on its own line immediately followed by a fenced code block containing the full updated file. No prose. Labels in order:\n{labels}"),
-                "\nReturn all labeled files including caller changes. Check edge cases and missing values.".to_string(),
+                format!("Update the implementation AND its callers as requested. Include necessary imports, preserve tests and unrelated code. Output every complete file exactly once. Put each label on its own line followed by the complete source code. No prose. Labels in order:\n{labels}"),
+                format!("\n{task}\nReturn all labeled files. Check caller behavior for missing and boundary values."),
             )
         } else {
             (
@@ -645,7 +645,7 @@ Repeat the full block for every change. Use only paths from the target files.",
             peer_notes,
             prior_diff,
             prior_error,
-            "\nProduce a clean minimal patch against the current files above.",
+            &format!("\n{task}\nProduce minimal patches against the original files. Include every requested caller change and check missing and boundary values."),
         );
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;

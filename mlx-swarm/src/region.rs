@@ -41,7 +41,10 @@ impl EditMode {
             return self.resolve(body.lines().count(), true);
         }
         let lines: usize = snapshots.iter().map(|(_, body)| body.lines().count()).sum();
-        let bytes: usize = snapshots.iter().map(|(p, body)| p.len() + body.len() + 32).sum();
+        let bytes: usize = snapshots
+            .iter()
+            .map(|(p, body)| p.len() + body.len() + 32)
+            .sum();
         match self {
             Self::WholeFile => Self::WholeFile,
             Self::Auto if lines <= 250 && bytes <= max_tokens.saturating_mul(3) => Self::WholeFile,
@@ -153,7 +156,7 @@ pub fn parse_whole_files(
     }
 
     let mut ops = Vec::new();
-    let mut lines = raw.lines();
+    let mut lines = raw.lines().peekable();
     while let Some(line) = lines.find(|line| !line.trim().is_empty()) {
         let label = line
             .trim()
@@ -163,22 +166,26 @@ pub fn parse_whole_files(
         let base = remaining
             .remove(&rel_path)
             .ok_or_else(|| format!("unexpected or repeated file: {rel_path}"))?;
-        let open = lines.find(|line| !line.trim().is_empty()).unwrap_or("");
-        if !open.trim().starts_with("```") {
-            return Err(format!("expected fenced code for {rel_path}"));
-        }
+        // Qwen commonly emits the label and raw source without fences.
+        // Only an explicit next label (or a complete response) ends a raw file.
         let mut body = Vec::new();
-        loop {
-            let line = lines
-                .next()
-                .ok_or_else(|| format!("unclosed fence for {rel_path}"))?;
-            if line.trim() == "```" {
-                break;
-            }
-            if line.trim().starts_with("<<<FILE:") || line.trim().starts_with("```") {
-                return Err(format!("unexpected nested block for {rel_path}"));
+        while let Some(line) = lines.next_if(|l| !l.trim().starts_with("<<<FILE:")) {
+            if line.trim().starts_with("<<<") || line.trim().starts_with(">>>") {
+                return Err(format!("unexpected edit marker for {rel_path}"));
             }
             body.push(line);
+        }
+        while body.last().is_some_and(|l| l.trim().is_empty()) {
+            body.pop();
+        }
+        if body.first().is_some_and(|l| l.trim().starts_with("```")) {
+            body.remove(0);
+            if body.pop().map(str::trim) != Some("```") {
+                return Err(format!("unclosed fence for {rel_path}"));
+            }
+        }
+        if body.iter().any(|l| l.trim().starts_with("```")) {
+            return Err(format!("unexpected nested block for {rel_path}"));
         }
         let mut content = body.join("\n");
         if content.trim().is_empty() {
@@ -274,7 +281,14 @@ mod tests {
                 content: "new\n".into()
             }]
         );
+        let unfenced = "<<<FILE: b\nsame\n\n<<<FILE: a\nnew";
+        assert_eq!(
+            parse_whole_files(unfenced, &files),
+            parse_whole_files(raw, &files)
+        );
         for invalid in [
+            unfenced.replace("new", "<<<SEARCH"),
+            unfenced.replace("FILE: a", "FILE: ../a"),
             raw.replace("FILE: a", "FILE: b"),
             raw.replace("FILE: a", "FILE: c"),
             raw.replace("FILE: a", "FILE: ../a"),
