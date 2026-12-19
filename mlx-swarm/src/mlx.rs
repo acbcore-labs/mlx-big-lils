@@ -483,11 +483,11 @@ impl MlxClient {
         let multi = file_snapshots.len() > 1;
         let (role_header, closing) = if multi {
             let labels = file_snapshots.iter()
-                .map(|(path, _)| format!("<<<FILE: {path}"))
+                .map(|(path, _)| format!("### FILE: {path}"))
                 .collect::<Vec<_>>().join("\n");
             (
-                format!("Update the implementation AND its callers as requested. Include necessary imports, preserve tests and unrelated code. Output every complete file exactly once. Put each label on its own line followed by the complete source code. No prose. Labels in order:\n{labels}"),
-                format!("\n{task}\nReturn all labeled files. Check caller behavior for missing and boundary values."),
+                format!("Update the implementation AND its callers as requested. Include necessary imports, preserve tests and unrelated code. Output every complete file exactly once. Put each label on its own line followed by a fenced code block (or raw source code). No prose. Labels in order:\n{labels}"),
+                format!("\n{task}\nReturn all labeled files using `### FILE: <path>` headers. Check caller behavior for missing and boundary values."),
             )
         } else {
             (

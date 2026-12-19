@@ -141,6 +141,20 @@ pub fn extract_single_code_block(raw: &str) -> Result<String, String> {
     Err("model response did not contain a fenced code block".to_string())
 }
 
+fn parse_whole_file_label(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("### FILE:") {
+        return Some(rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("<<<FILE:") {
+        return Some(rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("=== FILE:") {
+        return Some(rest.trim().trim_end_matches("===").trim());
+    }
+    None
+}
+
 /// Multi-file responses must cover the complete target set. Never infer
 /// a filename from block order, or apply a prefix of a malformed response.
 pub fn parse_whole_files(
@@ -158,18 +172,15 @@ pub fn parse_whole_files(
     let mut ops = Vec::new();
     let mut lines = raw.lines().peekable();
     while let Some(line) = lines.find(|line| !line.trim().is_empty()) {
-        let label = line
-            .trim()
-            .strip_prefix("<<<FILE:")
-            .ok_or("expected <<<FILE: path")?;
+        let label = parse_whole_file_label(line).ok_or("expected ### FILE: path")?;
         let rel_path = sanitize_rel_path(label)?;
         let base = remaining
             .remove(&rel_path)
             .ok_or_else(|| format!("unexpected or repeated file: {rel_path}"))?;
-        // Qwen commonly emits the label and raw source without fences.
+        // Models commonly emit the label and raw source or a fenced code block.
         // Only an explicit next label (or a complete response) ends a raw file.
         let mut body = Vec::new();
-        while let Some(line) = lines.next_if(|l| !l.trim().starts_with("<<<FILE:")) {
+        while let Some(line) = lines.next_if(|l| parse_whole_file_label(l).is_none()) {
             if line.trim().starts_with("<<<") || line.trim().starts_with(">>>") {
                 return Err(format!("unexpected edit marker for {rel_path}"));
             }
@@ -284,6 +295,16 @@ mod tests {
         let unfenced = "<<<FILE: b\nsame\n\n<<<FILE: a\nnew";
         assert_eq!(
             parse_whole_files(unfenced, &files),
+            parse_whole_files(raw, &files)
+        );
+        let markdown_labeled = "### FILE: b\n```rust\nsame\n```\n\n### FILE: a\n```rust\nnew\n```";
+        assert_eq!(
+            parse_whole_files(markdown_labeled, &files),
+            parse_whole_files(raw, &files)
+        );
+        let eq_labeled = "=== FILE: b ===\nsame\n\n=== FILE: a ===\nnew";
+        assert_eq!(
+            parse_whole_files(eq_labeled, &files),
             parse_whole_files(raw, &files)
         );
         for invalid in [
