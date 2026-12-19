@@ -1,0 +1,18 @@
+{
+  "deep_url": "127.0.0.1:8080",
+  "deep_model": "mlx-community/gemma-4-e2b-it-4bit",
+  "fast_url": "127.0.0.1:8081",
+  "fast_model": "mlx-community/Qwen3.5-2B-MLX-4bit",
+  "workers": 3,
+  "temperatures": [0.15, 0.45, 0.75],
+  "max_repairs": 3,
+  "repo_map_chars": 6000,
+  "oracle_timeout_s": 120,
+  "enable_planner": true,
+  "enable_tdd": false,
+  "enable_auditor": true,
+  "enable_lsp": false,
+  "jev_model": "typesafe/jev-1.16",
+  "jev_convergence_threshold": 0.45,
+  "jev_merge_threshold": 0.75
+}

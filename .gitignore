@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.mlx-swarm/
+mlx-swarm/target/
+mlx-2b-bench/.venv/
+__pycache__/
+*.pyc
+.DS_Store

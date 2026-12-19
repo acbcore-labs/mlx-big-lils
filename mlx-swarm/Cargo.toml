@@ -1,0 +1,18 @@
+[package]
+name = "mlx-swarm"
+version = "0.3.0"
+edition = "2021"
+description = "Zero-dependency local MLX multi-role coding swarm orchestrator with git worktree sandboxes, compiler/sanitizer oracles, headless LSP, SQLite blackboard, and Jev 1.16 decision routing."
+
+[dependencies]
+# Intentionally zero external crates:
+# - Compiles completely offline in ~2s (0 bytes downloaded on hotspot data)
+# - Zero supply-chain or OpenSSL/rustls build friction on Apple Silicon
+# - Uses pure std for HTTP/1.1, JSON, threads, LSP stdio, and macOS native
+#   /usr/bin/curl (TLS for Jev 1.16) + /usr/bin/sqlite3 (WAL blackboard)
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

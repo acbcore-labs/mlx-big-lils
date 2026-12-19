@@ -1,0 +1,625 @@
+use mlx_swarm::blackboard::Blackboard;
+use mlx_swarm::cartographer::{Language, RepoGraph};
+use mlx_swarm::config::{normalize_endpoint, SwarmConfig};
+use mlx_swarm::daemon;
+use mlx_swarm::json::JsonValue;
+use mlx_swarm::lsp::HeadlessLsp;
+use mlx_swarm::memory::RepoMemory;
+use mlx_swarm::router::SwarmRouter;
+use mlx_swarm::swarm;
+use mlx_swarm::worktree;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!(
+        "mlx-swarm v0.3.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
+         USAGE:\n\
+         \x20 mlx-swarm run --task <DESC> [OPTIONS]\n\
+         \x20 mlx-swarm plan --task <DESC> [--repo <DIR>] [--file <REL>] [--config <FILE>]\n\
+         \x20 mlx-swarm map [--repo <DIR>] [--task <QUERY>] [--file <REL>] [--max-chars <N>]\n\
+         \x20 mlx-swarm daemon [--repo <DIR>] [--socket <PATH>] [--lsp] [--config <FILE>]\n\
+         \x20 mlx-swarm client --op <ping|status|reindex|map|hover|run|shutdown> [--socket <PATH>] [...]\n\
+         \x20 mlx-swarm lsp-hover --file <PATH> --line <0-BASED> --col <0-BASED> [--repo <DIR>] [--lsp-bin <BIN>]\n\
+         \x20 mlx-swarm history [--repo <DIR>] [--limit <N>]\n\
+         \x20 mlx-swarm stats [--repo <DIR>]\n\
+         \x20 mlx-swarm audit [--repo <DIR>] [--run <RUN_ID>] [--limit <N>]\n\
+         \x20 mlx-swarm note --text <LESSON> [--tag <TAG>] [--repo <DIR>]\n\
+         \x20 mlx-swarm notes [--repo <DIR>] [--task <QUERY>]\n\
+         \x20 mlx-swarm apply --patch <FILE> [--repo <DIR>]\n\
+         \x20 mlx-swarm jev-ping [--config <FILE>]\n\
+         \x20 mlx-swarm doctor [--config <FILE>]\n\n\
+         RUN OPTIONS:\n\
+         \x20 --repo <DIR>          Target git repository (default: . or $SWARM_REPO)\n\
+         \x20 --file <REL>          Focus file relative to repo (repeatable)\n\
+         \x20 --task <DESC>         Task description (or $SWARM_TASK)\n\
+         \x20 --oracle <CMD>        Verification command (default: auto-detected)\n\
+         \x20 --workers <N>         Parallel git worktree workers (default: 3)\n\
+         \x20 --quorum <N>          Early-stop once N workers pass oracle (default: 0 = run all)\n\
+         \x20 --max-repairs <N>     Max compiler repair turns per worker (default: 3)\n\
+         \x20 --deep                Enable Meso milestone decomposition on isolated staging worktree\n\
+         \x20 --no-auto-tier        Always use Deep tier (disable Jev/heuristic fast-tier routing)\n\
+         \x20 --deep-url <URL>      Deep-tier MLX server (default: 127.0.0.1:8080)\n\
+         \x20 --deep-model <ID>     Deep-tier model ID\n\
+         \x20 --fast-url <URL>      Fast-tier MLX server (default: 127.0.0.1:8081)\n\
+         \x20 --fast-model <ID>     Fast-tier model ID\n\
+         \x20 --config <FILE>       JSON config file\n\
+         \x20 --tdd                 Enable Red-Team Test Engineer stage\n\
+         \x20 --lsp                 Enable Headless LSP type grounding\n\
+         \x20 --no-planner          Skip Architect Planner (requires --file)\n\
+         \x20 --no-auditor          Skip Adversarial Auditor gate\n\
+         \x20 --offline             Force offline mode (skip Jev even if key is set)\n\
+         \x20 --apply               Apply winning diff to repo under OS flock if approved\n"
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+
+    let result = match sub {
+        "run" => cmd_run(rest),
+        "plan" => cmd_plan(rest),
+        "map" => cmd_map(rest),
+        "daemon" => cmd_daemon(rest),
+        "client" => cmd_client(rest),
+        "lsp-hover" => cmd_lsp_hover(rest),
+        "history" => cmd_history(rest),
+        "stats" => cmd_stats(rest),
+        "audit" => cmd_audit(rest),
+        "note" => cmd_note(rest),
+        "notes" => cmd_notes(rest),
+        "apply" => cmd_apply(rest),
+        "jev-ping" => cmd_jev_ping(rest),
+        "doctor" => cmd_doctor(rest),
+        other => Err(format!("unknown subcommand `{other}` (run `mlx-swarm --help`)")),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct ParsedArgs {
+    config_file: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    files: Vec<String>,
+    task: Option<String>,
+    oracle: Option<String>,
+    workers: Option<usize>,
+    quorum: Option<usize>,
+    max_repairs: Option<usize>,
+    deep_url: Option<String>,
+    deep_model: Option<String>,
+    fast_url: Option<String>,
+    fast_model: Option<String>,
+    max_chars: Option<usize>,
+    limit: Option<usize>,
+    line: Option<u32>,
+    col: Option<u32>,
+    lsp_bin: Option<String>,
+    patch_file: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    op: Option<String>,
+    run_id: Option<String>,
+    text: Option<String>,
+    tags: Vec<String>,
+    deep: bool,
+    no_auto_tier: bool,
+    tdd: bool,
+    lsp: bool,
+    no_planner: bool,
+    no_auditor: bool,
+    offline: bool,
+    apply: bool,
+}
+
+fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut p = ParsedArgs {
+        config_file: None,
+        repo: None,
+        files: Vec::new(),
+        task: None,
+        oracle: None,
+        workers: None,
+        quorum: None,
+        max_repairs: None,
+        deep_url: None,
+        deep_model: None,
+        fast_url: None,
+        fast_model: None,
+        max_chars: None,
+        limit: None,
+        line: None,
+        col: None,
+        lsp_bin: None,
+        patch_file: None,
+        socket: None,
+        op: None,
+        run_id: None,
+        text: None,
+        tags: Vec::new(),
+        deep: false,
+        no_auto_tier: false,
+        tdd: false,
+        lsp: false,
+        no_planner: false,
+        no_auditor: false,
+        offline: false,
+        apply: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+
+        match flag {
+            "--config" => p.config_file = Some(PathBuf::from(next_val(&mut i, "--config")?)),
+            "--repo" => p.repo = Some(PathBuf::from(next_val(&mut i, "--repo")?)),
+            "--file" => p.files.push(next_val(&mut i, "--file")?),
+            "--task" => p.task = Some(next_val(&mut i, "--task")?),
+            "--oracle" => p.oracle = Some(next_val(&mut i, "--oracle")?),
+            "--workers" => {
+                p.workers = Some(
+                    next_val(&mut i, "--workers")?
+                        .parse()
+                        .map_err(|_| "--workers must be a positive integer")?,
+                )
+            }
+            "--quorum" => {
+                p.quorum = Some(
+                    next_val(&mut i, "--quorum")?
+                        .parse()
+                        .map_err(|_| "--quorum must be a non-negative integer")?,
+                )
+            }
+            "--max-repairs" => {
+                p.max_repairs = Some(
+                    next_val(&mut i, "--max-repairs")?
+                        .parse()
+                        .map_err(|_| "--max-repairs must be a positive integer")?,
+                )
+            }
+            "--deep-url" => p.deep_url = Some(next_val(&mut i, "--deep-url")?),
+            "--deep-model" => p.deep_model = Some(next_val(&mut i, "--deep-model")?),
+            "--fast-url" => p.fast_url = Some(next_val(&mut i, "--fast-url")?),
+            "--fast-model" => p.fast_model = Some(next_val(&mut i, "--fast-model")?),
+            "--max-chars" => {
+                p.max_chars = Some(
+                    next_val(&mut i, "--max-chars")?
+                        .parse()
+                        .map_err(|_| "--max-chars must be an integer")?,
+                )
+            }
+            "--limit" => {
+                p.limit = Some(
+                    next_val(&mut i, "--limit")?
+                        .parse()
+                        .map_err(|_| "--limit must be an integer")?,
+                )
+            }
+            "--line" => {
+                p.line = Some(
+                    next_val(&mut i, "--line")?
+                        .parse()
+                        .map_err(|_| "--line must be a 0-based integer")?,
+                )
+            }
+            "--col" => {
+                p.col = Some(
+                    next_val(&mut i, "--col")?
+                        .parse()
+                        .map_err(|_| "--col must be a 0-based integer")?,
+                )
+            }
+            "--lsp-bin" => p.lsp_bin = Some(next_val(&mut i, "--lsp-bin")?),
+            "--lsp" => p.lsp = true,
+            "--patch" => p.patch_file = Some(PathBuf::from(next_val(&mut i, "--patch")?)),
+            "--socket" => p.socket = Some(PathBuf::from(next_val(&mut i, "--socket")?)),
+            "--op" => p.op = Some(next_val(&mut i, "--op")?),
+            "--run" => p.run_id = Some(next_val(&mut i, "--run")?),
+            "--text" => p.text = Some(next_val(&mut i, "--text")?),
+            "--tag" => p.tags.push(next_val(&mut i, "--tag")?),
+            "--deep" => p.deep = true,
+            "--no-auto-tier" => p.no_auto_tier = true,
+            "--tdd" => p.tdd = true,
+            "--no-planner" => p.no_planner = true,
+            "--no-auditor" => p.no_auditor = true,
+            "--offline" => p.offline = true,
+            "--apply" => p.apply = true,
+            other => return Err(format!("unrecognized flag: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(p)
+}
+
+fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
+    let mut cfg = SwarmConfig::load(p.config_file.as_deref())?;
+    if let Some(ref r) = p.repo {
+        cfg.repo_root = r.clone();
+    }
+    if let Some(ref o) = p.oracle {
+        cfg.oracle_cmd = Some(o.clone());
+    }
+    if let Some(w) = p.workers {
+        cfg.workers = w.max(1);
+    }
+    if let Some(q) = p.quorum {
+        cfg.quorum = q;
+    }
+    if let Some(m) = p.max_repairs {
+        cfg.max_repairs = m.max(1);
+    }
+    if let Some(ref u) = p.deep_url {
+        cfg.deep_url = normalize_endpoint(u);
+    }
+    if let Some(ref m) = p.deep_model {
+        cfg.deep_model = m.clone();
+    }
+    if let Some(ref u) = p.fast_url {
+        cfg.fast_url = normalize_endpoint(u);
+    }
+    if let Some(ref m) = p.fast_model {
+        cfg.fast_model = m.clone();
+    }
+    if let Some(mc) = p.max_chars {
+        cfg.repo_map_chars = mc;
+    }
+    if let Some(ref bin) = p.lsp_bin {
+        cfg.lsp_bin = Some(bin.clone());
+    }
+    if p.deep {
+        cfg.deep_decompose = true;
+    }
+    if p.no_auto_tier {
+        cfg.auto_tier = false;
+    }
+    if p.tdd {
+        cfg.enable_tdd = true;
+    }
+    if p.lsp {
+        cfg.enable_lsp = true;
+    }
+    if p.no_planner {
+        cfg.enable_planner = false;
+    }
+    if p.no_auditor {
+        cfg.enable_auditor = false;
+    }
+    if p.offline {
+        cfg.offline_only = true;
+    }
+    if p.apply {
+        cfg.apply_winner = true;
+    }
+    Ok(cfg)
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let task = p
+        .task
+        .or_else(|| env::var("SWARM_TASK").ok())
+        .ok_or("missing --task <DESC> (or SWARM_TASK)")?;
+
+    let mut files = p.files;
+    if files.is_empty() {
+        if let Ok(f) = env::var("SWARM_FILE") {
+            if !f.trim().is_empty() {
+                files.push(f);
+            }
+        }
+    }
+
+    let outcome = swarm::execute_swarm(&cfg, &task, &files)?;
+
+    println!("\n=== SWARM SUMMARY ({}) ===", outcome.run_id);
+    println!(
+        "Judge: {} | Winner: {:?} | Confidence: {:.2} | Elapsed: {:.2}s | Jev Cost: ${:.6}",
+        outcome.judge_engine,
+        outcome.winner_id,
+        outcome.confidence,
+        outcome.elapsed_s,
+        outcome.jev_cost_usd
+    );
+    if let Some(ref av) = outcome.audit {
+        println!(
+            "Adversarial Auditor: {} (risk={})",
+            if av.approved { "APPROVED" } else { "VETOED" },
+            av.risk_level
+        );
+        for f in &av.findings {
+            println!("  - {f}");
+        }
+    }
+    if let Some(ref pf) = outcome.patch_file {
+        println!("Saved patch: {}", pf.display());
+    }
+    if let Some(ref diff) = outcome.winning_diff {
+        println!("\n=== WINNING DIFF ===\n{diff}");
+    } else {
+        println!("\nNo candidate passed verification.");
+        for c in &outcome.candidates {
+            println!(
+                "  worker {} (T={:.2}, attempts={}): {}",
+                c.id, c.temperature, c.attempts, c.oracle_summary
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_plan(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let task = p.task.ok_or("missing --task <DESC>")?;
+    let graph = RepoGraph::index(&cfg.repo_root)?;
+    let map = graph.render_map_for_task(&task, &p.files, cfg.repo_map_chars);
+    let mem = RepoMemory::open(&cfg.repo_root)?;
+    let lessons = mem.render_relevant(&task, 6, 1200);
+    let router = SwarmRouter::from_config(&cfg);
+    let plan = router.deep.plan_task(
+        &task,
+        &p.files,
+        &map,
+        if lessons.is_empty() { None } else { Some(&lessons) },
+        cfg.max_tokens_plan,
+    )?;
+    println!("Target files: {:?}", plan.target_files);
+    println!("Complexity:   {}", plan.complexity);
+    println!("Test plan:    {}", plan.test_strategy);
+    println!("Invariants:");
+    for inv in &plan.invariants {
+        println!("  - {inv}");
+    }
+    Ok(())
+}
+
+fn cmd_map(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let repo = p.repo.unwrap_or_else(|| PathBuf::from("."));
+    let max_chars = p.max_chars.unwrap_or(6000);
+    let graph = RepoGraph::index(&repo)?;
+    if let Some(ref query) = p.task {
+        println!("{}", graph.render_map_for_task(query, &p.files, max_chars));
+    } else {
+        println!("{}", graph.render_map(&p.files, max_chars));
+    }
+    Ok(())
+}
+
+fn cmd_daemon(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let sock = p
+        .socket
+        .unwrap_or_else(|| PathBuf::from(daemon::DEFAULT_SOCKET_PATH));
+    daemon::serve_daemon(cfg, &sock)
+}
+
+fn cmd_client(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let sock = p
+        .socket
+        .unwrap_or_else(|| PathBuf::from(daemon::DEFAULT_SOCKET_PATH));
+    let op = p
+        .op
+        .ok_or("missing --op <ping|status|reindex|map|hover|run|shutdown>")?;
+
+    let mut req = JsonValue::from_pairs([("op", JsonValue::from(op.as_str()))]);
+    if let Some(ref t) = p.task {
+        req.insert("task", JsonValue::from(t.as_str()));
+    }
+    if !p.files.is_empty() {
+        req.insert(
+            "files",
+            JsonValue::array(p.files.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+        );
+        req.insert("file", JsonValue::from(p.files[0].as_str()));
+    }
+    if let Some(mc) = p.max_chars {
+        req.insert("max_chars", JsonValue::from(mc));
+    }
+    if let Some(l) = p.line {
+        req.insert("line", JsonValue::from(l as u64));
+    }
+    if let Some(c) = p.col {
+        req.insert("col", JsonValue::from(c as u64));
+    }
+    if p.apply {
+        req.insert("apply", JsonValue::from(true));
+    }
+
+    let resp = daemon::send_client_request(&sock, &req)?;
+    println!("{}", resp.to_json_string());
+    Ok(())
+}
+
+fn cmd_lsp_hover(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let repo = p.repo.unwrap_or_else(|| PathBuf::from("."));
+    let file = p.files.first().ok_or("missing --file <PATH>")?;
+    let line = p.line.ok_or("missing --line <0-BASED>")?;
+    let col = p.col.ok_or("missing --col <0-BASED>")?;
+    let full = if Path::new(file).is_absolute() {
+        PathBuf::from(file)
+    } else {
+        repo.join(file)
+    };
+    let lang = Language::from_path(&full).unwrap_or(Language::Cpp);
+    let bin = p
+        .lsp_bin
+        .as_deref()
+        .unwrap_or_else(|| HeadlessLsp::default_binary(lang));
+    let mut lsp = HeadlessLsp::start(bin, &repo)?;
+    lsp.open_file(&full, lang.lsp_id())?;
+    let hover = lsp.hover(&full, line, col)?;
+    lsp.shutdown();
+    match hover {
+        Some(h) => println!("{h}"),
+        None => println!("(no hover info at {file}:{line}:{col})"),
+    }
+    Ok(())
+}
+
+fn cmd_history(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let db = cfg.repo_root.join(&cfg.blackboard_db);
+    let jsonl = cfg.repo_root.join(&cfg.telemetry_jsonl);
+    let bb = Blackboard::open(&db, &jsonl)?;
+    let out = bb.recent_runs(p.limit.unwrap_or(15))?;
+    if out.trim().is_empty() {
+        println!("No swarm runs recorded yet.");
+    } else {
+        print!("{out}");
+    }
+    Ok(())
+}
+
+fn cmd_stats(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let db = cfg.repo_root.join(&cfg.blackboard_db);
+    let jsonl = cfg.repo_root.join(&cfg.telemetry_jsonl);
+    let bb = Blackboard::open(&db, &jsonl)?;
+    let out = bb.model_stats()?;
+    if out.trim().is_empty() {
+        println!("No swarm runs recorded yet.");
+    } else {
+        print!("{out}");
+    }
+    Ok(())
+}
+
+fn cmd_audit(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let db = cfg.repo_root.join(&cfg.blackboard_db);
+    let jsonl = cfg.repo_root.join(&cfg.telemetry_jsonl);
+    let bb = Blackboard::open(&db, &jsonl)?;
+    let out = bb.audit_trail(p.run_id.as_deref(), p.limit.unwrap_or(40))?;
+    if out.trim().is_empty() {
+        println!("No audit trail entries recorded yet.");
+    } else {
+        print!("{out}");
+    }
+    Ok(())
+}
+
+fn cmd_note(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let repo = p.repo.unwrap_or_else(|| PathBuf::from("."));
+    let text = p.text.ok_or("missing --text <LESSON>")?;
+    let mem = RepoMemory::open(&repo)?;
+    mem.add_lesson("user", &p.tags, &text)?;
+    println!("Saved institutional repo note to {}/.mlx-swarm/lessons.jsonl", repo.display());
+    Ok(())
+}
+
+fn cmd_notes(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let repo = p.repo.unwrap_or_else(|| PathBuf::from("."));
+    let mem = RepoMemory::open(&repo)?;
+    if let Some(ref query) = p.task {
+        let out = mem.render_relevant(query, 12, 4000);
+        if out.trim().is_empty() {
+            println!("No institutional notes recorded yet.");
+        } else {
+            print!("{out}");
+        }
+    } else {
+        let all = mem.load_all();
+        if all.is_empty() {
+            println!("No institutional notes recorded yet.");
+        } else {
+            for (idx, l) in all.iter().enumerate() {
+                let tag_s = if l.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", l.tags.join(", "))
+                };
+                println!("{}. [{}]{} {}", idx + 1, l.source, tag_s, l.text);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_apply(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let repo = p.repo.unwrap_or_else(|| PathBuf::from("."));
+    let patch_path = p.patch_file.ok_or("missing --patch <FILE>")?;
+    let diff = fs::read_to_string(&patch_path)
+        .map_err(|e| format!("failed reading {}: {e}", patch_path.display()))?;
+    worktree::apply_diff_to_repo(&repo, &diff)?;
+    println!("Applied {} cleanly to {} (under OS flock)", patch_path.display(), repo.display());
+    Ok(())
+}
+
+fn cmd_jev_ping(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let jev = mlx_swarm::decision::JevClient::from_config(&cfg)
+        .ok_or("Jev is not configured (set JEV_API_KEY and JEV_API_URL in .env or env)")?;
+    let t0 = std::time::Instant::now();
+    let (model, prob, cost) = jev.ping()?;
+    println!(
+        "Jev OK | model={model} | noul={prob:.3} | latency={}ms | cost=${cost:.6}",
+        t0.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), String> {
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    let router = SwarmRouter::from_config(&cfg);
+    println!("mlx-swarm doctor:");
+    println!(
+        "  Deep MLX ({}) : {}",
+        router.deep.base_url,
+        if router.deep.is_healthy() { "ONLINE" } else { "OFFLINE" }
+    );
+    println!(
+        "  Fast MLX ({}) : {}",
+        cfg.fast_url,
+        if router.fast_available { "ONLINE (dedicated 2-tier)" } else { "OFFLINE (falls back to Deep)" }
+    );
+    println!(
+        "  Jev 1.16 Judge : {}",
+        if cfg.offline_only {
+            "DISABLED (--offline)".to_string()
+        } else if cfg.jev_api_key.is_some() && cfg.jev_api_url.is_some() {
+            format!(
+                "CONFIGURED (model={} | endpoint={})",
+                cfg.jev_model,
+                cfg.jev_api_url.as_deref().unwrap_or("")
+            )
+        } else {
+            "OFFLINE FALLBACK (set JEV_API_KEY + JEV_API_URL in .env)".to_string()
+        }
+    );
+    Ok(())
+}
