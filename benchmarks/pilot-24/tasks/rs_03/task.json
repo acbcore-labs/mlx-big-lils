@@ -1,0 +1,12 @@
+{
+  "task_id": "rs_03",
+  "language": "rust",
+  "category": "localized",
+  "holdout": false,
+  "target_files": [
+    "lib.rs"
+  ],
+  "prompt": "Fix `dedup_preserve_order(items: &[i32]) -> Vec<i32>` in `lib.rs` so duplicate values anywhere in the slice (not just adjacent ones) are removed while preserving first-seen order.",
+  "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+}

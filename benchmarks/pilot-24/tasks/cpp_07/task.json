@@ -1,0 +1,13 @@
+{
+  "task_id": "cpp_07",
+  "language": "cpp",
+  "category": "caller",
+  "holdout": false,
+  "target_files": [
+    "stats.hpp",
+    "report.hpp"
+  ],
+  "prompt": "Update `mean_checked(const std::vector<double>& xs)` in `stats.hpp` to return `std::optional<double>` (empty on empty vector), and update `format_mean` in `report.hpp` to return `\"N/A\"` when empty.",
+  "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+}

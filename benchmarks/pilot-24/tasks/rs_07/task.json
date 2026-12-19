@@ -1,0 +1,13 @@
+{
+  "task_id": "rs_07",
+  "language": "rust",
+  "category": "caller",
+  "holdout": false,
+  "target_files": [
+    "audit.rs",
+    "lib.rs"
+  ],
+  "prompt": "Change `AuditState` in `audit.rs` so `Unavailable` is a distinct variant that fails closed (`can_apply(&self) -> bool` returns true ONLY for `Approved` or `Disabled`), and update `decide_apply` in `lib.rs` to use it.",
+  "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+}

@@ -1,0 +1,296 @@
+[
+  {
+    "task_id": "py_01",
+    "language": "python",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "math_utils.py"
+    ],
+    "prompt": "Fix `sum_to_n(n)` in `math_utils.py` so it returns the inclusive sum 1 + 2 + ... + n (and 0 for n <= 0).",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_02",
+    "language": "python",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "slug.py"
+    ],
+    "prompt": "Fix `slugify(text)` in `slug.py` so consecutive non-alphanumeric characters collapse into a single hyphen and leading/trailing hyphens are stripped.",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_03",
+    "language": "python",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "cache.py"
+    ],
+    "prompt": "Fix `LRUCache.get` in `cache.py` so accessing an existing key refreshes its recency (moving it to most-recently-used) before eviction.",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_04",
+    "language": "python",
+    "category": "boundary",
+    "holdout": true,
+    "target_files": [
+      "window.py"
+    ],
+    "prompt": "Fix `moving_average(values, k)` in `window.py` so it raises ValueError when k <= 0 and returns an empty list when len(values) < k.",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_05",
+    "language": "python",
+    "category": "boundary",
+    "holdout": false,
+    "target_files": [
+      "intervals.py"
+    ],
+    "prompt": "Fix `merge_intervals(spans)` in `intervals.py` so it handles empty input, unsorted spans, and touching endpoints (e.g. [1,3] and [3,5] merge into [1,5]).",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_06",
+    "language": "python",
+    "category": "boundary",
+    "holdout": false,
+    "target_files": [
+      "parse_kv.py"
+    ],
+    "prompt": "Fix `parse_env_line(line)` in `parse_kv.py` so values containing '=' characters are preserved intact (split only on the first '='), and surrounding matching quotes are stripped.",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_07",
+    "language": "python",
+    "category": "caller",
+    "holdout": false,
+    "target_files": [
+      "pricing.py",
+      "checkout.py"
+    ],
+    "prompt": "Update `apply_discount(cents, pct)` in `pricing.py` to accept an optional `max_discount_cents: int | None = None` cap, and update `checkout_total` in `checkout.py` to pass `max_discount_cents=500`.",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "py_08",
+    "language": "python",
+    "category": "caller",
+    "holdout": true,
+    "target_files": [
+      "validator.py",
+      "pipeline.py"
+    ],
+    "prompt": "Update `validate_record(rec)` in `validator.py` to return `(ok: bool, reason: str)` instead of just `bool`, and update `filter_valid` in `pipeline.py` to unpack it cleanly.",
+    "visible_oracle": "python3 test_visible.py",
+    "hidden_oracle": "python3 test_hidden.py"
+  },
+  {
+    "task_id": "cpp_01",
+    "language": "cpp",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "tree.hpp"
+    ],
+    "prompt": "Fix `is_leaf(const Node* n)` in `tree.hpp` so it returns true only when `n` is non-null AND both `left` and `right` children are nullptr.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_02",
+    "language": "cpp",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "bsearch.hpp"
+    ],
+    "prompt": "Fix `binary_search_idx` in `bsearch.hpp` so it finds elements at the last index (`hi` inclusive) and avoids signed integer midpoint overflow.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_03",
+    "language": "cpp",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "clamp.hpp"
+    ],
+    "prompt": "Fix `clamp_val(x, lo, hi)` in `clamp.hpp` so values above `hi` return `hi` and values below `lo` return `lo`.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_04",
+    "language": "cpp",
+    "category": "boundary",
+    "holdout": true,
+    "target_files": [
+      "ring.hpp"
+    ],
+    "prompt": "Fix `RingBuf::push` in `ring.hpp` so pushing when full returns false instead of overwriting unread items, and `pop` wraps the head index cleanly.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_05",
+    "language": "cpp",
+    "category": "boundary",
+    "holdout": false,
+    "target_files": [
+      "sat_add.hpp"
+    ],
+    "prompt": "Fix `saturating_add_u32(a, b)` in `sat_add.hpp` so it returns `UINT32_MAX` instead of wrapping around on overflow.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_06",
+    "language": "cpp",
+    "category": "boundary",
+    "holdout": false,
+    "target_files": [
+      "trim.hpp"
+    ],
+    "prompt": "Fix `trim_ascii(std::string_view s)` in `trim.hpp` so all-whitespace and empty strings return an empty `string_view` without unsigned underflow.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_07",
+    "language": "cpp",
+    "category": "caller",
+    "holdout": false,
+    "target_files": [
+      "stats.hpp",
+      "report.hpp"
+    ],
+    "prompt": "Update `mean_checked(const std::vector<double>& xs)` in `stats.hpp` to return `std::optional<double>` (empty on empty vector), and update `format_mean` in `report.hpp` to return `\"N/A\"` when empty.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "cpp_08",
+    "language": "cpp",
+    "category": "caller",
+    "holdout": true,
+    "target_files": [
+      "rate.hpp",
+      "limiter.hpp"
+    ],
+    "prompt": "Update `TokenBucket::try_take(int n)` in `rate.hpp` to accept `int n` (default 1) instead of always taking 1 token, and update `Limiter::allow_batch(int n)` in `limiter.hpp` to call `bucket_.try_take(n)` atomically.",
+    "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_01",
+    "language": "rust",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "lib.rs"
+    ],
+    "prompt": "Fix `remaining_capacity(capacity, used)` in `lib.rs` to use `saturating_sub` so it returns 0 instead of panicking when `used > capacity`.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_02",
+    "language": "rust",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "lib.rs"
+    ],
+    "prompt": "Fix `count_vowels(s: &str)` in `lib.rs` so uppercase vowels (`A, E, I, O, U`) are counted as well as lowercase.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_03",
+    "language": "rust",
+    "category": "localized",
+    "holdout": false,
+    "target_files": [
+      "lib.rs"
+    ],
+    "prompt": "Fix `dedup_preserve_order(items: &[i32]) -> Vec<i32>` in `lib.rs` so duplicate values anywhere in the slice (not just adjacent ones) are removed while preserving first-seen order.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_04",
+    "language": "rust",
+    "category": "boundary",
+    "holdout": true,
+    "target_files": [
+      "lib.rs"
+    ],
+    "prompt": "Fix `truncate_utf8(s: &str, max_bytes: usize) -> &str` in `lib.rs` so it never panics when `max_bytes` lands inside a multi-byte UTF-8 character.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_05",
+    "language": "rust",
+    "category": "boundary",
+    "holdout": false,
+    "target_files": [
+      "lib.rs"
+    ],
+    "prompt": "Fix `safe_path_join(rel: &str) -> Result<String, &'static str>` in `lib.rs` so it rejects absolute paths, `..` traversal components, and empty paths.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_06",
+    "language": "rust",
+    "category": "boundary",
+    "holdout": false,
+    "target_files": [
+      "lib.rs"
+    ],
+    "prompt": "Fix `median_sorted(xs: &[i32]) -> Option<f64>` in `lib.rs` so empty slices return `None` and even-length slices return the average of the two middle elements.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_07",
+    "language": "rust",
+    "category": "caller",
+    "holdout": false,
+    "target_files": [
+      "audit.rs",
+      "lib.rs"
+    ],
+    "prompt": "Change `AuditState` in `audit.rs` so `Unavailable` is a distinct variant that fails closed (`can_apply(&self) -> bool` returns true ONLY for `Approved` or `Disabled`), and update `decide_apply` in `lib.rs` to use it.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  },
+  {
+    "task_id": "rs_08",
+    "language": "rust",
+    "category": "caller",
+    "holdout": true,
+    "target_files": [
+      "judge.rs",
+      "lib.rs"
+    ],
+    "prompt": "Update `select_valid_winner(chosen: Option<usize>, passing_ids: &[usize])` in `judge.rs` so an out-of-set ID falls back to the first passing ID (instead of returning `None`), and wire `pick_or_fallback` in `lib.rs` to use it.",
+    "visible_oracle": "rustc --test lib.rs -o test_vis && ./test_vis && rm -f test_vis",
+    "hidden_oracle": "rustc --test test_hidden.rs -o test_hid && ./test_hid && rm -f test_hid"
+  }
+]

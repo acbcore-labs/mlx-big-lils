@@ -1,0 +1,12 @@
+{
+  "task_id": "py_02",
+  "language": "python",
+  "category": "localized",
+  "holdout": false,
+  "target_files": [
+    "slug.py"
+  ],
+  "prompt": "Fix `slugify(text)` in `slug.py` so consecutive non-alphanumeric characters collapse into a single hyphen and leading/trailing hyphens are stripped.",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

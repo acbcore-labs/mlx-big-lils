@@ -1,0 +1,12 @@
+{
+  "task_id": "py_06",
+  "language": "python",
+  "category": "boundary",
+  "holdout": false,
+  "target_files": [
+    "parse_kv.py"
+  ],
+  "prompt": "Fix `parse_env_line(line)` in `parse_kv.py` so values containing '=' characters are preserved intact (split only on the first '='), and surrounding matching quotes are stripped.",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

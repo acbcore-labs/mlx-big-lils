@@ -1,12 +1,24 @@
 //! Pluggable deterministic compiler, linter, sanitizer, and test oracle.
 //! Auto-detects Rust (cargo), C++ (CMake/clang++ ASan+UBSan), Python (pytest/ruff),
-//! TypeScript (tsc), or runs any explicit custom command with strict timeout
-//! and structured diagnostic extraction.
+//! TypeScript (tsc), or runs any explicit custom command with strict process-group
+//! timeout, concurrent bounded pipe draining (no 64KB deadlock), and diagnostic extraction.
 
 use crate::cartographer::Language;
+use crate::finalize::OracleKind;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_PIPE_BYTES: usize = 256 * 1024;
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+const SIGKILL: i32 = 9;
 
 #[derive(Debug, Clone)]
 pub struct OracleResult {
@@ -15,81 +27,202 @@ pub struct OracleResult {
     pub duration_ms: u64,
     pub warning_count: usize,
     pub error_count: usize,
+    pub test_count: Option<usize>,
+    pub oracle_kind: OracleKind,
     pub raw_output: String,
     pub summary: String,
     pub command: String,
 }
 
+/// Classifies an oracle command's verification strength.
+pub fn classify_oracle_kind(cmd: &str) -> OracleKind {
+    let lower = cmd.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() || trimmed == "true" || trimmed == ":" {
+        return OracleKind::Unchecked;
+    }
+    if lower.contains("pytest")
+        || lower.contains("unittest")
+        || lower.contains("cargo test")
+        || lower.contains("ctest")
+        || lower.contains("go test")
+        || lower.contains("make test")
+        || lower.contains("npm test")
+        || lower.contains("test_")
+        || lower.contains("verify")
+        || lower.contains("./test")
+    {
+        return OracleKind::TestsPassed;
+    }
+    if lower.contains("py_compile")
+        || lower.contains("fsyntax-only")
+        || lower.contains("tsc --noemit")
+        || lower.contains("cargo check")
+    {
+        return OracleKind::SyntaxOnly;
+    }
+    OracleKind::BuildOnly
+}
+
 /// Auto-detects an appropriate verification command when the user doesn't specify `--oracle`.
-pub fn detect_default_oracle(repo_root: &Path, dominant_lang: Option<Language>) -> String {
+/// Never silently falls back to `true` (F7); returns Err if no real oracle can be detected.
+pub fn detect_default_oracle(
+    repo_root: &Path,
+    dominant_lang: Option<Language>,
+) -> Result<(String, OracleKind), String> {
     if repo_root.join("Cargo.toml").exists() {
-        return "cargo test --no-fail-fast".to_string();
+        return Ok((
+            "cargo test --no-fail-fast".to_string(),
+            OracleKind::TestsPassed,
+        ));
     }
     if repo_root.join("CMakeLists.txt").exists() {
-        return "cmake -B build && cmake --build build -j && ctest --test-dir build --output-on-failure".to_string();
+        return Ok((
+            "cmake -B build && cmake --build build -j && ctest --test-dir build --output-on-failure"
+                .to_string(),
+            OracleKind::TestsPassed,
+        ));
     }
     if repo_root.join("Makefile").exists() && dominant_lang == Some(Language::Cpp) {
-        return "make test || make".to_string();
+        let mk = std::fs::read_to_string(repo_root.join("Makefile")).unwrap_or_default();
+        if mk.lines().any(|l| l.starts_with("test:")) {
+            return Ok(("make test".to_string(), OracleKind::TestsPassed));
+        }
+        return Ok(("make".to_string(), OracleKind::BuildOnly));
     }
     if repo_root.join("pyproject.toml").exists() || repo_root.join("pytest.ini").exists() {
-        return "pytest -q".to_string();
+        return Ok(("pytest -q".to_string(), OracleKind::TestsPassed));
     }
     if repo_root.join("tsconfig.json").exists() {
-        return "npx tsc --noEmit".to_string();
+        return Ok(("npx tsc --noEmit".to_string(), OracleKind::SyntaxOnly));
     }
     if repo_root.join("go.mod").exists() {
-        return "go test ./...".to_string();
+        return Ok(("go test ./...".to_string(), OracleKind::TestsPassed));
     }
 
     match dominant_lang {
-        Some(Language::Rust) => "cargo check".to_string(),
-        Some(Language::Cpp) => {
+        Some(Language::Rust) => Ok(("cargo check".to_string(), OracleKind::SyntaxOnly)),
+        Some(Language::Cpp) => Ok((
             "clang++ -std=c++23 -Wall -Wextra -Werror -fsanitize=address,undefined -fsyntax-only *.cpp"
-                .to_string()
-        }
-        Some(Language::Python) => "python3 -m py_compile *.py".to_string(),
-        _ => "true".to_string(),
+                .to_string(),
+            OracleKind::SyntaxOnly,
+        )),
+        Some(Language::Python) => Ok((
+            "python3 -m py_compile *.py".to_string(),
+            OracleKind::SyntaxOnly,
+        )),
+        _ => Err(
+            "no verification oracle detected for this repository; pass --oracle <CMD> explicitly"
+                .to_string(),
+        ),
     }
 }
 
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = n.min(limit - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        buf.extend_from_slice(b"\n...[oracle output capped at 256KB]...\n");
+    }
+    buf
+}
+
 pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<OracleResult, String> {
+    let oracle_kind = classify_oracle_kind(cmd_str);
+    if oracle_kind == OracleKind::Unchecked {
+        return Err(format!(
+            "refusing no-op oracle command `{cmd_str}`; pass a real build or test command"
+        ));
+    }
+
     let t0 = Instant::now();
     // Ensure Homebrew and standard macOS toolchains are on PATH inside subshells
     let current_path = std::env::var("PATH").unwrap_or_default();
     let enriched_path = format!("/opt/homebrew/bin:/usr/local/bin:{current_path}");
 
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", cmd_str])
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", cmd_str])
         .current_dir(worktree_dir)
         .env("PATH", enriched_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning oracle `{cmd_str}`: {e}"))?;
 
-    let timeout = Duration::from_secs(timeout_s.max(5));
+    let pgid = child.id() as i32;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    // Drain stdout and stderr concurrently on dedicated threads to avoid 64KB pipe deadlock (F4)
+    let out_handle = thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_bounded(r, MAX_PIPE_BYTES))
+            .unwrap_or_default()
+    });
+    let err_handle = thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded(r, MAX_PIPE_BYTES))
+            .unwrap_or_default()
+    });
+
+    let timeout = Duration::from_secs(timeout_s.max(1));
+    let mut exit_status = None;
     let timed_out = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break false,
+            Ok(Some(st)) => {
+                exit_status = Some(st);
+                break false;
+            }
             Ok(None) => {
                 if t0.elapsed() >= timeout {
+                    // Kill entire process group so spawned children/grandchildren cannot hold pipes open (F4)
+                    unsafe {
+                        let _ = kill(-pgid, SIGKILL);
+                    }
                     let _ = child.kill();
+                    let _ = child.wait();
                     break true;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(format!("error waiting on oracle: {e}")),
+            Err(e) => {
+                unsafe {
+                    let _ = kill(-pgid, SIGKILL);
+                }
+                let _ = child.kill();
+                return Err(format!("error waiting on oracle: {e}"));
+            }
         }
     };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed collecting oracle output: {e}"))?;
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
     let duration_ms = t0.elapsed().as_millis() as u64;
 
     let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !stdout.is_empty() {
         combined.push_str(&stdout);
     }
@@ -106,10 +239,11 @@ pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<
     let exit_code = if timed_out {
         124
     } else {
-        output.status.code().unwrap_or(-1)
+        exit_status.and_then(|s| s.code()).unwrap_or(-1)
     };
-    let passed = !timed_out && output.status.success();
+    let passed = !timed_out && exit_status.is_some_and(|s| s.success());
     let (error_count, warning_count, summary) = analyze_diagnostics(&combined, passed);
+    let test_count = extract_test_count(&combined);
 
     Ok(OracleResult {
         passed,
@@ -117,10 +251,68 @@ pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<
         duration_ms,
         warning_count,
         error_count,
+        test_count,
+        oracle_kind,
         raw_output: truncate_tail(&combined, 6000),
         summary,
         command: cmd_str.to_string(),
     })
+}
+
+/// Extracts reported passed test count from common test runners (cargo test, pytest, unittest, ctest).
+pub fn extract_test_count(text: &str) -> Option<usize> {
+    let mut total = 0usize;
+    let mut found = false;
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        // cargo test: "test result: ok. 13 passed; 0 failed; ..."
+        if let Some(idx) = lower.find(" passed") {
+            let prefix = &lower[..idx];
+            if let Some(num_str) = prefix.split_whitespace().last() {
+                if let Ok(n) = num_str.trim_matches(|c: char| !c.is_ascii_digit()).parse::<usize>() {
+                    total += n;
+                    found = true;
+                }
+            }
+        } else if lower.starts_with("ran ") && lower.contains(" test") {
+            // python unittest: "Ran 5 tests in 0.001s"
+            if let Some(num_str) = lower.split_whitespace().nth(1) {
+                if let Ok(n) = num_str.parse::<usize>() {
+                    total += n;
+                    found = true;
+                }
+            }
+        }
+    }
+    if found { Some(total) } else { None }
+}
+
+/// Deterministic structured error extraction for repair prompts (replaces noisy LLM compression).
+pub fn extract_repair_diagnostic(raw: &str, max_chars: usize) -> String {
+    let mut picked: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("assert")
+            || lower.contains("panicked")
+            || lower.contains("traceback")
+            || lower.contains("undefinedbehavior")
+            || lower.contains("addresssanitizer")
+            || line.trim_start().starts_with("-->")
+            || line.trim_start().starts_with("File \"")
+        {
+            picked.push(line.trim_end());
+            if picked.len() >= 24 {
+                break;
+            }
+        }
+    }
+    if picked.is_empty() {
+        truncate_tail(raw, max_chars)
+    } else {
+        truncate_tail(&picked.join("\n"), max_chars)
+    }
 }
 
 fn analyze_diagnostics(text: &str, passed: bool) -> (usize, usize, String) {

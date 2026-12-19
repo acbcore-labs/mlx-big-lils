@@ -1,13 +1,15 @@
 //! OpenAI-compatible MLX worker client (`mlx_lm.server` / `oMLX`).
 //! Implements the four generative swarm roles with isolated clean contexts:
-//!   1. Architect Planner (emits strict JSON contract)
+//!   1. Architect Planner (emits strict JSON contract, thinking disabled)
 //!   2. Red-Team Test Engineer (writes failing tests first when --tdd enabled)
-//!   3. Surgical Implementer (emits multi-file SEARCH/REPLACE or NEW_FILE patches)
+//!   3. Surgical Implementer (WholeFile / Region / SEARCH-REPLACE with system-message KV prefix)
 //!   4. Adversarial Auditor (reviews passing git diff against invariants with veto power)
 
+use crate::finalize::AuditVerdict;
 use crate::http;
 use crate::json::{self, JsonValue};
 use crate::patch::{self, PatchOp};
+use crate::region::{self, EditableRegion};
 use crate::thinking;
 use std::time::Instant;
 
@@ -15,7 +17,9 @@ use std::time::Instant;
 pub struct ChatCompletion {
     pub content: String,
     pub reasoning: String,
+    pub finish_reason: String,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub elapsed_ms: u64,
 }
@@ -34,13 +38,6 @@ pub struct Milestone {
     pub goal: String,
     pub target_files: Vec<String>,
     pub acceptance_criteria: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct AuditVerdict {
-    pub approved: bool,
-    pub risk_level: String,
-    pub findings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +67,17 @@ impl MlxClient {
         temperature: f32,
         max_tokens: usize,
     ) -> Result<ChatCompletion, String> {
+        self.chat_with_thinking(system, user, temperature, max_tokens, None)
+    }
+
+    pub fn chat_with_thinking(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        max_tokens: usize,
+        enable_thinking: Option<bool>,
+    ) -> Result<ChatCompletion, String> {
         let t0 = Instant::now();
         let url = format!("{}/v1/chat/completions", self.base_url);
 
@@ -84,26 +92,51 @@ impl MlxClient {
             ]),
         ]);
 
-        let payload = JsonValue::from_pairs([
+        let mut payload = JsonValue::from_pairs([
             ("model", JsonValue::from(self.model.as_str())),
             ("temperature", JsonValue::from(temperature)),
             ("max_tokens", JsonValue::from(max_tokens)),
             ("messages", messages),
         ]);
+        if let Some(think) = enable_thinking {
+            payload.insert(
+                "chat_template_kwargs",
+                JsonValue::from_pairs([("enable_thinking", JsonValue::from(think))]),
+            );
+        }
 
         let resp = http::post_json(&url, &payload, None, self.timeout_s)?;
-        let raw_text = resp
+        let choice0 = resp
             .get("choices")
             .and_then(|c| c.get_index(0))
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| "MLX response missing choices[0].message.content".to_string())?;
+            .ok_or_else(|| "MLX response missing choices[0]".to_string())?;
+        let finish_reason = choice0
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let message = choice0
+            .get("message")
+            .ok_or_else(|| "MLX response missing choices[0].message".to_string())?;
 
-        let split = thinking::split_thinking(raw_text);
+        let raw_content = message
+            .get("content")
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        let separate_reasoning = message
+            .get("reasoning")
+            .or_else(|| message.get("reasoning_content"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+
         let usage = resp.get("usage");
         let prompt_tokens = usage
             .and_then(|u| u.get("prompt_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cached_tokens = usage
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let completion_tokens = usage
@@ -111,10 +144,32 @@ impl MlxClient {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
+        let split = thinking::split_thinking(raw_content);
+        let combined_reasoning = if !separate_reasoning.is_empty() {
+            separate_reasoning.to_string()
+        } else {
+            split.reasoning
+        };
+
+        // F10: Distinguish reasoning-budget exhaustion (`content: null` + `finish_reason: "length"`)
+        if split.content.trim().is_empty() {
+            if finish_reason == "length" {
+                return Err(format!(
+                    "model exhausted max_tokens={max_tokens} on reasoning (completion_tokens={completion_tokens}, reasoning_chars={}, finish_reason=length); pass --thinking off or increase max_tokens",
+                    combined_reasoning.len()
+                ));
+            }
+            return Err(format!(
+                "MLX response returned empty content (finish_reason={finish_reason}, completion_tokens={completion_tokens})"
+            ));
+        }
+
         Ok(ChatCompletion {
             content: split.content,
-            reasoning: split.reasoning,
+            reasoning: combined_reasoning,
+            finish_reason,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         })
@@ -151,7 +206,7 @@ impl MlxClient {
         }
         user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
 
-        let comp = self.chat(sys, &user, 0.1, max_tokens)?;
+        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Meso decomposer did not return valid JSON: {e}"))?;
 
@@ -237,7 +292,7 @@ impl MlxClient {
         }
         user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
 
-        let comp = self.chat(sys, &user, 0.1, max_tokens)?;
+        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Architect planner did not return valid JSON: {e}"))?;
 
@@ -314,12 +369,206 @@ impl MlxClient {
             user.push_str(&format!("\n--- {path} ---\n```\n{body}\n```\n"));
         }
 
-        let comp = self.chat(sys, &user, 0.2, max_tokens)?;
+        let comp = self.chat_with_thinking(sys, &user, 0.2, max_tokens, Some(false))?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
         patch::parse_patches(&comp.content, default_file)
     }
 
-    /// Role 3: Surgical Implementer — emits multi-file SEARCH/REPLACE or NEW_FILE patches.
+    /// Builds the static KV-cache-aligned system prompt (F13):
+    /// Keeping task + invariants + lessons + repo_map + lsp + file snapshots inside `system`
+    /// allows `mlx_lm.server` to reuse the KV cache across all N workers and repair turns
+    /// (empirically verified 6.16 s -> 0.16 s).
+    fn build_static_system_prompt(
+        role_header: &str,
+        task: &str,
+        plan: &TaskPlan,
+        file_snapshots: &[(String, String)],
+        repo_map: &str,
+        repo_lessons: Option<&str>,
+        lsp_context: Option<&str>,
+    ) -> String {
+        let mut sys = format!("{role_header}\n\nTask:\n{task}\n");
+        if !plan.invariants.is_empty() {
+            sys.push_str("\nMandatory invariants:\n");
+            for inv in &plan.invariants {
+                sys.push_str(&format!("- {inv}\n"));
+            }
+        }
+        if let Some(lessons) = repo_lessons {
+            if !lessons.trim().is_empty() {
+                sys.push_str(&format!("\nRepository institutional memory:\n{lessons}\n"));
+            }
+        }
+        if !repo_map.trim().is_empty() {
+            sys.push_str(&format!("\nRepository dependency map:\n{repo_map}\n"));
+        }
+        if let Some(lsp) = lsp_context {
+            if !lsp.trim().is_empty() {
+                sys.push_str(&format!("\nLSP type grounding:\n{lsp}\n"));
+            }
+        }
+        sys.push_str("\nCurrent target files:\n");
+        for (path, body) in file_snapshots {
+            sys.push_str(&format!("\n=== FILE: {path} ===\n```\n{body}\n```\n"));
+        }
+        sys
+    }
+
+    fn build_dynamic_user_prompt(
+        strategy_hint: &str,
+        peer_notes: Option<&str>,
+        prior_diff: Option<&str>,
+        prior_error: Option<&str>,
+        closing_instruction: &str,
+    ) -> String {
+        let mut user = format!("Strategy focus: {strategy_hint}\n");
+        if let Some(notes) = peer_notes {
+            if !notes.trim().is_empty() {
+                user.push_str(&format!(
+                    "\nLive notes from peer workers (avoid these dead-ends & use these discoveries):\n{notes}\n"
+                ));
+            }
+        }
+        if let Some(diff) = prior_diff {
+            if !diff.trim().is_empty() {
+                let clipped: String = diff.chars().take(1800).collect();
+                user.push_str(&format!(
+                    "\nYour previous patch attempt (which was reverted):\n```diff\n{clipped}\n```\n"
+                ));
+            }
+        }
+        if let Some(err) = prior_error {
+            user.push_str(&format!(
+                "\nPrevious attempt failed verification with this diagnostic:\n```\n{err}\n```\n"
+            ));
+        }
+        user.push_str(closing_instruction);
+        user
+    }
+
+    /// Role 3a: Whole-File Edit Mode (9/9 verification-reach on Qwen3.5-2B for small files).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_whole_file(
+        &self,
+        target_rel_path: &str,
+        base_content: &str,
+        task: &str,
+        plan: &TaskPlan,
+        file_snapshots: &[(String, String)],
+        repo_map: &str,
+        repo_lessons: Option<&str>,
+        lsp_context: Option<&str>,
+        peer_notes: Option<&str>,
+        prior_diff: Option<&str>,
+        prior_error: Option<&str>,
+        strategy_hint: &str,
+        temperature: f32,
+        max_tokens: usize,
+        enable_thinking: Option<bool>,
+    ) -> Result<(Vec<PatchOp>, ChatCompletion), String> {
+        let role_header = format!(
+            "You are a surgical systems programmer. Update `{target_rel_path}` to satisfy the task and all invariants.\n\
+             Output ONLY ONE fenced code block containing the COMPLETE updated content of `{target_rel_path}`.\n\
+             Do not omit any unchanged functions or imports. Do not output prose outside the code block."
+        );
+        let sys = Self::build_static_system_prompt(
+            &role_header,
+            task,
+            plan,
+            file_snapshots,
+            repo_map,
+            repo_lessons,
+            lsp_context,
+        );
+        let user = Self::build_dynamic_user_prompt(
+            strategy_hint,
+            peer_notes,
+            prior_diff,
+            prior_error,
+            &format!("\nOutput the complete updated `{target_rel_path}` inside a single fenced code block."),
+        );
+
+        let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let mut updated = region::extract_single_code_block(&comp.content)?;
+        if base_content.ends_with('\n') && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if updated == base_content {
+            return Err(format!("whole-file output made no changes to `{target_rel_path}`"));
+        }
+        let rel = patch::sanitize_rel_path(target_rel_path)?;
+        Ok((
+            vec![PatchOp::NewFile {
+                rel_path: rel,
+                content: updated,
+            }],
+            comp,
+        ))
+    }
+
+    /// Role 3b: Bounded Region-Scoped Edit Mode for larger files on 2B–4B models.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_region_edit(
+        &self,
+        base_content: &str,
+        reg: &EditableRegion,
+        task: &str,
+        plan: &TaskPlan,
+        repo_map: &str,
+        repo_lessons: Option<&str>,
+        lsp_context: Option<&str>,
+        peer_notes: Option<&str>,
+        prior_diff: Option<&str>,
+        prior_error: Option<&str>,
+        strategy_hint: &str,
+        temperature: f32,
+        max_tokens: usize,
+        enable_thinking: Option<bool>,
+    ) -> Result<(Vec<PatchOp>, ChatCompletion), String> {
+        let role_header = format!(
+            "You are a surgical systems programmer. Modify ONLY the editable region of `{}` (lines {}..{}).\n\
+             Output ONLY ONE fenced code block containing the replacement lines for the EDITABLE REGION only.\n\
+             Do NOT repeat the read-only context lines before or after.",
+            reg.file_path,
+            reg.start_line + 1,
+            reg.end_line
+        );
+        let region_view = format!(
+            "--- READ-ONLY CONTEXT BEFORE ---\n{}\n--- EDITABLE REGION (REPLACE ONLY THIS) ---\n{}\n--- READ-ONLY CONTEXT AFTER ---\n{}",
+            reg.context_before, reg.editable_text, reg.context_after
+        );
+        let snapshots = vec![(reg.file_path.clone(), region_view)];
+        let sys = Self::build_static_system_prompt(
+            &role_header,
+            task,
+            plan,
+            &snapshots,
+            repo_map,
+            repo_lessons,
+            lsp_context,
+        );
+        let user = Self::build_dynamic_user_prompt(
+            strategy_hint,
+            peer_notes,
+            prior_diff,
+            prior_error,
+            "\nOutput ONLY the updated editable region inside a single fenced code block.",
+        );
+
+        let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let replacement = region::extract_single_code_block(&comp.content)?;
+        let spliced = region::splice_region(base_content, reg, &replacement)?;
+        let rel = patch::sanitize_rel_path(&reg.file_path)?;
+        Ok((
+            vec![PatchOp::NewFile {
+                rel_path: rel,
+                content: spliced,
+            }],
+            comp,
+        ))
+    }
+
+    /// Role 3c: Surgical Implementer — emits multi-file SEARCH/REPLACE or NEW_FILE patches.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_patch(
         &self,
@@ -330,12 +579,14 @@ impl MlxClient {
         repo_lessons: Option<&str>,
         lsp_context: Option<&str>,
         peer_notes: Option<&str>,
+        prior_diff: Option<&str>,
         prior_error: Option<&str>,
         strategy_hint: &str,
         temperature: f32,
         max_tokens: usize,
+        enable_thinking: Option<bool>,
     ) -> Result<(Vec<PatchOp>, ChatCompletion), String> {
-        let sys = "You are a surgical systems programmer. Modify ONLY what is necessary to satisfy the task and all invariants.\n\
+        let role_header = "You are a surgical systems programmer. Modify ONLY what is necessary to satisfy the task and all invariants.\n\
                    Output ONLY one or more patch blocks in this exact format:\n\
                    <<<FILE: relative/path\n\
                    <<<SEARCH\n\
@@ -352,51 +603,25 @@ impl MlxClient {
                    - Keep diffs minimal; do not delete unrelated code.\n\
                    - Do not output explanations outside the patch blocks.";
 
-        // KV-CACHE PREFIX ALIGNMENT:
-        // Keep the entire static prefix (task + invariants + repo_lessons + repo_map + lsp_context + target files)
-        // byte-for-byte identical across all N parallel workers and repair turns, placing
-        // worker-specific strategy_hint, live peer scratchpad notes, and prior_error strictly at the tail!
-        let mut user = format!("Task:\n{task}\n");
-        if !plan.invariants.is_empty() {
-            user.push_str("\nMandatory invariants:\n");
-            for inv in &plan.invariants {
-                user.push_str(&format!("- {inv}\n"));
-            }
-        }
-        if let Some(lessons) = repo_lessons {
-            if !lessons.trim().is_empty() {
-                user.push_str(&format!("\nRepository institutional memory:\n{lessons}\n"));
-            }
-        }
-        if !repo_map.trim().is_empty() {
-            user.push_str(&format!("\nRepository dependency map:\n{repo_map}\n"));
-        }
-        if let Some(lsp) = lsp_context {
-            if !lsp.trim().is_empty() {
-                user.push_str(&format!("\nLSP type grounding:\n{lsp}\n"));
-            }
-        }
-        user.push_str("\nCurrent target files:\n");
-        for (path, body) in file_snapshots {
-            user.push_str(&format!("\n=== FILE: {path} ===\n```\n{body}\n```\n"));
-        }
-        // Dynamic per-worker / per-turn suffix (after shared KV-cache prefix)
-        user.push_str(&format!("\nStrategy focus: {strategy_hint}\n"));
-        if let Some(notes) = peer_notes {
-            if !notes.trim().is_empty() {
-                user.push_str(&format!(
-                    "\nLive notes from peer workers (avoid these dead-ends & use these discoveries):\n{notes}\n"
-                ));
-            }
-        }
-        if let Some(err) = prior_error {
-            user.push_str(&format!(
-                "\nPrevious attempt failed verification with this diagnostic:\n```\n{err}\n```\n\
-                 Fix the exact root cause with a clean minimal patch against the current files above."
-            ));
-        }
+        // F13: Static context in `system`, dynamic worker/repair state in `user`
+        let sys = Self::build_static_system_prompt(
+            role_header,
+            task,
+            plan,
+            file_snapshots,
+            repo_map,
+            repo_lessons,
+            lsp_context,
+        );
+        let user = Self::build_dynamic_user_prompt(
+            strategy_hint,
+            peer_notes,
+            prior_diff,
+            prior_error,
+            "\nProduce a clean minimal patch against the current files above.",
+        );
 
-        let comp = self.chat(sys, &user, temperature, max_tokens)?;
+        let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
         let ops = patch::parse_patches(&comp.content, default_file)?;
         Ok((ops, comp))
@@ -426,7 +651,7 @@ impl MlxClient {
         }
         user.push_str(&format!("\nUnified diff to audit:\n```diff\n{diff}\n```"));
 
-        let comp = self.chat(sys, &user, 0.0, max_tokens)?;
+        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens, Some(false))?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
 
@@ -472,7 +697,7 @@ impl MlxClient {
         let user = format!(
             "Task: {task}\n\nPeer dead-ends/discoveries:\n{notes_clip}\n\nVerified winning diff:\n```diff\n{diff_clip}\n```"
         );
-        let comp = self.chat(sys, &user, 0.0, 128)?;
+        let comp = self.chat_with_thinking(sys, &user, 0.0, 128, Some(false))?;
         let trimmed = comp.content.trim().trim_matches('"').to_string();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NONE") || trimmed.len() < 12 {
             return Ok(None);

@@ -1,10 +1,24 @@
 //! Layered configuration for mlx-swarm:
 //! CLI flags > Environment variables > Config JSON file > Safe 16GB M1 Pro defaults.
+//!
+//! Security boundary (F8):
+//! - Never auto-reads `.env` from untrusted target repo `cwd` or `cwd.parent()`.
+//! - Loads `JEV_API_KEY` + `JEV_API_URL` atomically from a single trusted source
+//!   (process env, explicit `--env-file`, or tool-home `.env`).
+//! - Enforces a Jev host allowlist unless `--allow-jev-host` is explicitly passed.
 
 use crate::json::{self, JsonValue};
+use crate::region::EditMode;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const ALLOWED_JEV_HOSTS: &[&str] = &[
+    "api.typesafe.ai",
+    "api.us.typesafe.ai",
+    "openrouter.ai",
+];
 
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
@@ -14,6 +28,7 @@ pub struct SwarmConfig {
     pub fast_url: String,
     pub fast_model: String,
     pub workers: usize,
+    pub workers_explicit: bool,
     pub quorum: usize,
     pub temperatures: Vec<f32>,
     pub max_repairs: usize,
@@ -30,14 +45,18 @@ pub struct SwarmConfig {
     pub enable_lsp: bool,
     pub auto_tier: bool,
     pub deep_decompose: bool,
+    pub edit_mode: EditMode,
+    pub worker_thinking: Option<bool>,
     pub lsp_bin: Option<String>,
     pub apply_winner: bool,
     pub patch_out_dir: PathBuf,
     pub blackboard_db: PathBuf,
     pub telemetry_jsonl: PathBuf,
-    // Jev 1.16 Decision Engine settings (set JEV_API_KEY and JEV_API_URL to enable)
+    // Jev 1.16 Decision Engine settings
     pub jev_api_key: Option<String>,
     pub jev_api_url: Option<String>,
+    pub jev_credential_source: Option<String>,
+    pub allow_jev_host: bool,
     pub jev_model: String,
     pub jev_convergence_threshold: f64,
     pub jev_merge_threshold: f64,
@@ -54,15 +73,35 @@ pub fn normalize_endpoint(raw: &str) -> String {
     }
 }
 
+pub fn extract_url_host(url: &str) -> Option<String> {
+    let without_scheme = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let host_port = without_scheme.split('/').next()?;
+    let host = host_port.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+pub fn is_allowed_jev_host(url: &str) -> bool {
+    extract_url_host(url).is_some_and(|h| ALLOWED_JEV_HOSTS.iter().any(|allowed| *allowed == h))
+}
+
 impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
             repo_root: PathBuf::from("."),
             deep_url: normalize_endpoint("127.0.0.1:8080"),
-            deep_model: "mlx-community/Qwen3.5-2B-MLX-4bit".to_string(),
+            // F9: "default_model" prevents mlx_lm.server from evicting a loaded model (e.g. Gemma)
+            deep_model: "default_model".to_string(),
             fast_url: normalize_endpoint("127.0.0.1:8081"),
-            fast_model: "mlx-community/Qwen3.5-2B-MLX-4bit".to_string(),
+            fast_model: "default_model".to_string(),
             workers: 3,
+            workers_explicit: false,
             quorum: 0,
             temperatures: vec![0.15, 0.45, 0.75],
             max_repairs: 3,
@@ -79,6 +118,8 @@ impl Default for SwarmConfig {
             enable_lsp: false,
             auto_tier: true,
             deep_decompose: false,
+            edit_mode: EditMode::Auto,
+            worker_thinking: Some(false),
             lsp_bin: None,
             apply_winner: false,
             patch_out_dir: PathBuf::from(".mlx-swarm/patches"),
@@ -86,9 +127,11 @@ impl Default for SwarmConfig {
             telemetry_jsonl: PathBuf::from(".mlx-swarm/swarm_runs.jsonl"),
             jev_api_key: None,
             jev_api_url: None,
+            jev_credential_source: None,
+            allow_jev_host: false,
             jev_model: "typesafe/jev-1.16".to_string(),
-            jev_convergence_threshold: 0.45,
-            jev_merge_threshold: 0.75,
+            jev_convergence_threshold: 0.30,
+            jev_merge_threshold: 0.70,
             // TypeSafe docs: keep state < 32,000 bytes for fast default mode
             jev_max_state_bytes: 28_000,
             offline_only: false,
@@ -98,8 +141,15 @@ impl Default for SwarmConfig {
 
 impl SwarmConfig {
     pub fn load(config_file: Option<&Path>) -> Result<Self, String> {
+        Self::load_with_env_file(config_file, None)
+    }
+
+    pub fn load_with_env_file(
+        config_file: Option<&Path>,
+        explicit_env_file: Option<&Path>,
+    ) -> Result<Self, String> {
         let mut cfg = Self::default();
-        let dotenv_map = load_dotenv_chain(None);
+        let (dotenv_map, dotenv_source) = load_trusted_dotenv(explicit_env_file)?;
 
         if let Some(path) = config_file {
             let text = fs::read_to_string(path)
@@ -109,9 +159,24 @@ impl SwarmConfig {
             cfg.apply_json(&val);
         }
 
-        cfg.apply_env(&dotenv_map);
+        cfg.apply_env(&dotenv_map, dotenv_source.as_deref());
         cfg.normalize_jev_model();
         Ok(cfg)
+    }
+
+    pub fn validate_jev_host(&self) -> Result<(), String> {
+        if self.offline_only {
+            return Ok(());
+        }
+        if let (Some(_), Some(ref url)) = (&self.jev_api_key, &self.jev_api_url) {
+            if !self.allow_jev_host && !is_allowed_jev_host(url) {
+                return Err(format!(
+                    "refusing to send JEV_API_KEY to non-allowlisted host `{url}` (allowed: {:?}; pass --allow-jev-host to override)",
+                    ALLOWED_JEV_HOSTS
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn normalize_jev_model(&mut self) {
@@ -141,6 +206,7 @@ impl SwarmConfig {
         }
         if let Some(n) = v.get("workers").and_then(|x| x.as_usize()) {
             self.workers = n.max(1);
+            self.workers_explicit = true;
         }
         if let Some(n) = v.get("quorum").and_then(|x| x.as_usize()) {
             self.quorum = n;
@@ -150,6 +216,14 @@ impl SwarmConfig {
         }
         if let Some(b) = v.get("deep_decompose").and_then(|x| x.as_bool()) {
             self.deep_decompose = b;
+        }
+        if let Some(s) = v.get("edit_mode").and_then(|x| x.as_str()) {
+            if let Ok(m) = EditMode::parse(s) {
+                self.edit_mode = m;
+            }
+        }
+        if let Some(b) = v.get("worker_thinking").and_then(|x| x.as_bool()) {
+            self.worker_thinking = Some(b);
         }
         if let Some(arr) = v.get("temperatures").and_then(|x| x.as_array()) {
             let parsed: Vec<f32> = arr
@@ -184,11 +258,6 @@ impl SwarmConfig {
         if let Some(b) = v.get("enable_lsp").and_then(|x| x.as_bool()) {
             self.enable_lsp = b;
         }
-        if let Some(s) = v.get("jev_api_url").and_then(|x| x.as_str()) {
-            if !s.trim().is_empty() {
-                self.jev_api_url = Some(s.trim().to_string());
-            }
-        }
         if let Some(s) = v.get("jev_model").and_then(|x| x.as_str()) {
             self.jev_model = s.to_string();
         }
@@ -200,66 +269,88 @@ impl SwarmConfig {
         }
     }
 
-    fn apply_env(&mut self, dotenv: &std::collections::BTreeMap<String, String>) {
-        let get = |k: &str| -> Option<String> {
-            env::var(k)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| dotenv.get(k).cloned().filter(|v| !v.trim().is_empty()))
+    fn apply_env(&mut self, dotenv: &BTreeMap<String, String>, dotenv_source: Option<&str>) {
+        let get_proc = |k: &str| -> Option<String> {
+            env::var(k).ok().filter(|v| !v.trim().is_empty())
+        };
+        let get_any = |k: &str| -> Option<String> {
+            get_proc(k).or_else(|| dotenv.get(k).cloned().filter(|v| !v.trim().is_empty()))
         };
 
-        if let Some(s) = get("SWARM_REPO") {
+        if let Some(s) = get_any("SWARM_REPO") {
             self.repo_root = PathBuf::from(s);
         }
-        if let Some(s) = get("MLX_DEEP_URL").or_else(|| get("MLX_URL")) {
+        if let Some(s) = get_any("MLX_DEEP_URL").or_else(|| get_any("MLX_URL")) {
             self.deep_url = normalize_endpoint(&s);
         }
-        if let Some(s) = get("MLX_DEEP_MODEL").or_else(|| get("MLX_MODEL")) {
+        if let Some(s) = get_any("MLX_DEEP_MODEL").or_else(|| get_any("MLX_MODEL")) {
             self.deep_model = s;
         }
-        if let Some(s) = get("MLX_FAST_URL") {
+        if let Some(s) = get_any("MLX_FAST_URL") {
             self.fast_url = normalize_endpoint(&s);
         }
-        if let Some(s) = get("MLX_FAST_MODEL") {
+        if let Some(s) = get_any("MLX_FAST_MODEL") {
             self.fast_model = s;
         }
-        if let Some(s) = get("SWARM_ORACLE") {
+        if let Some(s) = get_any("SWARM_ORACLE") {
             self.oracle_cmd = Some(s);
         }
-        if let Some(s) = get("SWARM_WORKERS") {
+        if let Some(s) = get_any("SWARM_WORKERS") {
             if let Ok(n) = s.parse::<usize>() {
                 self.workers = n.max(1);
+                self.workers_explicit = true;
             }
         }
-        if let Some(s) = get("SWARM_QUORUM") {
+        if let Some(s) = get_any("SWARM_QUORUM") {
             if let Ok(n) = s.parse::<usize>() {
                 self.quorum = n;
             }
         }
-        if get("SWARM_DEEP").as_deref() == Some("1") {
+        if get_any("SWARM_DEEP").as_deref() == Some("1") {
             self.deep_decompose = true;
         }
-        if let Some(s) = get("SWARM_MAX_REPAIRS") {
+        if let Some(s) = get_any("SWARM_MAX_REPAIRS") {
             if let Ok(n) = s.parse::<usize>() {
                 self.max_repairs = n.max(1);
             }
         }
-        if let Some(s) = get("JEV_API_KEY")
-            .or_else(|| get("TYPESAFE_API_KEY"))
-            .or_else(|| get("OPENROUTER_API_KEY"))
-        {
-            self.jev_api_key = Some(s);
+
+        // F8: Atomic credential-origin pairing — JEV_API_KEY and JEV_API_URL MUST come from the same source.
+        let proc_key = get_proc("JEV_API_KEY")
+            .or_else(|| get_proc("TYPESAFE_API_KEY"))
+            .or_else(|| get_proc("OPENROUTER_API_KEY"));
+        let proc_url = get_proc("JEV_API_URL")
+            .or_else(|| get_proc("TYPESAFE_API_URL"))
+            .or_else(|| get_proc("SYSTEMONE_API_URL"));
+
+        if let (Some(k), Some(u)) = (proc_key, proc_url) {
+            self.jev_api_key = Some(k);
+            self.jev_api_url = Some(u);
+            self.jev_credential_source = Some("process environment".to_string());
+        } else {
+            let dot_key = dotenv
+                .get("JEV_API_KEY")
+                .or_else(|| dotenv.get("TYPESAFE_API_KEY"))
+                .or_else(|| dotenv.get("OPENROUTER_API_KEY"))
+                .cloned()
+                .filter(|v| !v.trim().is_empty());
+            let dot_url = dotenv
+                .get("JEV_API_URL")
+                .or_else(|| dotenv.get("TYPESAFE_API_URL"))
+                .or_else(|| dotenv.get("SYSTEMONE_API_URL"))
+                .cloned()
+                .filter(|v| !v.trim().is_empty());
+            if let (Some(k), Some(u)) = (dot_key, dot_url) {
+                self.jev_api_key = Some(k);
+                self.jev_api_url = Some(u);
+                self.jev_credential_source = dotenv_source.map(|s| s.to_string());
+            }
         }
-        if let Some(s) = get("JEV_API_URL")
-            .or_else(|| get("TYPESAFE_API_URL"))
-            .or_else(|| get("SYSTEMONE_API_URL"))
-        {
-            self.jev_api_url = Some(s);
-        }
-        if let Some(s) = get("JEV_MODEL").or_else(|| get("TYPESAFE_DEFAULT_MODEL")) {
+
+        if let Some(s) = get_any("JEV_MODEL").or_else(|| get_any("TYPESAFE_DEFAULT_MODEL")) {
             self.jev_model = s;
         }
-        if get("SWARM_OFFLINE").as_deref() == Some("1")
+        if get_any("SWARM_OFFLINE").as_deref() == Some("1")
             || env::var("HF_HUB_OFFLINE").ok().as_deref() == Some("1")
         {
             self.offline_only = true;
@@ -274,28 +365,29 @@ impl SwarmConfig {
     }
 }
 
-/// Loads key=value pairs from `.env` files in priority order (never overriding process env):
-/// 1. Current working directory `.env`
-/// 2. Explicit extra directory `.env` (if any)
-/// 3. Ancestor directories of the `mlx-swarm` executable
-pub fn load_dotenv_chain(extra_dir: Option<&Path>) -> std::collections::BTreeMap<String, String> {
-    let mut map = std::collections::BTreeMap::new();
-    let mut candidates: Vec<PathBuf> = Vec::new();
+/// Loads key=value pairs strictly from a SINGLE trusted `.env` file (F8):
+///   1. Explicit `--env-file <PATH>` if supplied
+///   2. Otherwise the first `.env` found in ancestor directories of the `mlx-swarm` executable
+///
+/// Never reads `cwd/.env` or `cwd/../.env`, preventing untrusted target repositories from
+/// hijacking `JEV_API_URL` or injecting settings.
+pub fn load_trusted_dotenv(
+    explicit_env_file: Option<&Path>,
+) -> Result<(BTreeMap<String, String>, Option<String>), String> {
+    if let Some(path) = explicit_env_file {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --env-file {}: {e}", path.display()))?;
+        return Ok((parse_dotenv(&text), Some(path.display().to_string())));
+    }
 
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join(".env"));
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.join(".env"));
-        }
-    }
-    if let Some(d) = extra_dir {
-        candidates.push(d.join(".env"));
-    }
     if let Ok(exe) = env::current_exe() {
         let mut cur = exe.parent();
         for _ in 0..5 {
             if let Some(dir) = cur {
-                candidates.push(dir.join(".env"));
+                let candidate = dir.join(".env");
+                if let Ok(text) = fs::read_to_string(&candidate) {
+                    return Ok((parse_dotenv(&text), Some(candidate.display().to_string())));
+                }
                 cur = dir.parent();
             } else {
                 break;
@@ -303,23 +395,24 @@ pub fn load_dotenv_chain(extra_dir: Option<&Path>) -> std::collections::BTreeMap
         }
     }
 
-    for path in candidates {
-        if let Ok(text) = fs::read_to_string(&path) {
-            for raw_line in text.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let stripped = line.strip_prefix("export ").unwrap_or(line).trim();
-                if let Some((k, v)) = stripped.split_once('=') {
-                    let key = k.trim();
-                    if key.is_empty() {
-                        continue;
-                    }
-                    let val = unquote_dotenv_val(v.trim());
-                    map.entry(key.to_string()).or_insert(val);
-                }
+    Ok((BTreeMap::new(), None))
+}
+
+pub fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let stripped = line.strip_prefix("export ").unwrap_or(line).trim();
+        if let Some((k, v)) = stripped.split_once('=') {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
             }
+            let val = unquote_dotenv_val(v.trim());
+            map.entry(key.to_string()).or_insert(val);
         }
     }
     map

@@ -1,0 +1,13 @@
+{
+  "task_id": "py_07",
+  "language": "python",
+  "category": "caller",
+  "holdout": false,
+  "target_files": [
+    "pricing.py",
+    "checkout.py"
+  ],
+  "prompt": "Update `apply_discount(cents, pct)` in `pricing.py` to accept an optional `max_discount_cents: int | None = None` cap, and update `checkout_total` in `checkout.py` to pass `max_discount_cents=500`.",
+  "visible_oracle": "python3 test_visible.py",
+  "hidden_oracle": "python3 test_hidden.py"
+}

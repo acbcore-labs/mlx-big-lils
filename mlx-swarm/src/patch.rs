@@ -5,7 +5,7 @@
 //!   - Single-file fallback (`<<<SEARCH ... === ... >>>REPLACE`) when `default_file` is given
 //!   - Automatic stripping of reasoning tags (`<think>`, `<|channel>thought`)
 //!   - Exact match first, then unique line-trimmed whitespace fallback
-//!   - Atomic rollback if any file in a multi-file patch fails to apply
+//!   - True atomic rollback if ANY operation in a multi-file batch fails (F6)
 
 use crate::thinking;
 use std::fs;
@@ -147,6 +147,9 @@ pub fn parse_patches(raw: &str, default_file: Option<&str>) -> Result<Vec<PatchO
         return Err("no <<<FILE:/<<<SEARCH or <<<NEW_FILE: patch blocks found in model output".to_string());
     }
 
+    // Deduplicate consecutive identical blocks (common small-model repetition artifact)
+    ops.dedup();
+
     Ok(ops)
 }
 
@@ -172,7 +175,7 @@ fn trim_one_leading_newline(s: &str) -> &str {
     }
 }
 
-fn sanitize_rel_path(raw: &str) -> Result<String, String> {
+pub fn sanitize_rel_path(raw: &str) -> Result<String, String> {
     let cleaned = raw.trim().trim_matches('`').trim_matches('"').trim_start_matches("./");
     if cleaned.is_empty() {
         return Err("empty file path in patch".to_string());
@@ -184,7 +187,8 @@ fn sanitize_rel_path(raw: &str) -> Result<String, String> {
 }
 
 /// Atomically applies all patch operations to `worktree_dir`.
-/// If any operation fails, previously modified files in this batch are rolled back.
+/// Every failure path (missing file, SEARCH mismatch, I/O error) rolls back all prior
+/// modifications in reverse order so no partial state is ever left on disk (F6).
 pub fn apply_patches_atomic(worktree_dir: &Path, ops: &[PatchOp]) -> Result<Vec<String>, String> {
     let mut backups: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
@@ -194,7 +198,7 @@ pub fn apply_patches_atomic(worktree_dir: &Path, ops: &[PatchOp]) -> Result<Vec<
         let prev = fs::read_to_string(&full).ok();
         backups.push((full.clone(), prev));
 
-        let res = match op {
+        let res: Result<(), String> = (|| match op {
             PatchOp::NewFile { content, .. } => {
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent)
@@ -214,7 +218,7 @@ pub fn apply_patches_atomic(worktree_dir: &Path, ops: &[PatchOp]) -> Result<Vec<
                 fs::write(&full, updated)
                     .map_err(|e| format!("writing {rel_path} failed: {e}"))
             }
-        };
+        })();
 
         if let Err(err) = res {
             // Rollback all prior changes in reverse order

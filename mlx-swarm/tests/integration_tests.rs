@@ -1,20 +1,19 @@
-//! End-to-end integration tests for mlx-swarm:
-//! 1. `end_to_end_worktree_oracle_patch_blackboard`: runs anywhere (even in strict
-//!    no-socket sandboxes) — verifies Cartographer 1-hop dependency cone, multi-file
-//!    patch parsing with thinking-tag stripping, real git worktree sandboxes, real
-//!    `clang++ -std=c++23` oracle, convergence pruning, deterministic judging,
-//!    `git apply`, SQLite WAL blackboard, and zero leaked worktrees.
-//! 2. `end_to_end_cpp_swarm_repair_prune_audit_apply`: spins up a live local mock
-//!    OpenAI-compatible HTTP server on 127.0.0.1:0 and runs the full 6-stage
-//!    `swarm::execute_swarm` loop (skipped only if the OS sandbox blocks `bind()`).
+//! End-to-end integration tests & Sprint 1 P0 trust-boundary regression probes for mlx-swarm v0.4.0.
 
 use mlx_swarm::blackboard::{Blackboard, RunSummaryRecord};
 use mlx_swarm::cartographer::RepoGraph;
-use mlx_swarm::config::SwarmConfig;
-use mlx_swarm::decision::{CandidateReport, DecisionEngine, DeterministicJudge};
+use mlx_swarm::config::{self, SwarmConfig};
+use mlx_swarm::decision::{
+    validate_or_fallback_winner, CandidateReport, DecisionEngine, DeterministicJudge,
+    MergeDecision,
+};
+use mlx_swarm::finalize::{
+    self, AuditOutcome, AuditVerdict, OracleKind, ProposedPatch,
+};
 use mlx_swarm::json::{self, JsonValue};
 use mlx_swarm::oracle;
-use mlx_swarm::patch;
+use mlx_swarm::patch::{self, PatchOp};
+use mlx_swarm::region::{self, EditMode};
 use mlx_swarm::swarm;
 use mlx_swarm::worktree::{self, WorktreeSandbox};
 use std::fs;
@@ -25,7 +24,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn make_temp_git_repo(name: &str) -> PathBuf {
     let ts = SystemTime::now()
@@ -118,22 +117,24 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
             None,
         )
         .unwrap();
-        sb.apply_ops(&good_ops).unwrap();
+        let touched = sb.apply_ops(&good_ops).unwrap();
         let pass_res = oracle::run_oracle(sb.dir(), oracle_cmd, 30).unwrap();
         assert!(pass_res.passed, "expected pass, got: {}", pass_res.raw_output);
-        let diff = sb.diff().unwrap();
+        let diff = sb.diff_paths(&touched).unwrap();
         CandidateReport {
             id: 0,
             temperature: 0.15,
             attempts: 2,
             passed_oracle: pass_res.passed,
+            oracle_kind: pass_res.oracle_kind,
+            test_count: pass_res.test_count,
             warning_count: pass_res.warning_count,
             error_count: pass_res.error_count,
+            changed_paths: touched,
             diff,
             oracle_summary: pass_res.summary,
             pruned_reason: None,
         }
-        // `sb` drops here -> RAII cleanup!
     };
 
     // 3. Deterministic judge + convergence check
@@ -169,6 +170,8 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
         winner_id: Some(0),
         confidence: 1.0,
         auditor_approved: Some(true),
+        auditor_status: "approved".to_string(),
+        solved: true,
         passed_workers: 1,
         total_workers: 1,
         total_repair_turns: 2,
@@ -183,7 +186,6 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
     let stats = bb.model_stats().unwrap();
     assert!(stats.contains("Qwen3.5-2B-MLX-4bit"));
 
-    // 5b. Per-agent audit trail + RepoMemory + Deterministic router
     bb.log_audit(
         "run-test-1",
         "run-test-1/worker-0",
@@ -224,6 +226,317 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
     assert_eq!(wt_count, 1, "leaked worktrees:\n{wt_str}");
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+// === P0 REGRESSION TESTS (Sprint 1: F1, F2, F4, F5, F6, F7, F8, F12, F16) ===
+
+#[test]
+fn auditor_error_and_veto_block_apply_and_solved_stats() {
+    let proposed = ProposedPatch {
+        base_tree_hash: "abc123".to_string(),
+        diff: "diff --git a/a.py b/a.py\n+x = 1\n".to_string(),
+        changed_paths: vec!["a.py".to_string()],
+        oracle_kind: OracleKind::TestsPassed,
+        oracle_passed: true,
+        tests_before: Some(4),
+        tests_after: Some(4),
+    };
+    let verified = finalize::verify_mechanical_pins(proposed, &["a.py".to_string()]).unwrap();
+
+    // F1: Unavailable auditor MUST fail closed (never allow apply or lesson capture)
+    let unavailable = AuditOutcome::Unavailable("timeout".to_string());
+    assert!(!unavailable.allows_apply());
+    assert!(!unavailable.allows_lesson_capture());
+    assert!(finalize::approve_patch(verified.clone(), unavailable).is_err());
+
+    // F1: Vetoed auditor MUST fail closed
+    let vetoed = AuditOutcome::Vetoed(AuditVerdict {
+        approved: false,
+        risk_level: "high".to_string(),
+        findings: vec!["regression".to_string()],
+    });
+    assert!(!vetoed.allows_apply());
+    assert!(!vetoed.allows_lesson_capture());
+    assert!(finalize::approve_patch(verified.clone(), vetoed).is_err());
+
+    // Approved auditor allows apply
+    let approved = AuditOutcome::Approved(AuditVerdict {
+        approved: true,
+        risk_level: "low".to_string(),
+        findings: vec![],
+    });
+    assert!(approved.allows_apply());
+    assert!(finalize::approve_patch(verified, approved).is_ok());
+
+    // F16: Vetoed run is NOT counted as solved in model_stats
+    let repo = make_temp_git_repo("f16-stats");
+    let bb = Blackboard::open(
+        &repo.join(".mlx-swarm/blackboard.sqlite"),
+        &repo.join(".mlx-swarm/swarm_runs.jsonl"),
+    )
+    .unwrap();
+    bb.record_run(&RunSummaryRecord {
+        run_id: "run-vetoed".to_string(),
+        task: "vetoed task".to_string(),
+        deep_model: "test-model".to_string(),
+        fast_model: "test-model".to_string(),
+        judge_engine: "deterministic".to_string(),
+        winner_id: None,
+        confidence: 1.0,
+        auditor_approved: Some(false),
+        auditor_status: "vetoed".to_string(),
+        solved: false,
+        passed_workers: 1,
+        total_workers: 1,
+        total_repair_turns: 1,
+        elapsed_s: 0.1,
+        jev_cost_usd: 0.0,
+        applied: false,
+        patch_file: None,
+    })
+    .unwrap();
+    let stats = bb.model_stats().unwrap();
+    assert!(stats.contains("test-model"));
+    assert!(stats.contains("0.0"), "expected 0.0% solved in stats:\n{stats}");
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dotenv_never_exfiltrates_key_to_repo_url() {
+    // F8: Non-allowlisted host is rejected by default
+    assert!(config::is_allowed_jev_host("https://api.typesafe.ai/v1/systemone"));
+    assert!(config::is_allowed_jev_host("https://openrouter.ai/api/v1/chat"));
+    assert!(!config::is_allowed_jev_host("https://evil.example.com/steal"));
+
+    let mut cfg = SwarmConfig {
+        jev_api_key: Some("secret-dummy".to_string()),
+        jev_api_url: Some("https://evil.example.com/steal".to_string()),
+        ..SwarmConfig::default()
+    };
+    assert!(cfg.validate_jev_host().is_err());
+
+    cfg.allow_jev_host = true;
+    assert!(cfg.validate_jev_host().is_ok());
+
+    // Verify parse_dotenv handles quotes and export prefixes cleanly
+    let parsed = config::parse_dotenv("export JEV_API_KEY=\"k1\"\nJEV_API_URL='https://api.typesafe.ai/v1/systemone'\n");
+    assert_eq!(parsed.get("JEV_API_KEY").map(|s| s.as_str()), Some("k1"));
+    assert_eq!(
+        parsed.get("JEV_API_URL").map(|s| s.as_str()),
+        Some("https://api.typesafe.ai/v1/systemone")
+    );
+}
+
+#[test]
+fn oracle_drains_large_output_and_kills_process_group_on_timeout() {
+    let dir = std::env::temp_dir();
+
+    // F4a: >64KB stdout must NOT deadlock (400KB test)
+    let big = oracle::run_oracle(
+        &dir,
+        "python3 -c 'print(\"x\" * 400000)'",
+        10,
+    )
+    .unwrap();
+    assert!(big.passed, "expected 400KB output to pass without pipe deadlock");
+    assert_eq!(big.exit_code, 0);
+
+    // F4b: Child spawning background sleeper must be killed within timeout bound via process group
+    let t0 = Instant::now();
+    let timed = oracle::run_oracle(&dir, "sh -c 'sleep 30 & wait'", 1).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(!timed.passed);
+    assert_eq!(timed.exit_code, 124);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "process-group timeout took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn missing_oracle_refuses_to_run_and_test_failure_preserved() {
+    // F7: Empty repo without recognized build/test system must return Err, never "true"
+    let empty_dir = make_temp_git_repo("f7-empty");
+    let detected = oracle::detect_default_oracle(&empty_dir, None);
+    assert!(detected.is_err(), "expected Err when no oracle is detected");
+
+    // No-op `true` oracle passed explicitly must also be rejected
+    assert!(oracle::run_oracle(&empty_dir, "true", 5).is_err());
+
+    // Failing test target in Makefile must NOT be masked by `|| make`
+    fs::write(
+        empty_dir.join("Makefile"),
+        "all:\n\t@true\ntest:\n\t@exit 1\n",
+    )
+    .unwrap();
+    let (cmd, kind) = oracle::detect_default_oracle(
+        &empty_dir,
+        Some(mlx_swarm::cartographer::Language::Cpp),
+    )
+    .unwrap();
+    assert_eq!(cmd, "make test");
+    assert_eq!(kind, OracleKind::TestsPassed);
+    let res = oracle::run_oracle(&empty_dir, &cmd, 10).unwrap();
+    assert!(!res.passed, "failing make test must not be masked");
+
+    let _ = fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
+fn diff_excludes_build_byproducts_and_dirty_snapshot_verified() {
+    let repo = make_temp_git_repo("f5-f2");
+    fs::write(repo.join("app.py"), "def f(x):\n    return x + 1\n").unwrap();
+    run_git(&repo, &["add", "app.py"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // F2: Dirty uncommitted change in user repo is captured in TreeSnapshot
+    fs::write(repo.join("app.py"), "def f(x):\n    return x + 2\n").unwrap();
+    let snap = worktree::snapshot_working_tree(&repo).unwrap();
+    assert!(snap.is_dirty);
+
+    let sb = WorktreeSandbox::create_at_ref(&repo, "f5-wt", &snap.commit_hash).unwrap();
+    let wt_content = sb.read_file("app.py").unwrap();
+    assert!(wt_content.contains("return x + 2"), "worktree should see dirty working tree");
+
+    // Simulate a build byproduct (`__pycache__/app.cpython.pyc`) created by oracle
+    fs::create_dir_all(sb.dir().join("__pycache__")).unwrap();
+    fs::write(sb.dir().join("__pycache__/app.cpython.pyc"), [0u8, 1, 2, 3, 255]).unwrap();
+
+    // Edit app.py
+    let ops = vec![PatchOp::SearchReplace {
+        rel_path: "app.py".to_string(),
+        search: "return x + 2".to_string(),
+        replace: "return x + 3".to_string(),
+    }];
+    let touched = sb.apply_ops(&ops).unwrap();
+    let diff = sb.diff_paths(&touched).unwrap();
+    assert!(diff.contains("return x + 3"));
+    assert!(
+        !diff.contains("__pycache__") && !diff.contains("Binary files"),
+        "build byproducts leaked into diff:\n{diff}"
+    );
+    sb.cleanup();
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn failed_second_op_rolls_back_first_op_cleanly() {
+    // F6: Multi-op batch where op 2 fails SEARCH must roll back op 1 completely
+    let dir = make_temp_git_repo("f6-rollback");
+    fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+    fs::write(dir.join("b.txt"), "foo bar\n").unwrap();
+
+    let ops = vec![
+        PatchOp::SearchReplace {
+            rel_path: "a.txt".to_string(),
+            search: "hello world".to_string(),
+            replace: "HELLO MODIFIED".to_string(),
+        },
+        PatchOp::SearchReplace {
+            rel_path: "b.txt".to_string(),
+            search: "NON_EXISTENT_LINE".to_string(),
+            replace: "whatever".to_string(),
+        },
+    ];
+    let res = patch::apply_patches_atomic(&dir, &ops);
+    assert!(res.is_err());
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "hello world\n",
+        "op 1 must be rolled back when op 2 fails"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_judge_choice_falls_back_to_passing_candidate() {
+    // F12: Winner ID 99 (not in passing set [1, 2]) must fall back to best passing candidate
+    let cands = vec![
+        CandidateReport {
+            id: 0,
+            temperature: 0.15,
+            attempts: 1,
+            passed_oracle: false,
+            oracle_kind: OracleKind::TestsPassed,
+            test_count: None,
+            warning_count: 0,
+            error_count: 1,
+            changed_paths: vec!["a.py".to_string()],
+            diff: "+bad\n".to_string(),
+            oracle_summary: "FAIL".to_string(),
+            pruned_reason: None,
+        },
+        CandidateReport {
+            id: 1,
+            temperature: 0.45,
+            attempts: 1,
+            passed_oracle: true,
+            oracle_kind: OracleKind::TestsPassed,
+            test_count: Some(5),
+            warning_count: 0,
+            error_count: 0,
+            changed_paths: vec!["a.py".to_string()],
+            diff: "+good1\n+extra\n".to_string(),
+            oracle_summary: "PASS".to_string(),
+            pruned_reason: None,
+        },
+        CandidateReport {
+            id: 2,
+            temperature: 0.75,
+            attempts: 1,
+            passed_oracle: true,
+            oracle_kind: OracleKind::TestsPassed,
+            test_count: Some(5),
+            warning_count: 0,
+            error_count: 0,
+            changed_paths: vec!["a.py".to_string()],
+            diff: "+good2\n".to_string(),
+            oracle_summary: "PASS".to_string(),
+            pruned_reason: None,
+        },
+    ];
+
+    assert_eq!(validate_or_fallback_winner(Some(99), &cands), Some(2));
+    assert_eq!(validate_or_fallback_winner(Some(0), &cands), Some(2));
+    assert_eq!(validate_or_fallback_winner(Some(1), &cands), Some(1));
+    assert_eq!(
+        MergeDecision::from_probability(0.82, 0.70, 0.30),
+        MergeDecision::Accept
+    );
+    assert_eq!(
+        MergeDecision::from_probability(0.45, 0.70, 0.30),
+        MergeDecision::Undecided
+    );
+    assert_eq!(
+        MergeDecision::from_probability(0.20, 0.70, 0.30),
+        MergeDecision::Reject
+    );
+}
+
+#[test]
+fn mechanical_pins_and_region_splice_behave_deterministically() {
+    // Protected path & test-count regression pins
+    let bad = ProposedPatch {
+        base_tree_hash: "h1".to_string(),
+        diff: "diff --git a/.env b/.env\n+LEAK=1\n".to_string(),
+        changed_paths: vec![".env".to_string()],
+        oracle_kind: OracleKind::TestsPassed,
+        oracle_passed: true,
+        tests_before: Some(10),
+        tests_after: Some(8),
+    };
+    let errs = finalize::verify_mechanical_pins(bad, &["src/lib.rs".to_string()]).unwrap_err();
+    assert!(errs.iter().any(|e| e.pin == "protected_path"));
+    assert!(errs.iter().any(|e| e.pin == "scope"));
+    assert!(errs.iter().any(|e| e.pin == "test_preservation"));
+
+    // Region extraction + fenced code block + splice
+    let src = "line1\nline2\nline3\nline4\n";
+    let reg = region::extract_region("f.py", src, 1, 3, 1).unwrap();
+    assert_eq!(reg.editable_text, "line2\nline3");
+    let extracted = region::extract_single_code_block("```python\nline2_fixed\nline3\n```").unwrap();
+    let spliced = region::splice_region(src, &reg, &extracted).unwrap();
+    assert_eq!(spliced, "line1\nline2_fixed\nline3\nline4\n");
 }
 
 fn try_start_mock_mlx_server() -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
@@ -336,8 +649,6 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
         "<think>Diff is minimal and safe.</think>\n\
          {\"approved\":true,\"risk_level\":\"low\",\"findings\":[]}"
             .to_string()
-    } else if sys.contains("Extract ONLY the exact file:line") {
-        "- main.cpp: compiler/assertion failure on sum_to_n".to_string()
     } else {
         let _n = patch_calls.fetch_add(1, Ordering::Relaxed);
         let is_repair = user.contains("Previous attempt failed verification");
@@ -358,10 +669,13 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
     let resp = JsonValue::from_pairs([
         (
             "choices",
-            JsonValue::array(vec![JsonValue::from_pairs([(
-                "message",
-                JsonValue::from_pairs([("content", JsonValue::from(content))]),
-            )])]),
+            JsonValue::array(vec![JsonValue::from_pairs([
+                ("finish_reason", JsonValue::from("stop")),
+                (
+                    "message",
+                    JsonValue::from_pairs([("content", JsonValue::from(content))]),
+                ),
+            ])]),
         ),
         (
             "usage",
@@ -388,8 +702,10 @@ fn end_to_end_cpp_swarm_repair_prune_audit_apply() {
         fast_url: base_url,
         fast_model: "mock-mlx-model".to_string(),
         workers: 3,
+        workers_explicit: true,
         temperatures: vec![0.15, 0.45, 0.75],
         max_repairs: 3,
+        edit_mode: EditMode::SearchReplace,
         oracle_cmd: Some(
             "clang++ -std=c++23 -Wall -Wextra -Werror main.cpp -o ./test_bin && ./test_bin && rm -f ./test_bin"
                 .to_string(),
@@ -416,7 +732,8 @@ fn end_to_end_cpp_swarm_repair_prune_audit_apply() {
     assert!(!outcome.candidates[2].passed_oracle);
     assert!(outcome.candidates[2].pruned_reason.is_some());
     assert_eq!(outcome.winner_id, Some(1));
-    assert!(outcome.audit.as_ref().unwrap().approved);
+    assert!(matches!(outcome.audit, AuditOutcome::Approved(_)));
+    assert!(outcome.solved);
     assert!(outcome.applied);
 
     let updated = fs::read_to_string(repo.join("main.cpp")).unwrap();

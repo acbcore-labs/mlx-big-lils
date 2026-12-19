@@ -1,0 +1,13 @@
+{
+  "task_id": "cpp_08",
+  "language": "cpp",
+  "category": "caller",
+  "holdout": true,
+  "target_files": [
+    "rate.hpp",
+    "limiter.hpp"
+  ],
+  "prompt": "Update `TokenBucket::try_take(int n)` in `rate.hpp` to accept `int n` (default 1) instead of always taking 1 token, and update `Limiter::allow_batch(int n)` in `limiter.hpp` to call `bucket_.try_take(n)` atomically.",
+  "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+}

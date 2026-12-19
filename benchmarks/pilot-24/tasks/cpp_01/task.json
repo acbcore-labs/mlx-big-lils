@@ -1,0 +1,12 @@
+{
+  "task_id": "cpp_01",
+  "language": "cpp",
+  "category": "localized",
+  "holdout": false,
+  "target_files": [
+    "tree.hpp"
+  ],
+  "prompt": "Fix `is_leaf(const Node* n)` in `tree.hpp` so it returns true only when `n` is non-null AND both `left` and `right` children are nullptr.",
+  "visible_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_visible.cpp -o test_vis && ./test_vis && rm -f test_vis",
+  "hidden_oracle": "g++ -std=c++20 -Wall -Wextra -Werror test_hidden.cpp -o test_hid && ./test_hid && rm -f test_hid"
+}
