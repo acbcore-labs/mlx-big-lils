@@ -6,11 +6,13 @@
 //!
 //! Strategy (`--edit-mode auto|whole|region|patch`):
 //!   - `WholeFile`: for small files (<= 120 lines), ask the model for ONE fenced code block
-//!     containing the updated file; Rust validates non-empty & changed and produces a clean replacement.
+//!     containing the updated file. Small target sets use one labeled block per file.
 //!   - `Region`: for larger files, Rust extracts the target symbol/line span with read-only
 //!     context lines above/below, asks the model for ONE fenced block replacing ONLY the editable
 //!     region, and Rust splices it back deterministically.
 //!   - `SearchReplace`: kept for 9B/12B+ models or multi-hunk edits across large files.
+
+use crate::patch::{sanitize_rel_path, PatchOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditMode {
@@ -27,7 +29,23 @@ impl EditMode {
             "whole" | "whole-file" => Ok(EditMode::WholeFile),
             "region" => Ok(EditMode::Region),
             "patch" | "search-replace" => Ok(EditMode::SearchReplace),
-            other => Err(format!("invalid --edit-mode `{other}` (use auto|whole|region|patch)")),
+            other => Err(format!(
+                "invalid --edit-mode `{other}` (use auto|whole|region|patch)"
+            )),
+        }
+    }
+
+    /// Keep room for labels and edits within the configured completion budget.
+    pub fn for_targets(self, snapshots: &[(String, String)], max_tokens: usize) -> Self {
+        if let [(_, body)] = snapshots {
+            return self.resolve(body.lines().count(), true);
+        }
+        let lines: usize = snapshots.iter().map(|(_, body)| body.lines().count()).sum();
+        let bytes: usize = snapshots.iter().map(|(p, body)| p.len() + body.len() + 32).sum();
+        match self {
+            Self::WholeFile => Self::WholeFile,
+            Self::Auto if lines <= 250 && bytes <= max_tokens.saturating_mul(3) => Self::WholeFile,
+            _ => Self::SearchReplace,
         }
     }
 
@@ -71,7 +89,9 @@ pub fn extract_region(
 ) -> Result<EditableRegion, String> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
-        return Err(format!("cannot extract region from empty file `{file_path}`"));
+        return Err(format!(
+            "cannot extract region from empty file `{file_path}`"
+        ));
     }
     let s = start_line.min(lines.len().saturating_sub(1));
     let e = end_line.clamp(s + 1, lines.len());
@@ -118,6 +138,68 @@ pub fn extract_single_code_block(raw: &str) -> Result<String, String> {
     Err("model response did not contain a fenced code block".to_string())
 }
 
+/// Multi-file responses must cover the complete target set. Never infer
+/// a filename from block order, or apply a prefix of a malformed response.
+pub fn parse_whole_files(
+    raw: &str,
+    snapshots: &[(String, String)],
+) -> Result<Vec<PatchOp>, String> {
+    let mut remaining = std::collections::BTreeMap::new();
+    for (path, body) in snapshots {
+        let path = sanitize_rel_path(path)?;
+        if remaining.insert(path, body).is_some() {
+            return Err("duplicate target path".into());
+        }
+    }
+
+    let mut ops = Vec::new();
+    let mut lines = raw.lines();
+    while let Some(line) = lines.find(|line| !line.trim().is_empty()) {
+        let label = line
+            .trim()
+            .strip_prefix("<<<FILE:")
+            .ok_or("expected <<<FILE: path")?;
+        let rel_path = sanitize_rel_path(label)?;
+        let base = remaining
+            .remove(&rel_path)
+            .ok_or_else(|| format!("unexpected or repeated file: {rel_path}"))?;
+        let open = lines.find(|line| !line.trim().is_empty()).unwrap_or("");
+        if !open.trim().starts_with("```") {
+            return Err(format!("expected fenced code for {rel_path}"));
+        }
+        let mut body = Vec::new();
+        loop {
+            let line = lines
+                .next()
+                .ok_or_else(|| format!("unclosed fence for {rel_path}"))?;
+            if line.trim() == "```" {
+                break;
+            }
+            if line.trim().starts_with("<<<FILE:") || line.trim().starts_with("```") {
+                return Err(format!("unexpected nested block for {rel_path}"));
+            }
+            body.push(line);
+        }
+        let mut content = body.join("\n");
+        if content.trim().is_empty() {
+            return Err(format!("empty file: {rel_path}"));
+        }
+        if base.ends_with('\n') {
+            content.push('\n');
+        }
+        if content != *base {
+            ops.push(PatchOp::NewFile { rel_path, content });
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(format!("missing file blocks for {:?}", remaining.keys()));
+    }
+    if ops.is_empty() {
+        return Err("whole-file output made no changes".into());
+    }
+    Ok(ops)
+}
+
 /// Splices a model's replacement block back into the base file at `[region.start_line..region.end_line)`,
 /// preserving trailing newline and rejecting unchanged outputs.
 pub fn splice_region(
@@ -150,4 +232,58 @@ pub fn splice_region(
         return Err("replacement made no changes to the file".to_string());
     }
     Ok(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_file_whole_is_bounded_and_explicit_patch_stays_patch() {
+        let mut files = vec![
+            ("a".into(), "x\n".repeat(125)),
+            ("b".into(), "y\n".repeat(125)),
+        ];
+        assert_eq!(
+            EditMode::Auto.for_targets(&files, 1536),
+            EditMode::WholeFile
+        );
+        assert_eq!(
+            EditMode::SearchReplace.for_targets(&files, 1536),
+            EditMode::SearchReplace
+        );
+        assert_eq!(
+            EditMode::Auto.for_targets(&files, 64),
+            EditMode::SearchReplace
+        );
+        files[1].1.push('z');
+        assert_eq!(
+            EditMode::Auto.for_targets(&files, 1536),
+            EditMode::SearchReplace
+        );
+    }
+
+    #[test]
+    fn labeled_files_are_validated_as_a_set_and_preserve_final_newlines() {
+        let files = [("a".into(), "old\n".into()), ("b".into(), "same".into())];
+        let raw = "<<<FILE: b\n```rust\nsame\n```\n\n<<<FILE: a\n```\nnew\n```";
+        assert_eq!(
+            parse_whole_files(raw, &files).unwrap(),
+            vec![PatchOp::NewFile {
+                rel_path: "a".into(),
+                content: "new\n".into()
+            }]
+        );
+        for invalid in [
+            raw.replace("FILE: a", "FILE: b"),
+            raw.replace("FILE: a", "FILE: c"),
+            raw.replace("FILE: a", "FILE: ../a"),
+            raw.replace("new", "old"),
+            raw.replace("new", ""),
+            raw.trim_end_matches('`').to_string(),
+            raw.split("\n\n").next().unwrap().to_string(),
+        ] {
+            assert!(parse_whole_files(&invalid, &files).is_err(), "{invalid}");
+        }
+    }
 }

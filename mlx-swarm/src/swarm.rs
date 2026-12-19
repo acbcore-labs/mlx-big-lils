@@ -1057,83 +1057,24 @@ fn run_worker_wave(
                 let snapshots = read_snapshots(sandbox.dir(), &plan.target_files);
                 let peer_notes = scratchpad.render_for_worker(worker_id, 900);
 
-                // Resolve EditMode for single-file vs multi-file tasks
-                let gen_res = if plan.target_files.len() == 1 && !snapshots.is_empty() {
-                    let (ref target_path, ref base_body) = snapshots[0];
-                    let line_count = base_body.lines().count();
-                    let resolved = edit_mode.resolve(line_count, true);
-                    match resolved {
-                        EditMode::WholeFile => impl_client.generate_whole_file(
-                            target_path,
-                            base_body,
-                            &task_s,
-                            &plan,
-                            &snapshots,
-                            &focused_map,
-                            if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                            lsp_ctx.as_deref(),
-                            if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                            last_diff.as_deref(),
-                            last_error.as_deref(),
-                            &strategy,
-                            temp,
-                            max_tokens_patch,
-                            worker_thinking,
-                        ),
-                        EditMode::Region => {
-                            let end_line = line_count.min(120);
-                            match region::extract_region(target_path, base_body, 0, end_line, 20) {
-                                Ok(reg) => impl_client.generate_region_edit(
-                                    base_body,
-                                    &reg,
-                                    &task_s,
-                                    &plan,
-                                    &focused_map,
-                                    if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                                    lsp_ctx.as_deref(),
-                                    if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                                    last_diff.as_deref(),
-                                    last_error.as_deref(),
-                                    &strategy,
-                                    temp,
-                                    max_tokens_patch,
-                                    worker_thinking,
-                                ),
-                                Err(_) => impl_client.generate_patch(
-                                    &task_s,
-                                    &plan,
-                                    &snapshots,
-                                    &focused_map,
-                                    if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                                    lsp_ctx.as_deref(),
-                                    if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                                    last_diff.as_deref(),
-                                    last_error.as_deref(),
-                                    &strategy,
-                                    temp,
-                                    max_tokens_patch,
-                                    worker_thinking,
-                                ),
-                            }
-                        }
-                        EditMode::SearchReplace | EditMode::Auto => impl_client.generate_patch(
-                            &task_s,
-                            &plan,
-                            &snapshots,
-                            &focused_map,
-                            if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                            lsp_ctx.as_deref(),
-                            if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                            last_diff.as_deref(),
-                            last_error.as_deref(),
-                            &strategy,
-                            temp,
-                            max_tokens_patch,
-                            worker_thinking,
-                        ),
-                    }
-                } else {
-                    impl_client.generate_patch(
+                let resolved = edit_mode.for_targets(&snapshots, max_tokens_patch);
+                let patch = || impl_client.generate_patch(
+                    &task_s,
+                    &plan,
+                    &snapshots,
+                    &focused_map,
+                    if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
+                    lsp_ctx.as_deref(),
+                    if peer_notes.is_empty() { None } else { Some(&peer_notes) },
+                    last_diff.as_deref(),
+                    last_error.as_deref(),
+                    &strategy,
+                    temp,
+                    max_tokens_patch,
+                    worker_thinking,
+                );
+                let gen_res = match resolved {
+                    EditMode::WholeFile => impl_client.generate_whole_file(
                         &task_s,
                         &plan,
                         &snapshots,
@@ -1147,7 +1088,30 @@ fn run_worker_wave(
                         temp,
                         max_tokens_patch,
                         worker_thinking,
-                    )
+                    ),
+                    EditMode::Region => {
+                        let (target_path, base_body) = &snapshots[0];
+                        match region::extract_region(target_path, base_body, 0, 120, 20) {
+                            Ok(reg) => impl_client.generate_region_edit(
+                                base_body,
+                                &reg,
+                                &task_s,
+                                &plan,
+                                &focused_map,
+                                if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
+                                lsp_ctx.as_deref(),
+                                if peer_notes.is_empty() { None } else { Some(&peer_notes) },
+                                last_diff.as_deref(),
+                                last_error.as_deref(),
+                                &strategy,
+                                temp,
+                                max_tokens_patch,
+                                worker_thinking,
+                            ),
+                            Err(_) => patch(),
+                        }
+                    }
+                    EditMode::SearchReplace | EditMode::Auto => patch(),
                 };
 
                 match gen_res {

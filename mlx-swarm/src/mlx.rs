@@ -458,8 +458,6 @@ impl MlxClient {
     #[allow(clippy::too_many_arguments)]
     pub fn generate_whole_file(
         &self,
-        target_rel_path: &str,
-        base_content: &str,
         task: &str,
         plan: &TaskPlan,
         file_snapshots: &[(String, String)],
@@ -474,11 +472,24 @@ impl MlxClient {
         max_tokens: usize,
         enable_thinking: Option<bool>,
     ) -> Result<(Vec<PatchOp>, ChatCompletion), String> {
-        let role_header = format!(
-            "You are a surgical systems programmer. Update `{target_rel_path}` to satisfy the task and all invariants.\n\
-             Output ONLY ONE fenced code block containing the COMPLETE updated content of `{target_rel_path}`.\n\
-             Do not omit any unchanged functions or imports. Do not output prose outside the code block."
-        );
+        let (target_rel_path, base_content) = file_snapshots.first().ok_or("no target files")?;
+        let multi = file_snapshots.len() > 1;
+        let (role_header, closing) = if multi {
+            let labels = file_snapshots.iter()
+                .map(|(path, _)| format!("<<<FILE: {path}"))
+                .collect::<Vec<_>>().join("\n");
+            (
+                format!("Update the implementation AND its callers as requested. Include necessary imports, preserve tests and unrelated code. Output every complete file exactly once. Put each label on its own line immediately followed by a fenced code block containing the full updated file. No prose. Labels in order:\n{labels}"),
+                "\nReturn all labeled files including caller changes. Check edge cases and missing values.".to_string(),
+            )
+        } else {
+            (
+                format!("You are a surgical systems programmer. Update `{target_rel_path}` to satisfy the task and all invariants.\n\
+                    Output ONLY ONE fenced code block containing the COMPLETE updated content of `{target_rel_path}`.\n\
+                    Do not omit any unchanged functions or imports. Do not output prose outside the code block."),
+                format!("\nOutput the complete updated `{target_rel_path}` inside a single fenced code block."),
+            )
+        };
         let sys = Self::build_static_system_prompt(
             &role_header,
             task,
@@ -493,16 +504,24 @@ impl MlxClient {
             peer_notes,
             prior_diff,
             prior_error,
-            &format!("\nOutput the complete updated `{target_rel_path}` inside a single fenced code block."),
+            &closing,
         );
 
         let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        if comp.finish_reason == "length" {
+            return Err("truncated whole-file output: return complete files without commentary".into());
+        }
+        if multi {
+            let ops = region::parse_whole_files(&comp.content, file_snapshots)
+                .map_err(|e| format!("parse error: {e}"))?;
+            return Ok((ops, comp));
+        }
         let mut updated = region::extract_single_code_block(&comp.content)
             .map_err(|e| format!("parse error: {e}"))?;
         if base_content.ends_with('\n') && !updated.ends_with('\n') {
             updated.push('\n');
         }
-        if updated == base_content {
+        if updated == *base_content {
             return Err(format!("whole-file output made no changes to `{target_rel_path}`"));
         }
         let rel = patch::sanitize_rel_path(target_rel_path)?;
