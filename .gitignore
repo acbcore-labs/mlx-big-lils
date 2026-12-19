@@ -4,6 +4,7 @@
 .mlx-swarm/
 mlx-swarm/target/
 mlx-2b-bench/.venv/
+benchmarks/pilot-24/results/
 __pycache__/
 *.pyc
 .DS_Store

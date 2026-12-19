@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "mlx-swarm v0.4.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
+        "mlx-swarm v0.5.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
          USAGE:\n\
          \x20 mlx-swarm run --task <DESC> [OPTIONS]\n\
          \x20 mlx-swarm plan --task <DESC> [--repo <DIR>] [--file <REL>] [--config <FILE>]\n\
@@ -663,7 +663,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
     let router = SwarmRouter::from_config(&cfg);
-    println!("mlx-swarm v0.4.0 doctor:");
+    println!("mlx-swarm v0.5.0 doctor:");
     println!(
         "  Deep MLX ({}) : {} (request_model={})",
         router.deep.base_url,

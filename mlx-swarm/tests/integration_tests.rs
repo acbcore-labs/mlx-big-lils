@@ -804,3 +804,206 @@ fn direct_patch_ops_reject_symlinks_and_traversal_before_writing() {
     }
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn post_audit_feedback_triggers_only_on_veto_or_jev_reject() {
+    let approved = AuditOutcome::Approved(AuditVerdict {
+        approved: true,
+        risk_level: "low".to_string(),
+        findings: vec![],
+    });
+    assert!(swarm::format_post_audit_feedback(&approved, MergeDecision::Accept, 0.95).is_none());
+    assert!(swarm::format_post_audit_feedback(&approved, MergeDecision::Undecided, 0.50).is_none());
+
+    // Unavailable auditor must NOT trigger repair loop (remains fail-closed)
+    let unavailable = AuditOutcome::Unavailable("connection reset".to_string());
+    assert!(swarm::format_post_audit_feedback(&unavailable, MergeDecision::Accept, 0.95).is_none());
+
+    // Auditor veto triggers repair with exact risk and findings
+    let vetoed = AuditOutcome::Vetoed(AuditVerdict {
+        approved: false,
+        risk_level: "high".to_string(),
+        findings: vec!["Only handles 2-byte UTF-8; panics on 3-byte chars".to_string()],
+    });
+    let fb_veto = swarm::format_post_audit_feedback(&vetoed, MergeDecision::Accept, 0.90)
+        .expect("veto must produce repair feedback");
+    assert!(fb_veto.contains("risk=high"));
+    assert!(fb_veto.contains("3-byte chars"));
+
+    // Jev Reject triggers repair even when auditor approved
+    let fb_jev = swarm::format_post_audit_feedback(&approved, MergeDecision::Reject, 0.12)
+        .expect("Jev Reject must produce repair feedback");
+    assert!(fb_jev.contains("SAFETY JUDGE REJECTED MERGE"));
+    assert!(fb_jev.contains("0.12"));
+
+    // Both veto and Jev Reject include both sections
+    let fb_both = swarm::format_post_audit_feedback(&vetoed, MergeDecision::Reject, 0.15)
+        .expect("combined veto + reject must produce repair feedback");
+    assert!(fb_both.contains("ADVERSARIAL AUDITOR VETO"));
+    assert!(fb_both.contains("SAFETY JUDGE REJECTED MERGE"));
+}
+
+#[test]
+fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            eprintln!("skipping auditor-repair HTTP mock test inside socket-restricted sandbox");
+            return;
+        }
+        Err(e) => panic!("unexpected bind error: {e}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let audit_calls = Arc::new(AtomicUsize::new(0));
+    let audit_calls_srv = Arc::clone(&audit_calls);
+    let repair_seen = Arc::new(AtomicBool::new(false));
+    let repair_seen_srv = Arc::clone(&repair_seen);
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let ac = Arc::clone(&audit_calls_srv);
+                    let rs = Arc::clone(&repair_seen_srv);
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        while let Ok(n) = stream.read(&mut chunk) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if expected_total.is_none() {
+                                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                                    let mut cl = 0usize;
+                                    for line in hdrs.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                cl = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    expected_total = Some(hdr_end + 4 + cl);
+                                }
+                            }
+                            if let Some(tot) = expected_total {
+                                if buf.len() >= tot {
+                                    break;
+                                }
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&buf);
+                        let resp_body = if req_str.starts_with("GET /v1/models") {
+                            r#"{"object":"list","data":[{"id":"mock-deep"}]}"#.to_string()
+                        } else if let Some(body_idx) = req_str.find("\r\n\r\n") {
+                            let parsed = json::parse(&req_str[body_idx + 4..]).unwrap_or(JsonValue::Null);
+                            let sys = parsed
+                                .get("messages")
+                                .and_then(|m| m.get_index(0))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("");
+                            let user = parsed
+                                .get("messages")
+                                .and_then(|m| m.get_index(1))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("");
+                            let content = if sys.contains("adversarial code auditor") {
+                                let n = ac.fetch_add(1, Ordering::Relaxed);
+                                if n == 0 {
+                                    r#"{"approved":false,"risk_level":"high","findings":["Handle negative inputs explicitly by returning 0"]}"#.to_string()
+                                } else {
+                                    r#"{"approved":true,"risk_level":"low","findings":[]}"#.to_string()
+                                }
+                            } else if user.contains("ADVERSARIAL AUDITOR VETO") {
+                                rs.store(true, Ordering::Relaxed);
+                                "<<<FILE: main.cpp\n<<<SEARCH\nint sum_to_n(int n) {\n    int total = 0;\n    for (int i = 1; i < n; ++i) total += i;\n    return total;\n}\n===\nint sum_to_n(int n) {\n    if (n <= 0) return 0;\n    int total = 0;\n    for (int i = 1; i <= n; ++i) total += i;\n    return total;\n}\n>>>REPLACE".to_string()
+                            } else {
+                                "<<<FILE: main.cpp\n<<<SEARCH\nfor (int i = 1; i < n; ++i) total += i;\n===\nfor (int i = 1; i <= n; ++i) total += i;\n>>>REPLACE".to_string()
+                            };
+                            JsonValue::from_pairs([
+                                (
+                                    "choices",
+                                    JsonValue::array(vec![JsonValue::from_pairs([
+                                        ("finish_reason", JsonValue::from("stop")),
+                                        (
+                                            "message",
+                                            JsonValue::from_pairs([("content", JsonValue::from(content))]),
+                                        ),
+                                    ])]),
+                                ),
+                                (
+                                    "usage",
+                                    JsonValue::from_pairs([
+                                        ("prompt_tokens", JsonValue::from(100u64)),
+                                        ("completion_tokens", JsonValue::from(40u64)),
+                                    ]),
+                                ),
+                            ])
+                            .to_json_string()
+                        } else {
+                            r#"{"error":"bad request"}"#.to_string()
+                        };
+                        let http_resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(http_resp.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let repo = setup_buggy_cpp_repo("audit-repair-e2e");
+    let base_url = format!("http://{addr}");
+    let cfg = SwarmConfig {
+        repo_root: repo.clone(),
+        deep_url: base_url.clone(),
+        deep_model: "mock-deep".to_string(),
+        fast_url: base_url,
+        fast_model: "mock-deep".to_string(),
+        workers: 1,
+        workers_explicit: true,
+        max_repairs: 2,
+        edit_mode: EditMode::SearchReplace,
+        oracle_cmd: Some(
+            "clang++ -std=c++23 -Wall -Wextra -Werror main.cpp -o ./test_bin && ./test_bin && rm -f ./test_bin"
+                .to_string(),
+        ),
+        enable_planner: false,
+        enable_auditor: true,
+        apply_winner: true,
+        offline_only: true,
+        ..SwarmConfig::default()
+    };
+
+    let outcome = swarm::execute_swarm(&cfg, "Fix sum_to_n including negative inputs", &["main.cpp".into()])
+        .expect("swarm execution should succeed");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    assert!(repair_seen.load(Ordering::Relaxed), "expected Stage 5.5 repair prompt to receive auditor veto");
+    assert_eq!(audit_calls.load(Ordering::Relaxed), 2, "expected initial audit + re-audit after repair");
+    assert!(matches!(outcome.audit, AuditOutcome::Approved(_)));
+    assert!(outcome.solved);
+    assert!(outcome.applied);
+    let updated = fs::read_to_string(repo.join("main.cpp")).unwrap();
+    assert!(updated.contains("if (n <= 0) return 0;"));
+    let _ = fs::remove_dir_all(&repo);
+}

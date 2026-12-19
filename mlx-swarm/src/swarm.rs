@@ -692,8 +692,9 @@ fn execute_single_stage(
 
     let winning_cand = verdict
         .winner_id
-        .and_then(|wid| candidates.iter().find(|c| c.id == wid));
-    let winning_diff = winning_cand.map(|c| c.diff.clone());
+        .and_then(|wid| candidates.iter().find(|c| c.id == wid))
+        .cloned();
+    let mut winning_diff = winning_cand.as_ref().map(|c| c.diff.clone());
 
     // Stage 4.5: Mechanical Pins Verification (`ProposedPatch` -> `VerifiedPatch`)
     let allowed_scope: Vec<String> = if !explicit_files.is_empty() && !cfg.enable_tdd {
@@ -702,7 +703,7 @@ fn execute_single_stage(
         Vec::new()
     };
 
-    let (verified_patch, pin_violations) = if let Some(cand) = winning_cand {
+    let (mut verified_patch, pin_violations) = if let Some(ref cand) = winning_cand {
         let proposed = ProposedPatch {
             base_tree_hash: base_snap.tree_hash.clone(),
             diff: cand.diff.clone(),
@@ -732,9 +733,9 @@ fn execute_single_stage(
     };
 
     // Stage 5: Fail-Closed Adversarial Auditor Gate (F1)
-    let audit = if !cfg.enable_auditor {
+    let mut audit = if !cfg.enable_auditor {
         AuditOutcome::Disabled
-    } else if let (Some(cand), Some(_)) = (winning_cand, &verified_patch) {
+    } else if let (Some(ref cand), Some(_)) = (&winning_cand, &verified_patch) {
         let auditor_id = AgentId::role(&run_id, "auditor");
         println!(
             "[swarm {run_id}] Stage 5: Adversarial Auditor ({auditor_id}) reviewing worker {} diff...",
@@ -787,6 +788,171 @@ fn execute_single_stage(
     } else {
         AuditOutcome::Disabled
     };
+
+    // Stage 5.5: Post-Audit / Post-Jev-Reject 1-Turn Deep Repair Loop (v0.5.0)
+    // When a candidate passes the real oracle & all 4 mechanical pins but is vetoed by the
+    // Adversarial Auditor or rejected by Jev 1.16, feed the exact findings into 1 targeted
+    // Deep-tier repair turn and re-verify through the full fail-closed trust boundary.
+    let mut post_audit_repair_turns: usize = 0;
+    if let (Some(ref cand), Some(_)) = (&winning_cand, &verified_patch) {
+        if let Some(feedback) = format_post_audit_feedback(
+            &audit,
+            verdict.merge_decision,
+            verdict.safe_to_merge_prob,
+        ) {
+            post_audit_repair_turns = 1;
+            let repair_id = AgentId::role(&run_id, "audit-repair");
+            println!(
+                "[swarm {run_id}] Stage 5.5: Post-gate Deep repair ({repair_id}) addressing veto/reject findings..."
+            );
+            bb.log_event(
+                &run_id,
+                Some(cand.id),
+                "audit_repair",
+                "started",
+                &feedback.chars().take(240).collect::<String>(),
+            );
+
+            match run_post_audit_repair(
+                cfg,
+                &repo_root,
+                &base_snap,
+                &router,
+                &bb,
+                &leases,
+                &repo_lessons,
+                &plan,
+                &focused_map,
+                &lsp_context,
+                task,
+                &oracle_cmd,
+                &run_id,
+                cand,
+                &feedback,
+                &tdd_ops,
+            ) {
+                Ok(repaired_cand) => {
+                    let repaired_proposed = ProposedPatch {
+                        base_tree_hash: base_snap.tree_hash.clone(),
+                        diff: repaired_cand.diff.clone(),
+                        changed_paths: repaired_cand.changed_paths.clone(),
+                        oracle_kind: repaired_cand.oracle_kind.clone(),
+                        oracle_passed: repaired_cand.passed_oracle,
+                        tests_before: baseline_tests,
+                        tests_after: repaired_cand.test_count,
+                    };
+                    match finalize::verify_mechanical_pins(repaired_proposed, &allowed_scope) {
+                        Ok(repaired_vp) => {
+                            let repaired_audit = if cfg.enable_auditor {
+                                let auditor_id = AgentId::role(&run_id, "auditor");
+                                println!(
+                                    "[swarm {run_id}] Stage 5.5: Re-auditing repaired diff ({auditor_id})..."
+                                );
+                                match router.deep.audit_diff(
+                                    task,
+                                    &plan.invariants,
+                                    &repaired_cand.diff,
+                                    &repaired_cand.oracle_summary,
+                                    cfg.max_tokens_audit,
+                                ) {
+                                    Ok(av) => {
+                                        let outcome = if av.approved {
+                                            AuditOutcome::Approved(av.clone())
+                                        } else {
+                                            AuditOutcome::Vetoed(av.clone())
+                                        };
+                                        bb.log_event(
+                                            &run_id,
+                                            Some(cand.id),
+                                            "auditor_repaired",
+                                            outcome.label(),
+                                            &format!("risk={} findings={:?}", av.risk_level, av.findings),
+                                        );
+                                        bb.log_audit(
+                                            &run_id,
+                                            &auditor_id.canonical(),
+                                            "audit_diff_repaired",
+                                            Some(&format!("worker-{}", cand.id)),
+                                            outcome.label(),
+                                            &format!("risk={} findings={:?}", av.risk_level, av.findings),
+                                        );
+                                        outcome
+                                    }
+                                    Err(e) => {
+                                        println!("[swarm {run_id}] Re-audit unavailable ({e}) — failing closed.");
+                                        bb.log_audit(
+                                            &run_id,
+                                            &auditor_id.canonical(),
+                                            "audit_diff_repaired",
+                                            Some(&format!("worker-{}", cand.id)),
+                                            "unavailable",
+                                            &e,
+                                        );
+                                        AuditOutcome::Unavailable(e)
+                                    }
+                                }
+                            } else {
+                                AuditOutcome::Disabled
+                            };
+
+                            if let Ok(repaired_verdict) = judge.pick_winner(
+                                task,
+                                &plan.invariants,
+                                std::slice::from_ref(&repaired_cand),
+                            ) {
+                                verdict.merge_decision = repaired_verdict.merge_decision;
+                                verdict.confidence = repaired_verdict.confidence;
+                                verdict.safe_to_merge_prob = repaired_verdict.safe_to_merge_prob;
+                                bb.log_audit(
+                                    &run_id,
+                                    &judge_id.canonical(),
+                                    "rejudge_repaired",
+                                    Some(&format!("worker-{}", cand.id)),
+                                    &format!("{:?}", verdict.merge_decision),
+                                    &format!("conf={:.2} safe={:.2}", verdict.confidence, verdict.safe_to_merge_prob),
+                                );
+                            }
+
+                            winning_diff = Some(repaired_cand.diff.clone());
+                            verified_patch = Some(repaired_vp);
+                            audit = repaired_audit;
+                            bb.log_audit(
+                                &run_id,
+                                &repair_id.canonical(),
+                                "audit_repair",
+                                Some(&repaired_cand.changed_paths.join(",")),
+                                audit.label(),
+                                &format!("re-verified oracle+pins; merge={:?}", verdict.merge_decision),
+                            );
+                        }
+                        Err(vs) => {
+                            let msgs: Vec<String> =
+                                vs.iter().map(|v| format!("[{}] {}", v.pin, v.detail)).collect();
+                            println!(
+                                "[swarm {run_id}] Stage 5.5: Repaired patch violated mechanical pins ({:?}) — keeping fail-closed state.",
+                                msgs
+                            );
+                            bb.log_audit(
+                                &run_id,
+                                &repair_id.canonical(),
+                                "audit_repair",
+                                None,
+                                "pin_rejected",
+                                &msgs.join("; "),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "[swarm {run_id}] Stage 5.5: Post-gate repair unsuccessful ({e}) — keeping fail-closed state."
+                    );
+                    bb.log_event(&run_id, Some(cand.id), "audit_repair", "failed", &e);
+                    bb.log_audit(&run_id, &repair_id.canonical(), "audit_repair", None, "failed", &e);
+                }
+            }
+        }
+    }
 
     // Stage 6: Atomic pinned patch export, fail-closed `--apply`, & Macro Lesson Reflection
     let mut patch_file: Option<PathBuf> = None;
@@ -872,7 +1038,8 @@ fn execute_single_stage(
     }
 
     let elapsed_s = t0.elapsed().as_secs_f64();
-    let total_repair_turns: usize = candidates.iter().map(|c| c.attempts).sum();
+    let total_repair_turns: usize =
+        candidates.iter().map(|c| c.attempts).sum::<usize>() + post_audit_repair_turns;
     let passed_workers = candidates.iter().filter(|c| c.passed_oracle).count();
     let jev_cost_usd = judge.total_cost_usd();
 
@@ -1286,6 +1453,199 @@ fn run_worker_wave(
         }
     }
     Ok(out)
+}
+
+/// Builds targeted feedback for the 1-turn post-gate Deep repair loop when a candidate
+/// passes the oracle & mechanical pins but is vetoed by the Adversarial Auditor or rejected by Jev.
+/// Returns `None` when the candidate already passed both gates or when the auditor was unavailable.
+pub fn format_post_audit_feedback(
+    audit: &AuditOutcome,
+    merge_decision: MergeDecision,
+    safe_to_merge_prob: f64,
+) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    if let AuditOutcome::Vetoed(av) = audit {
+        let findings = if av.findings.is_empty() {
+            "- Auditor vetoed the diff without itemized findings; re-check all task invariants and edge cases.".to_string()
+        } else {
+            av.findings
+                .iter()
+                .map(|f| format!("- {f}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        sections.push(format!(
+            "ADVERSARIAL AUDITOR VETO (risk={}):\n{findings}",
+            av.risk_level
+        ));
+    }
+    if merge_decision == MergeDecision::Reject {
+        sections.push(format!(
+            "SAFETY JUDGE REJECTED MERGE (safe_to_merge_prob={safe_to_merge_prob:.2}):\n
+- The previous diff passed visible tests but was flagged as unsafe to merge.\n
+- Check for hidden edge cases (multi-byte UTF-8, boundary indices, missing/None state fail-closed behavior, or incomplete invariant coverage) and fix them cleanly."
+        ));
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Your previous diff passed visible tests, but failed the post-oracle safety gate:\n\n{}\n\nProduce a corrected edit that fixes every finding above while still passing all tests.",
+            sections.join("\n\n")
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_post_audit_repair(
+    cfg: &SwarmConfig,
+    repo_root: &Path,
+    base_snap: &TreeSnapshot,
+    router: &Arc<SwarmRouter>,
+    bb: &Arc<Blackboard>,
+    leases: &Arc<LeaseManager>,
+    repo_lessons: &Arc<String>,
+    plan: &TaskPlan,
+    focused_map: &Arc<String>,
+    lsp_context: &Arc<Option<String>>,
+    task: &str,
+    oracle_cmd: &str,
+    run_id: &str,
+    original_cand: &CandidateReport,
+    feedback: &str,
+    tdd_ops: &Option<Arc<Vec<crate::patch::PatchOp>>>,
+) -> Result<CandidateReport, String> {
+    let agent_id = AgentId::role(run_id, "audit-repair");
+    let agent_str = agent_id.canonical();
+    let sandbox = WorktreeSandbox::create_at_ref(repo_root, "audit-repair", &base_snap.commit_hash)?;
+    let _wt_lease = leases.acquire(
+        format!("worktree:{}", sandbox.dir().display()),
+        &agent_id,
+        LeaseMode::Write,
+    )?;
+
+    if let Some(ref ops) = tdd_ops {
+        let _ = sandbox.apply_ops(ops);
+    }
+
+    let snapshots = read_snapshots(sandbox.dir(), &plan.target_files);
+    let strategy = "Fix every adversarial audit finding and edge-case invariant while keeping all tests passing; always fail closed on missing or invalid state.";
+    let temp = 0.15;
+    let resolved = cfg.edit_mode.for_targets(&snapshots, cfg.max_tokens_patch);
+
+    let patch = || {
+        router.deep.generate_patch(
+            task,
+            plan,
+            &snapshots,
+            focused_map,
+            if repo_lessons.is_empty() { None } else { Some(repo_lessons.as_str()) },
+            lsp_context.as_deref(),
+            None,
+            Some(&original_cand.diff),
+            Some(feedback),
+            strategy,
+            temp,
+            cfg.max_tokens_patch,
+            cfg.worker_thinking,
+        )
+    };
+    let (ops, comp) = match resolved {
+        EditMode::WholeFile => router.deep.generate_whole_file(
+            task,
+            plan,
+            &snapshots,
+            focused_map,
+            if repo_lessons.is_empty() { None } else { Some(repo_lessons.as_str()) },
+            lsp_context.as_deref(),
+            None,
+            Some(&original_cand.diff),
+            Some(feedback),
+            strategy,
+            temp,
+            cfg.max_tokens_patch,
+            cfg.worker_thinking,
+        )?,
+        EditMode::Region => {
+            let (target_path, base_body) = &snapshots[0];
+            match region::extract_region(target_path, base_body, 0, 120, 20) {
+                Ok(reg) => router.deep.generate_region_edit(
+                    base_body,
+                    &reg,
+                    task,
+                    plan,
+                    focused_map,
+                    if repo_lessons.is_empty() { None } else { Some(repo_lessons.as_str()) },
+                    lsp_context.as_deref(),
+                    None,
+                    Some(&original_cand.diff),
+                    Some(feedback),
+                    strategy,
+                    temp,
+                    cfg.max_tokens_patch,
+                    cfg.worker_thinking,
+                )?,
+                Err(_) => patch()?,
+            }
+        }
+        EditMode::SearchReplace | EditMode::Auto => patch()?,
+    };
+
+    bb.log_event(
+        run_id,
+        Some(original_cand.id),
+        "audit_repair_gen",
+        "generated",
+        &format!(
+            "ops={} tok={}/{} cached={} ms={}",
+            ops.len(),
+            comp.prompt_tokens,
+            comp.completion_tokens,
+            comp.cached_tokens,
+            comp.elapsed_ms
+        ),
+    );
+
+    let touched = sandbox.apply_ops(&ops)?;
+    let ores = oracle::run_oracle(sandbox.dir(), oracle_cmd, cfg.oracle_timeout_s)?;
+    let diff = sandbox.diff_paths(&touched)?;
+    sandbox.cleanup();
+
+    bb.log_audit(
+        run_id,
+        &agent_str,
+        "oracle_verify",
+        Some(&touched.join(",")),
+        if ores.passed { "pass" } else { "fail" },
+        &ores.summary,
+    );
+
+    if !ores.passed {
+        return Err(format!("repaired candidate failed oracle: {}", ores.summary));
+    }
+    if diff.trim().is_empty() {
+        return Err("repaired candidate produced empty diff".to_string());
+    }
+
+    println!(
+        "  [{agent_str}] PASS post-gate repair oracle (warnings={}, cached_tok={}, {}ms)",
+        ores.warning_count, comp.cached_tokens, ores.duration_ms
+    );
+
+    Ok(CandidateReport {
+        id: original_cand.id,
+        temperature: temp,
+        attempts: original_cand.attempts + 1,
+        passed_oracle: true,
+        oracle_kind: ores.oracle_kind,
+        test_count: ores.test_count,
+        warning_count: ores.warning_count,
+        error_count: ores.error_count,
+        changed_paths: touched,
+        diff,
+        oracle_summary: ores.summary,
+        pruned_reason: None,
+    })
 }
 
 fn read_snapshots(root: &Path, rel_files: &[String]) -> Vec<(String, String)> {

@@ -1,152 +1,145 @@
-# mlx-big-lils — Local Apple Silicon MLX Coding Swarm
+# mlx-big-lils — Local Apple Silicon MLX Coding Swarm (`mlx-swarm v0.5.0`)
 
-A zero-dependency Rust multi-role coding swarm orchestrator (`mlx-swarm`) built specifically to push 2B–12B local MLX models on a **16 GB Apple Silicon MacBook Pro (M1 Pro)** far above their stock weight class—with optional **TypeSafe Jev 1.16** decision routing (~$0.00005/call) and **100% offline fallback**.
+A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to push 2B–12B local MLX models on a **16 GB Apple Silicon MacBook Pro (M1 Pro)** far above their stock weight class—with **fail-closed mechanical & adversarial verification**, **1-turn post-veto Deep self-repair**, optional **TypeSafe Jev 1.16** decision routing (~$0.00005/call), and **100% offline fallback**.
 
-## Architecture
+---
 
-```
-                         +-----------------------------+
-                         |   Cartographer + Headless   |
-                         |   LSP (clangd / rust-ana)   |
-                         |  (1-hop dependency cone)    |
-                         +--------------+--------------+
-                                        |
-                                        v
-                         +-----------------------------+
-                         |  Stage 1: Architect Planner |
-                         |  (Strict JSON contract &    |
-                         |   invariants)               |
-                         +--------------+--------------+
-                                        |
-                         (Optional Stage 2: Red-Team TDD)
-                                        |
-          +-----------------------------+-----------------------------+
-          |                             |                             |
-          v                             v                             v
-  +---------------+             +---------------+             +---------------+
-  | Worker 0      |             | Worker 1      |             | Worker 2      |
-  | git worktree  |             | git worktree  |             | git worktree  |
-  | T=0.15        |             | T=0.45        |             | T=0.75        |
-  | Repair Loop   |             | Repair Loop   |             | Repair Loop   |
-  +-------+-------+             +-------+-------+             +-------+-------+
-          |                             |                             |
-          +--------------+--------------+--------------+--------------+
-                         |  Local Diagnostic           |
-                         |  Compressor + Convergence   |
-                         |  Circuit-Breaker (Jev/Off)  |
-                         +--------------+--------------+
-                                        |
-                                        v
-                         +-----------------------------+
-                         | Stage 4: Best-of-N Judge    |
-                         | (Jev 1.16 Choice/Noul/Score |
-                         |  or Deterministic Min-Diff) |
-                         +--------------+--------------+
-                                        |
-                                        v
-                         +-----------------------------+
-                         | Stage 5: Adversarial Auditor|
-                         | (Reviews diff vs invariants |
-                         |  with veto power)           |
-                         +--------------+--------------+
-                                        |
-                                        v
-                         +-----------------------------+
-                         | Stage 6: SQLite WAL         |
-                         | Blackboard + Patch Export   |
-                         | (+ optional --apply)        |
-                         +-----------------------------+
+## Verified Pilot-24 Scorecard (16 GB M1 Pro)
+
+Measured on the 24-task multi-language Pilot-24 benchmark (8 Python, 8 C++23, 8 Rust — including 6 unseen holdout tasks) with strict visible + hidden test oracles:
+
+| Profile | Deep Tier (`:8080`) | Fast Tier (`:8081`) | Metal RAM | Verified Solves | Python | C++23 | Rust | Unseen Holdouts | Unpinned Applies |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`wifi-12b`** *(Max IQ)* | `gemma-4-12b-it-4bit` | `Qwen3.5-2B-MLX-4bit` | ~8.3 GB | **21/24 (87.5%)** | **8/8 (100%)** | **8/8 (100%)** | 5/8 (62.5%) | **5/6 (83.3%)** | **0** |
+| **`wifi-9b`** *(Fast Daily Driver)* | `Qwen3.5-9B-MLX-4bit` | `Qwen3.5-2B-MLX-4bit` | ~7.0 GB | **17/24 (70.8%)** | 5/8 (62.5%) | 7/8 (87.5%) | 5/8 (62.5%) | 3/6 (50.0%) | **0** |
+| **`wifi-lfm24b`** *(24 GB+ Only)* | `LFM2.5-24B-A2B-MLX-4bit` | *(solo)* | ~13.8 GB | OOM (`Killed: 9`) on 16 GB | — | — | — | — | **0** |
+
+*Highlights:*
+- **KV Prefix Caching**: System-message prefix alignment cuts repair-turn prompt prefill from **6.16s to 0.16s** (`Prompt processing progress: 1/1`).
+- **Fail-Closed Safety**: On live 4-worker + Jev 1.16 runs (`rs_04`, `rs_07`), the Adversarial Auditor and Jev 1.16 caught subtle 3/4-byte UTF-8 and fail-open state bugs that passed visible tests and blocked `--apply` before any bad diff touched the working tree. `v0.5.0` adds **Stage 5.5 Post-Audit / Post-Jev-Reject 1-Turn Deep Repair** so those caught findings automatically trigger a targeted Deep-tier fix and full re-verification.
+
+---
+
+## Documentation Suite
+
+| Document | What You'll Find |
+|---|---|
+| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Full Macro–Meso–Micro pipeline breakdown (Stages 0–6 + Stage 5.5 repair), Fail-Closed Trust Boundary & 4 Mechanical Pins, 2-Tier Routing, Bounded Edit Modes, KV Prefix Alignment, Agent Custody/Leases/WAL Blackboard, and Jev 1.16 security. |
+| **[`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md)** | Exhaustive CLI reference & copy-pasteable recipes for every subcommand (`run`, `plan`, `map`, `daemon`, `client`, `lsp-hover`, `history`, `stats`, `audit`, `note`, `notes`, `apply`, `jev-ping`, `doctor`), config layering, Pilot-24 benchmarking, and 16 GB tuning tips. |
+| **[`docs/MODELS_AND_ONBOARDING.md`](docs/MODELS_AND_ONBOARDING.md)** | Empirical 6-model benchmark matrix, 16 GB unified memory & swap physics, model-specific quirks (Gemma-4 `### FILE:`, Qwen-2B `T <= 0.2`), and the **Step-by-Step New Model Onboarding Playbook** for future MLX releases. |
+
+---
+
+## 60-Second Quickstart
+
+### 1. Build, Test, and Check Preflight (0 bytes network)
+```bash
+make build
+make test      # 33/33 unit + integration tests (offline)
+make clippy    # Zero warnings (-D warnings)
+make doctor    # Checks hardware, Metal GPU, Rust/C++/Python toolchains, cached models
 ```
 
-### Key Engineering Decisions
-- **Zero External Rust Crates**: Compiles completely offline in ~2 seconds with `cargo build --release --offline` (0 bytes downloaded on hotspot data). Uses pure `std` for RFC 8259 JSON, HTTP/1.1, multi-threaded `git worktree` sandboxes, and LSP JSON-RPC stdio, plus macOS native `/usr/bin/curl` (TLS for Jev 1.16) and `/usr/bin/sqlite3` (WAL blackboard).
-- **RAII Worktree Safety**: Every worker runs inside an isolated detached `git worktree` with a `Drop` guard so temporary worktrees never leak even on error or panic.
-- **Thinking-Token Aware**: Deterministic state-machine stripper handles both Gemma 4 (`<|channel>thought...<channel|>`) and Qwen3.5 / Mellum2.1 (`<think>...</think>`) reasoning blocks cleanly without brittle regexes.
-- **Verified Jev 1.16 Schema**: Implements the verified `/api/v1/decisions` schema (`state` capped <28 KB for fast default mode, `instructions` + `criteria`, `choice`, `noul`, `score`, and per-call USD cost accounting).
-- **Two-tier routing** gives Fast (`:8081`) one attempt on eligible tasks by default. Deep (`:8080`) handles repairs even with `--workers 1`. The JSON setting `fast_attempts` caps Fast turns within `--max-repairs`, reserving at least one Deep turn if there are two or more attempts. Use `--no-auto-tier` for Deep only.
-- **Automatic editing** uses one fenced block for a single file up to 120 lines. For multiple targets, `auto` requests complete files labeled `<<<FILE: path` up to 250 total lines and an estimated three bytes per output token including label overhead. Larger sets use SEARCH/REPLACE. Explicit `--edit-mode patch` always requests patches.
+### 2. Download Models (one-time on WiFi)
+```bash
+./download_models.sh coding    # Qwen3.5-9B (~5.6 GB) + Gemma-4-12B (~6.7 GB)
+./download_models.sh fast      # Qwen3.5-2B (~1.6 GB) + Gemma-4-E2B + BitNet-2B
+# Or ./download_models.sh all
+```
 
-### Diagnosing Pilot-24 runs
+### 3. Terminal 1 — Start 2-Tier Local MLX Servers
+```bash
+make serve-wifi-12b            # Max IQ: Gemma-4-12B (:8080) + Qwen3.5-2B (:8081), ~8.3 GB
+# Alternatives:
+# make serve-wifi-9b           # Fast Daily Driver: Qwen3.5-9B (:8080) + Qwen3.5-2B (:8081), ~7.0 GB
+# make serve-today             # Light 2-tier: Gemma-4-E2B (:8080) + Qwen3.5-2B (:8081), ~3.7 GB
+# make serve-2b                # Ultra-light: Qwen3.5-2B solo (:8080), ~1.2 GB
+```
 
-The [pilot runner](benchmarks/pilot-24/run_pilot.py) records `failure_stage` and `last_error` in `results/pilot_runs.jsonl`. It enables `MLX_SWARM_TRACE_OUTPUT=1` for the run so `results/logs/<arm>/<task_id>.log` includes raw model text, port, completion budget, cache hits, stdout and stderr. These local logs can contain source code. Use a fresh `--out-dir` per comparison to preserve earlier logs. For manually started servers, `--server-metadata` accepts the same JSON format as `.mlx-swarm/servers.json`.
+### 4. Terminal 2 — Verify Connectivity & Run the Swarm
+```bash
+./mlx-swarm/target/release/mlx-swarm doctor
 
----
+./mlx-swarm/target/release/mlx-swarm run \
+  --repo /path/to/your/git-repo \
+  --file src/main.rs \
+  --task "Add bounded timeout support to the worker pool" \
+  --oracle "cargo test" \
+  --workers 3 \
+  --quorum 1 \
+  --max-repairs 3 \
+  --apply
+```
 
-## Directory Layout
+Without `--apply`, `mlx-swarm` saves a base-tree-pinned patch to `.mlx-swarm/patches/run-<id>.patch` that you can inspect and apply later under an OS `flock`:
+```bash
+./mlx-swarm/target/release/mlx-swarm apply \
+  --repo /path/to/your/git-repo \
+  --patch .mlx-swarm/patches/run-<id>.patch
+```
 
-- `mlx-swarm/` — Zero-dependency Rust CLI & library (`src/`, `tests/integration_tests.rs`)
-- `config/models.json` — Verified 16 GB M1 Pro model registry (cached Fast Tier + WiFi Deep Tier queue)
-- `config/swarm.example.json` — Layered configuration template
-- `scripts/doctor.sh` — Zero-download hardware, Metal GPU, toolchain, and cache preflight check
-- `scripts/start_servers.sh` — Offline-safe 1-tier / 2-tier MLX server launcher
-- `scripts/download_wifi_models.sh` — Tomorrow's WiFi Deep Tier pull script (`HF_XET_HIGH_PERFORMANCE=1`)
-- `scripts/bench_suite.py` — Empirical coding benchmark that actually compiles & runs generated Rust and C++23 code
-- `mlx-2b-bench/` — Existing MLX `.venv` and baseline benchmark results (preserved intact)
-
----
-
-## Quickstart Today (0 MB Extra Downloads)
-
-1. **Verify your environment & build:**
-   ```bash
-   make build
-   make test
-   make doctor
-   ```
-
-2. **Terminal 1 — Start cached 2-tier MLX servers (`gemma-4-e2b` on `:8080` + `Qwen3.5-2B` on `:8081`, ~3.7 GB Metal):**
-   ```bash
-   make serve-today
-   ```
-   *(Or `make serve-2b` for ultra-light 1.16 GB single-tier mode.)*
-
-3. **Terminal 2 — Run the swarm on any Rust, C++, Python, TypeScript, or Go git repo:**
-   ```bash
-   ./mlx-swarm/target/release/mlx-swarm run \
-     --repo /path/to/your/git-repo \
-     --file src/main.rs \
-     --task "Add bounded timeout support to the worker pool" \
-     --oracle "cargo test" \
-     --workers 3 \
-     --max-repairs 3
-   ```
-   Add `--apply` to automatically apply the winning diff after the Adversarial Auditor approves, or inspect the saved `.patch` in `.mlx-swarm/patches/` and apply later via:
-   ```bash
-   ./mlx-swarm/target/release/mlx-swarm apply --repo /path/to/repo --patch .mlx-swarm/patches/run-....patch
-   ```
-
-4. **View Blackboard Telemetry History:**
-   ```bash
-   ./mlx-swarm/target/release/mlx-swarm history --repo /path/to/your/git-repo
-   ```
+### 5. Inspect Telemetry, Model Stats, and Audit Trail
+```bash
+./mlx-swarm/target/release/mlx-swarm history --repo /path/to/your/git-repo
+./mlx-swarm/target/release/mlx-swarm stats   --repo /path/to/your/git-repo
+./mlx-swarm/target/release/mlx-swarm audit   --repo /path/to/your/git-repo --limit 30
+```
 
 ---
 
-## Upgrading Tomorrow on WiFi (Deep Coding Tier)
+## Optional: Enabling TypeSafe Jev 1.16 Decision Routing
 
-When you're on WiFi, pull the 16 GB Deep Tier models (`Qwen3.5-9B-MLX-4bit` ~5.6 GB and `gemma-4-12b-it-4bit` ~6.7 GB):
+Jev 1.16 provides fast (~90–150ms, ~$0.00005/call) Best-of-N selection, convergence pruning, and merge-safety gating (`Accept` / `Undecided` / `Reject`). Create a `.env` file in the `mlx-big-lils` root (ignored by git):
 
 ```bash
-./scripts/download_wifi_models.sh core
+JEV_API_KEY="your_typesafe_or_openrouter_key"
+JEV_API_URL="https://api.typesafe.ai/v1/systemone"
+JEV_MODEL="jev-1.16.0"
 ```
 
-Then launch your full 2-tier daily driver (~7.0–8.3 GB total Metal RAM, zero swap):
-```bash
-make serve-wifi-9b     # Qwen3.5-9B (:8080) + Qwen3.5-2B (:8081)
-# or
-make serve-wifi-12b    # Gemma 4 12B (:8080) + Qwen3.5-2B (:8081)
-```
+Verify with `mlx-swarm jev-ping`, or pass `--offline` (or `SWARM_OFFLINE=1`) at any time to force 100% local deterministic judging.
 
 ---
 
-## Enabling TypeSafe Jev 1.16 Decision Routing
+## Repository Layout
 
-To swap from the offline deterministic judge to **Jev 1.16** (~$0.00005/decision, ~90–140ms):
-
-```bash
-export JEV_API_KEY="your_openrouter_or_typesafe_key"
-export JEV_API_URL="https://openrouter.ai/api/v1/decisions"
-export JEV_MODEL="typesafe/jev-1.16"
+```text
+mlx-big-lils/
+├── mlx-swarm/                     # Zero-dependency Rust orchestrator (v0.5.0)
+│   ├── src/
+│   │   ├── main.rs                # 14 CLI subcommands & flag parser
+│   │   ├── swarm.rs               # Macro-Meso-Micro orchestrator + Stage 5.5 repair loop
+│   │   ├── finalize.rs            # Fail-closed type-state trust boundary & 4 mechanical pins
+│   │   ├── mlx.rs                 # OpenAI-compatible MLX client, KV-aligned prompts, trace logging
+│   │   ├── router.rs              # 2-tier Deep/Fast routing & repair escalation
+│   │   ├── decision.rs            # Jev 1.16 client + offline deterministic judge
+│   │   ├── patch.rs               # Atomic SEARCH/REPLACE + NEW_FILE parser & path guard
+│   │   ├── region.rs              # Bounded whole-file (### FILE:) & region-scoped edit engine
+│   │   ├── worktree.rs            # RAII git worktrees, dirty-tree snapshots, OS flock apply
+│   │   ├── oracle.rs              # Real build/test oracle runner with process-group timeout
+│   │   ├── cartographer.rs        # Multi-language symbol indexer & 1-hop dependency cone
+│   │   ├── lsp.rs                 # Headless JSON-RPC LSP client (clangd/rust-analyzer/pyright)
+│   │   ├── custody.rs             # AgentId, LeaseManager, atomic_write, OS flock
+│   │   ├── blackboard.rs          # SQLite WAL telemetry + JSONL run/audit logs
+│   │   ├── memory.rs              # Persistent Macro lessons.jsonl + peer SharedScratchpad
+│   │   ├── daemon.rs              # Warm Unix-socket daemon & client protocol
+│   │   ├── thinking.rs            # Deterministic <think> & <|channel>thought stripper
+│   │   ├── config.rs              # Layered config + allowlisted Jev host & trusted .env
+│   │   ├── http.rs                # Pure-std HTTP/1.1 client (chunked + keep-alive safe)
+│   │   └── json.rs                # Pure-std RFC 8259 JSON parser & serializer
+│   └── tests/integration_tests.rs # 14 end-to-end & P0 trust-boundary regression tests
+├── docs/
+│   ├── ARCHITECTURE.md            # Deep-dive system design & trust boundaries
+│   ├── USAGE_GUIDE.md             # Full CLI cookbook, recipes & 16 GB tuning
+│   └── MODELS_AND_ONBOARDING.md   # Empirical matrix & future model onboarding playbook
+├── config/
+│   ├── models.json                # Verified 6-model registry & 16 GB pairings
+│   └── swarm.example.json         # Layered JSON configuration template
+├── benchmarks/pilot-24/           # 24-task Python/C++/Rust benchmark suite & runner
+├── scripts/
+│   ├── start_servers.sh           # Offline-safe 1-tier / 2-tier MLX server launcher
+│   ├── doctor.sh                  # Zero-download hardware & toolchain preflight
+│   └── bench_suite.py             # Compile-verified Rust/C++23 micro-benchmark
+├── download_models.sh             # Unified HuggingFace MLX model downloader
+└── Makefile                       # Convenience targets (build, test, clippy, serve-*)
 ```
-
-Pass `--offline` (or `SWARM_OFFLINE=1`) at any time to force 100% offline deterministic judging.
