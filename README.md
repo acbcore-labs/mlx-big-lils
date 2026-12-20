@@ -8,6 +8,8 @@ A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to pu
 
 [Adaptive usage and checks](docs/ADAPTIVE.md) covers the opt-in controller, shared budgets, repository indexing, regression challenges, dependency-aware milestones and frozen evaluations. Start with `make serve-solo-9b` and `make pilot-compare`. The existing scheduling policy remains the default.
 
+[Verification roadmap and review handoff](docs/VERIFICATION_ROADMAP.md) lists pending checks, the wall-power experiments and the criteria for changing defaults.
+
 For a complete offline comparison with one cached model, run `scripts/pilot_e2e.sh solo-9b full`. On the 16 GB M1 Pro, single and adaptive each solved **21/24** in one matched Qwen 9B run. Single accepted two incorrect patches and adaptive accepted three. Prefer `--strategy single` for similar tasks until independent evidence favors escalation. See [the paired results](benchmarks/pilot-24/MEASUREMENTS.md#full-9b-comparison).
 
 Pilot-24 contains eight tasks per language and normally supplies the edit paths. All 24 tasks have been exposed during development. The earlier two-tier **21/24** Gemma figure combined 16 successes in one run with five additional successes in a targeted six-task rerun. The earlier Qwen 9B run scored 17/24. See the [fresh local measurements](benchmarks/pilot-24/MEASUREMENTS.md) for separate complete runs and their limits.
