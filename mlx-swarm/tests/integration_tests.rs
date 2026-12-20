@@ -665,6 +665,8 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
     } else if sys.contains("red-team test engineer") && sys.contains("outermost caller") {
         let assertion = if user.contains("unreachable") {
             "assert a.value() == 9"
+        } else if user.contains("retry probe") && !user.contains("All assertions already passed") {
+            "assert a.value() == 0"
         } else if user.contains("broken probe") {
             "assert missing_name"
         } else {
@@ -1314,6 +1316,7 @@ fn standalone_check_runs_without_discovery_and_blocks_bad_patches_and_invalid_te
         ("fix a.py", Some(true)),
         ("unreachable", Some(false)),
         ("broken probe", None),
+        ("retry probe", Some(true)),
     ] {
         let mut cfg = python_run_config("standalone", url.clone());
         cfg.caller_check = true;
@@ -1329,6 +1332,11 @@ fn standalone_check_runs_without_discovery_and_blocks_bad_patches_and_invalid_te
             )
             .unwrap();
             assert!(report.contains("regression_red") && report.contains("regression_green"));
+            assert_eq!(report.contains("caller_retry"), task == "retry probe");
+            assert_eq!(
+                report.matches("regression_red").count(),
+                if task == "retry probe" { 2 } else { 1 }
+            );
         } else {
             assert!(result
                 .err()

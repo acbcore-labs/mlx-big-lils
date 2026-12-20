@@ -868,46 +868,60 @@ fn execute_single_stage(
         let tdd_id = AgentId::role(&run_id, "red-team");
         println!("[swarm {run_id}] Stage 2: Red-Team ({tdd_id}) generating tests...");
         let snapshots = read_snapshots(&repo_root, &plan.target_files)?;
-        let generated = if cfg.caller_check {
+        let validate = |ops: &[crate::patch::PatchOp]| {
+            verification::validate_red(cfg, &repo_root, &base_snap.commit_hash, &oracle_cmd, ops)
+        };
+        let ops = if cfg.caller_check {
             let probe = verification::caller_probe(&plan.target_files)?;
-            router
-                .deep
-                .write_caller_check(task, &snapshots, &probe, cfg.max_tokens_patch)
+            let generate = |feedback: Option<&str>| {
+                router.deep.write_caller_check(
+                    task,
+                    &snapshots,
+                    &probe,
+                    cfg.max_tokens_patch,
+                    feedback,
+                )
+            };
+            let initial = generate(None)?;
+            match validate(&initial)? {
+                verification::RedEvidence::Assertion => initial,
+                verification::RedEvidence::Inconclusive(err) => {
+                    let crate::patch::PatchOp::NewFile { content, .. } = &initial[0] else {
+                        return Err(err);
+                    };
+                    cfg.execution.event(
+                        "caller_retry",
+                        J::from_pairs([("reason", err.as_str().into())]),
+                    );
+                    let revised = generate(Some(&format!("{content}\n{err}")))?;
+                    validate(&revised)?.require()?;
+                    revised
+                }
+            }
         } else {
-            router
+            let tests = router
                 .deep
                 .write_red_team_tests(task, &plan, &snapshots, cfg.max_tokens_patch)
+                .map_err(|e| format!("TDD generation failed: {e}"))?;
+            validate(&tests)?.require()?;
+            tests
         };
-        match generated {
-            Ok(ops) => {
-                bb.log_event(
-                    &run_id,
-                    None,
-                    "red_team_tdd",
-                    "ok",
-                    &format!("generated {} test patch ops", ops.len()),
-                );
-                bb.log_audit(
-                    &run_id,
-                    &tdd_id.canonical(),
-                    "red_team_tests",
-                    Some(&plan.target_files.join(",")),
-                    "ok",
-                    &format!("ops={}", ops.len()),
-                );
-                verification::validate_red(
-                    cfg,
-                    &repo_root,
-                    &base_snap.commit_hash,
-                    &oracle_cmd,
-                    &ops,
-                )?;
-                Some(Arc::new(ops))
-            }
-            Err(e) => {
-                return Err(format!("TDD generation failed: {e}"));
-            }
-        }
+        bb.log_event(
+            &run_id,
+            None,
+            "red_team_tdd",
+            "ok",
+            &format!("validated {} test patch ops", ops.len()),
+        );
+        bb.log_audit(
+            &run_id,
+            &tdd_id.canonical(),
+            "red_team_tests",
+            Some(&plan.target_files.join(",")),
+            "ok",
+            &format!("ops={}", ops.len()),
+        );
+        Some(Arc::new(ops))
     } else {
         None
     };
