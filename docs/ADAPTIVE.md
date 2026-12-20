@@ -73,3 +73,7 @@ python3 benchmarks/pilot-24/run_pilot.py --suite "$SUITE" --blind-lock "$LOCK" \
 The lock covers file contents and manifest. Locked runs withhold target flags and copy hidden tests only after the agent exits. This is evaluation hygiene, not a filesystem access barrier. Keep the lock and results outside the suite. Retire tasks from blind evaluation after inspection or tuning. Do not merge targeted reruns into full-run results.
 
 Keep legacy scheduling until a matched fresh evaluation beats the strongest single-worker baseline on verified solves or efficiency without increasing false accepts or unpinned applications. Check per-language results, timeouts, tail latency, token use, swap growth and repeated trials before deciding.
+
+### Interpreting caller evidence
+
+For a unique outer Python module with one top-level function, the generator supplies one equality assertion. For a recognized unary Rust function taking an `Option` and returning `bool`, the harness asks for the expected result on `None`. That narrow check is useful only when the task specifies missing-input behavior. A retry can invert the original result simply to obtain a failure. For other signatures the generator writes a standalone program. The import and signature heuristics can miss aliases, nested modules and multiline definitions. A passing replay verifies consistency with the check. It cannot establish that the generated expectation is correct.

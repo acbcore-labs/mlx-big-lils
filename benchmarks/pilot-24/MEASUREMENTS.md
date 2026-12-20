@@ -39,3 +39,32 @@ The same six development tasks and controller budgets as the 2B comparison ran w
 Both passed every visible check and stayed within scope. The only changed outcome was `rs_07`. Adaptive added an unavailable state in `audit.rs` but left the caller in `lib.rs` accepting a missing state. Fresh replay reproduced the visible pass. The hidden check caught the missing case. A useful next experiment is to generate a separate caller-level regression before editing, then measure both false accepts and lost solves under the same budget. Keep hidden tests out of generation.
 
 One exposed six-task trial gives no basis for promoting adaptive. All 12 reports matched the observed applications, recorded successful final replays and stayed within the token cap.
+
+## Full 9B comparison
+
+Revision `eada093`, experiment `42004b03`. Run with `scripts/pilot_e2e.sh solo-9b full`. Single ran first, then adaptive on the same MLX server. Both used the same explicit target paths, visible commands, 90-second scheduling limit, 100-second outer timeout, 2,048 completion tokens and at most two attempts per worker. Adaptive could start a second worker. Neither arm used a generated caller check. Swap started at 7.43 GiB. Compilation and unrelated processes on the host can affect timings.
+
+| Strategy | Verified | Python | C++ | Rust | False accepts | Attempts | Tokens/solve | Median | P95 | Solves/min |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| single | 21/24 | 8/8 | 7/8 | 6/8 | 2 | 27 | 196.7 | 10.0 s | 29.4 s | 4.14 |
+| adaptive | 21/24 | 7/8 | 8/8 | 6/8 | 3 | 29 | 192.6 | 11.2 s | 23.4 s | 4.02 |
+
+Single passed 23 visible suites and adaptive passed all 24. Both solved 19 of the same tasks. Adaptive gained `cpp_06` and `rs_04`, lost `py_06` and `rs_07`, and shared the false accept on `rs_05`. The single worker rejected its own `cpp_06` attempt. All other misses passed the visible suite. A selector that always knew the correct patch could have solved 23 tasks across these two runs. No such selector was evaluated.
+
+The 48 task rows matched their reports, budget settings and suite and binary hashes. No external timeouts or unpinned applications were observed. On this exposed workload, prefer single for its lower false accept count and similar throughput. One sequential trial cannot establish which strategy generalizes better. A separate blind suite with independent evaluation is still needed.
+
+## Caller check development trials
+
+All five trials used `py_07`, `cpp_07` and `rs_07` with the 9B single worker and the full comparison's budgets. Each ran both arms afresh, plain single first. They are exposed development iterations. The CSV includes every trial under its own experiment ID. No rerun contributes to the full scores above.
+
+| Experiment prefix | Revision | Plain single | With caller check | Main observation |
+|---|---|---:|---:|---|
+| `da1af10e` | pre-commit prototype | 3/3 | 1/3 | Python output truncated, Rust referenced a new variant on the base |
+| `20341dcf` | `eada093` | 3/3 | 0/3 | Python already passed, C++ and Rust failed to compile |
+| `76f815c5` | `748466d` | 3/3 | 1/3 | One diagnostic retry, still invalid Python and Rust calls |
+| `82aa983d` | `319c998` | 3/3 | 1/3 | An incorrect Python expectation rejected a correct change, Rust returned a program instead of a Boolean |
+| `d8a5da1a` | `2096da9` | 3/3 | 2/3 | C++ and Rust verified, Python proposed the same passing assertion twice and stopped before editing |
+
+No arm in these trials produced a false accept. In the last trial, plain single achieved 3.76 solves/min and caller checks achieved 2.31. The approved Rust assertion was reconstructed from the second model response and the fixed test template and run against both saved `rs_07` patches from the 24-task comparison. Both patches passed the visible suite. The assertion rejected the adaptive patch and passed the single-worker patch.
+
+The Rust model first predicted `true`, then switched to `false` after the first assertion passed on the base. For a Boolean, choosing the opposite of current behavior can produce a failing test without establishing intent. The hidden check agreed in this case. Generated assertions remain experimental. Prefer an independently specified `--challenge` where available. The final prompt cleanup removed a conflicting code-fence instruction after the last measured trial.

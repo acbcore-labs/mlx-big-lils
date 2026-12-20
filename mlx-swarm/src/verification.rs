@@ -306,7 +306,7 @@ impl AssertionFrame {
 
     pub fn instruction(&self) -> String {
         match self {
-            Self::OptionalBool{function,..} => format!("The harness calls {function}(None) on the existing optional argument. Infer the correct result for missing input from the task. Return only true or false in one fenced code block."),
+            Self::OptionalBool{function,..} => format!("The harness calls {function}(None) on the existing optional argument. Infer the correct result for missing input from the task. Return only true or false."),
             Self::Python{function,signature,..} => format!("The ONLY available function is {signature} Write exactly one Python assertion of the form assert {function}(...) == expected. No imports. Use literal arguments with the existing signature. Choose inputs that force the changed behavior, well beyond any threshold. Compute the exact expected result."),
         }
     }
