@@ -116,3 +116,22 @@ assert not (root / "test_hidden.py").exists()
             failed = subprocess.run(cmd, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("changed since freeze", failed.stderr)
+
+
+class OfflineReceipts(unittest.TestCase):
+    def test_caller_application_requires_ordered_checks_and_respected_budget(self):
+        from check_results import check_report
+        row = dict(arm="caller", task_id="x", files_changed=["lib.rs"], completion_tokens=100)
+        settings = dict(event="settings", offline=True, caller_check=True)
+        events = [settings] + [dict(event="verification", phase=phase, exit=code) for phase, code in [
+            ("regression_red", 0), ("regression_red", 101), ("candidate", 0),
+            ("regression_green", 0), ("final_replay", 0)]]
+        report = dict(events=events, solved=True, applied=True, completion_tokens=100,
+                      limits=dict(tokens=120), charged_tokens=100, strategy="Single")
+        flags = ["--caller-check", "--budget-tokens", "120", "--strategy", "single"]
+        check_report(row, report, flags)
+        for change in [dict(charged_tokens=121), dict(strategy="Adaptive"), dict(solved=False),
+                       dict(events=events[:2] + events[3:]), dict(events=events[:-1]),
+                       dict(events=events[:-2] + events[-2:][::-1])]:
+            with self.assertRaises(ValueError):
+                check_report(row, {**report, **change}, flags)

@@ -48,4 +48,5 @@ printf '{"profile":"%s","deep_model":"%s","prompt_cache_size":2,"port":%s}\n' \
   "$profile" "$model" "$port" > "$dest/models.json"
 python3 -u benchmarks/pilot-24/run_pilot.py --server-metadata "$dest/models.json" \
   --out-dir "$dest/results" --timeout 100 "${args[@]}"
+python3 benchmarks/pilot-24/check_results.py "$dest/results"
 cat "$dest/results/SCORECARD.md"
