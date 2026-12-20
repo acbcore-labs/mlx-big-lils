@@ -395,6 +395,37 @@ impl MlxClient {
         })
     }
 
+    pub(crate) fn write_caller_check(
+        &self,
+        task: &str,
+        snapshots: &[(String, String)],
+        probe: &crate::verification::CallerProbe,
+        max_tokens: usize,
+    ) -> Result<Vec<PatchOp>, String> {
+        let sys = "You are a red-team test engineer. Return ONE fenced code block of at most 12 lines. No comments, explanations, files, or source changes. Test the outermost caller directly. Write a failing boundary assertion for a missing, empty or extreme input, then a normal case. Use only existing API names and arguments so this program runs against the original code. Use concrete expected values from the task.";
+        let mut user = format!("Task: {task}\n{}\n", probe.prompt);
+        if let Some(entry) = crate::verification::caller_entry(snapshots) {
+            user.push_str(&format!("Exercise the outer API in {entry}. Call its existing function directly. Do not test the dependency in isolation or use any new variants.\n"));
+        }
+        for (path, body) in snapshots {
+            let body = if path.ends_with(".rs") {
+                body.split("#[cfg(test)]").next().unwrap_or(body)
+            } else {
+                body
+            };
+            user.push_str(&format!("\n--- {path} ---\n```\n{body}\n```\n"));
+        }
+        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens.min(384), Some(false))?;
+        if comp.finish_reason == "length" {
+            return Err("caller check generation truncated".into());
+        }
+        let content = region::extract_single_code_block(&comp.content)?;
+        Ok(vec![PatchOp::NewFile {
+            rel_path: probe.file.into(),
+            content,
+        }])
+    }
+
     /// Role 2 (optional TDD): Red-Team Test Engineer — generates failing tests first.
     pub fn write_red_team_tests(
         &self,

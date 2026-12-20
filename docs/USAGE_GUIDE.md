@@ -172,6 +172,7 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | `--config <FILE>` | *(none)* | Load layered JSON config (see `config/swarm.example.json`) |
 | `--env-file <FILE>` | *(tool-home `.env`)* | Explicit trusted `.env` for Jev credentials |
 | `--allow-jev-host` | `false` | Allow non-allowlisted Jev API hostnames |
+| `--caller-check` | `false` | Run a temporary standalone caller regression for Python, Rust or C++ (single stage) |
 | `--tdd` | `false` | Require generated tests to fail on base and pass on candidate |
 | `--lsp` | `false` | Enable Headless LSP type-hover context injection |
 | `--no-planner` | `false` | Skip Stage 1 Architect Planner (requires `--file`) |

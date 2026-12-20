@@ -662,6 +662,15 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
 
     let content = if sys.contains("principal systems architect") && sys.contains("milestones") {
         r#"{"milestones":[{"id":"B","depends_on":["A"],"goal":"Step B","target_files":["b.py"],"acceptance_criteria":"b returns 2"},{"id":"A","goal":"Step A","target_files":["a.py"],"acceptance_criteria":"a returns 1"}]}"#.to_string()
+    } else if sys.contains("red-team test engineer") && sys.contains("outermost caller") {
+        let assertion = if user.contains("unreachable") {
+            "assert a.value() == 9"
+        } else if user.contains("broken probe") {
+            "assert missing_name"
+        } else {
+            "assert a.value() == 1"
+        };
+        format!("```python\nimport a\n{assertion}\n```")
     } else if sys.contains("red-team test engineer") {
         "<<<NEW_FILE: test_regression.py\nimport unittest, a\nclass Regression(unittest.TestCase):\n    def test_value(self): self.assertEqual(a.value(), 1)\n>>>END_FILE".into()
     } else if sys.contains("=== FILE: a.py") {
@@ -1296,4 +1305,45 @@ fn exited_shell_does_not_leave_a_reader_waiting_forever() {
     assert_eq!(result.exit_code, 124);
     assert!(result.duration_ms < 4000);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standalone_check_runs_without_discovery_and_blocks_bad_patches_and_invalid_tests() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    for (task, expected) in [
+        ("fix a.py", Some(true)),
+        ("unreachable", Some(false)),
+        ("broken probe", None),
+    ] {
+        let mut cfg = python_run_config("standalone", url.clone());
+        cfg.caller_check = true;
+        cfg.workers = 1;
+        cfg.oracle_cmd = Some("python3 -c 'import a; assert isinstance(a.value(), int)'".into());
+        let result = swarm::execute_swarm(&cfg, task, &["a.py".into()]);
+        if let Some(applied) = expected {
+            let outcome = result.unwrap();
+            assert_eq!(outcome.applied, applied);
+            let report = fs::read_to_string(
+                cfg.repo_root
+                    .join(format!(".mlx-swarm/reports/{}.json", outcome.run_id)),
+            )
+            .unwrap();
+            assert!(report.contains("regression_red") && report.contains("regression_green"));
+        } else {
+            assert!(result
+                .err()
+                .unwrap()
+                .contains("no attributable failing test"));
+        }
+        assert!(!cfg.repo_root.join("test_regression.py").exists());
+        assert_eq!(
+            fs::read_to_string(cfg.repo_root.join("a.py"))
+                .unwrap()
+                .contains("return 1"),
+            expected == Some(true)
+        );
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
 }

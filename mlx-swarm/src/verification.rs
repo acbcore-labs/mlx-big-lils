@@ -59,13 +59,36 @@ pub fn validate_red(
         }
     }
     wt.apply_ops(ops)?;
-    let red = check(cfg, wt.dir(), cmd, "regression_red")?;
+    let red = check(
+        cfg,
+        wt.dir(),
+        regression_command(cfg, ops, cmd)?,
+        "regression_red",
+    )?;
     let out = red.raw_output.to_lowercase();
+    let assertion = if cfg.caller_check {
+        match ops[0].rel_path() {
+            "test_regression.py" => {
+                red.exit_code == 1 && out.lines().any(|s| s.starts_with("assertionerror"))
+            }
+            "test_regression.rs" => {
+                red.exit_code == 101
+                    && out.contains("panicked at test_regression.rs:")
+                    && out.contains("assertion")
+            }
+            "test_regression.cpp" => {
+                red.exit_code == 134 && out.contains("assertion") && out.contains("failed")
+            }
+            _ => false,
+        }
+    } else {
+        matches!(red.exit_code, 1 | 101)
+            && ["assertion", "assert ", "panicked", "failed:"]
+                .iter()
+                .any(|s| out.contains(s))
+    };
     if red.passed
-        || !matches!(red.exit_code, 1 | 101)
-        || !["assertion", "assert ", "panicked", "failed:"]
-            .iter()
-            .any(|s| out.contains(s))
+        || !assertion
         || !ops.iter().all(|op| {
             Path::new(op.rel_path())
                 .file_stem()
@@ -88,9 +111,10 @@ pub fn challenge(
     cmd: &str,
     ops: Option<&Vec<PatchOp>>,
 ) -> Result<Option<OracleResult>, String> {
+    let regression = ops.map(|o| regression_command(cfg, o, cmd)).transpose()?;
     for (phase, command, tests) in [
         ("challenge", cfg.challenge_cmd.as_deref(), None),
-        ("regression_green", ops.map(|_| cmd), ops),
+        ("regression_green", regression, ops),
     ] {
         if let Some(command) = command {
             let wt = WorktreeSandbox::create_at_ref(root, phase, base)?;
@@ -146,4 +170,151 @@ pub fn replay(
         return Err(format!("clean replay failed: {}", result.summary));
     }
     Ok(result)
+}
+
+// A file importing a sibling that no other target imports is a likely entry point.
+// Ambiguous or cyclic dependencies should leave the choice to the model.
+pub fn caller_entry(snapshots: &[(String, String)]) -> Option<&str> {
+    let imports = |body: &str, path: &str| {
+        let Some(name) = Path::new(path).file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        body.lines().map(str::trim).any(|line| {
+            [
+                "#include ",
+                "from ",
+                "import ",
+                "mod ",
+                "pub mod ",
+                "use ",
+                "#[path",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+                && line
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == name)
+        })
+    };
+    let mut entries = snapshots.iter().filter(|(path, body)| {
+        snapshots
+            .iter()
+            .any(|(other, _)| other != path && imports(body, other))
+            && !snapshots
+                .iter()
+                .any(|(other, source)| other != path && imports(source, path))
+    });
+    let entry = entries.next()?;
+    entries.next().is_none().then_some(entry.0.as_str())
+}
+
+pub struct CallerProbe {
+    pub file: &'static str,
+    pub prompt: &'static str,
+    command: &'static str,
+}
+
+pub fn caller_probe(paths: &[String]) -> Result<CallerProbe, String> {
+    let first = paths.first().ok_or("caller check requires target files")?;
+    let family = |path: &str| match Path::new(path).extension().and_then(|s| s.to_str()) {
+        Some("rs") => "rust",
+        Some("py") => "python",
+        Some("cpp" | "cc" | "h" | "hpp" | "cxx" | "hh") => "cpp",
+        _ => "unknown",
+    };
+    if paths.iter().any(|p| family(p) != family(first)) {
+        return Err("caller check requires a single language".into());
+    }
+    match family(first) {
+        "python" => Ok(CallerProbe {
+            file: "test_regression.py",
+            prompt: "Use Python imports and top-level assert statements.",
+            command: "python3 -E -B test_regression.py",
+        }),
+        "rust" => Ok(CallerProbe {
+            file: "test_regression.rs",
+            prompt: r#"Use Rust fn main() and assert! or assert_eq!. Import the outer module via #[path = "relative/path.rs"] mod subject; and call subject:: functions. Do not use #[test]."#,
+            command: "mkdir .caller-bin && rustc --edition=2021 test_regression.rs -o .caller-bin/check && .caller-bin/check",
+        }),
+        "cpp" => Ok(CallerProbe {
+            file: "test_regression.cpp",
+            prompt: "Use C++ with the caller header, <cassert> and int main() using assert().",
+            command: "mkdir .caller-bin && c++ -std=c++20 test_regression.cpp -o .caller-bin/check && .caller-bin/check; exit $?",
+        }),
+        _ => Err("caller check supports Python, Rust and C++".into()),
+    }
+}
+
+fn regression_command<'a>(
+    cfg: &SwarmConfig,
+    ops: &[PatchOp],
+    cmd: &'a str,
+) -> Result<&'a str, String> {
+    if !cfg.caller_check {
+        return Ok(cmd);
+    }
+    let [op] = ops else {
+        return Err("expected one caller check".into());
+    };
+    let probe = caller_probe(&[op.rel_path().into()])?;
+    if op.rel_path() != probe.file {
+        return Err("invalid caller check path".into());
+    }
+    Ok(probe.command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_hint_requires_a_unique_outer_module() {
+        let mut pair = vec![
+            ("core.rs".into(), String::new()),
+            ("api.rs".into(), "pub mod core;".into()),
+        ];
+        assert_eq!(caller_entry(&pair), Some("api.rs"));
+        pair.reverse();
+        assert_eq!(caller_entry(&pair), Some("api.rs"));
+        pair.push(("other.rs".into(), "mod core;".into()));
+        assert_eq!(caller_entry(&pair), None);
+    }
+
+    #[test]
+    fn native_caller_programs_fail_at_runtime_and_pass_after_fix() {
+        for (file, source, wrong, right, exit) in [
+            (
+                "test_regression.rs",
+                "fn main(){assert!(!true);}",
+                "!true",
+                "!false",
+                101,
+            ),
+            (
+                "test_regression.cpp",
+                "#include <cassert>\nint main(){assert(!true);}",
+                "!true",
+                "!false",
+                134,
+            ),
+        ] {
+            let probe = caller_probe(&[file.into()]).unwrap();
+            for (expected, program) in [
+                (exit, source.to_string()),
+                (0, source.replace(wrong, right)),
+            ] {
+                let dir = std::env::temp_dir()
+                    .join(format!("caller-{}-{file}-{expected}", std::process::id()));
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join(file), program).unwrap();
+                let result = oracle::run_oracle(&dir, probe.command, 30).unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+                assert_eq!(result.exit_code, expected, "{}", result.raw_output);
+                if expected != 0 {
+                    assert!(result.raw_output.contains(file), "{}", result.raw_output);
+                }
+            }
+        }
+        assert!(caller_probe(&["main.rs".into(), "module.py".into()]).is_err());
+    }
 }

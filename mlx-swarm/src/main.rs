@@ -58,6 +58,7 @@ fn print_usage() {
          \x20 --env-file <FILE>     Explicit trusted .env file for Jev credentials\n\
          \x20 --allow-jev-host      Allow non-default Jev API hosts\n\
          \x20 --tdd                 Enable Red-Team Test Engineer stage\n\
+         \x20 --caller-check        Generate a standalone caller regression (Python/Rust/C++)\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip Architect Planner (requires --file)\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
@@ -141,6 +142,7 @@ struct ParsedArgs {
     allow_jev_host: bool,
     deep: bool,
     no_auto_tier: bool,
+    caller_check: bool,
     tdd: bool,
     lsp: bool,
     no_planner: bool,
@@ -186,6 +188,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         allow_jev_host: false,
         deep: false,
         no_auto_tier: false,
+        caller_check: false,
         tdd: false,
         lsp: false,
         no_planner: false,
@@ -311,6 +314,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--allow-jev-host" => p.allow_jev_host = true,
             "--deep" => p.deep = true,
             "--no-auto-tier" => p.no_auto_tier = true,
+            "--caller-check" => p.caller_check = true,
             "--tdd" => p.tdd = true,
             "--no-planner" => p.no_planner = true,
             "--no-auditor" => p.no_auditor = true,
@@ -391,6 +395,7 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     if p.no_auto_tier {
         cfg.auto_tier = false;
     }
+    cfg.caller_check |= p.caller_check;
     if p.tdd {
         cfg.enable_tdd = true;
     }

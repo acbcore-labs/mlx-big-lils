@@ -79,11 +79,15 @@ pub fn execute_swarm(
             ("deep", cfg.deep_decompose.into()),
             ("edit_mode", format!("{:?}", cfg.edit_mode).into()),
             ("tdd", cfg.enable_tdd.into()),
+            ("caller_check", cfg.caller_check.into()),
             ("task_id", crate::intelligence::fingerprint(task).into()),
         ]),
     );
     let result = (|| {
         run.validate_jev_host()?;
+        if run.caller_check && (run.enable_tdd || run.deep_decompose) {
+            return Err("--caller-check requires a single stage without --tdd".into());
+        }
         run.execution.timeout(run.http_timeout_s)?;
         if !run.deep_decompose && !run.milestone_oracles.is_empty() {
             return Err("milestone_oracles require --deep".into());
@@ -860,14 +864,21 @@ fn execute_single_stage(
     let lsp_context = Arc::new(lsp_context);
 
     // Stage 2: Optional Red-Team TDD pre-patch
-    let tdd_ops = if cfg.enable_tdd {
+    let tdd_ops = if cfg.enable_tdd || cfg.caller_check {
         let tdd_id = AgentId::role(&run_id, "red-team");
         println!("[swarm {run_id}] Stage 2: Red-Team ({tdd_id}) generating tests...");
         let snapshots = read_snapshots(&repo_root, &plan.target_files)?;
-        match router
-            .deep
-            .write_red_team_tests(task, &plan, &snapshots, cfg.max_tokens_patch)
-        {
+        let generated = if cfg.caller_check {
+            let probe = verification::caller_probe(&plan.target_files)?;
+            router
+                .deep
+                .write_caller_check(task, &snapshots, &probe, cfg.max_tokens_patch)
+        } else {
+            router
+                .deep
+                .write_red_team_tests(task, &plan, &snapshots, cfg.max_tokens_patch)
+        };
+        match generated {
             Ok(ops) => {
                 bb.log_event(
                     &run_id,

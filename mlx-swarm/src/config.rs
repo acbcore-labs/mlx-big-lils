@@ -42,6 +42,7 @@ pub struct SwarmConfig {
     pub oracle_timeout_s: u64,
     pub http_timeout_s: u64,
     pub enable_planner: bool,
+    pub caller_check: bool,
     pub enable_tdd: bool,
     pub enable_auditor: bool,
     pub enable_lsp: bool,
@@ -121,6 +122,7 @@ impl Default for SwarmConfig {
             oracle_timeout_s: 120,
             http_timeout_s: 180,
             enable_planner: true,
+            caller_check: false,
             enable_tdd: false,
             enable_auditor: true,
             enable_lsp: false,
@@ -306,6 +308,9 @@ impl SwarmConfig {
         }
         if let Some(b) = v.get("enable_planner").and_then(|x| x.as_bool()) {
             self.enable_planner = b;
+        }
+        if let Some(b) = v.get("caller_check").and_then(|x| x.as_bool()) {
+            self.caller_check = b;
         }
         if let Some(b) = v.get("enable_tdd").and_then(|x| x.as_bool()) {
             self.enable_tdd = b;
