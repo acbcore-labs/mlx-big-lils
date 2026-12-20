@@ -126,6 +126,23 @@ def summarize(stdout, stderr, visible, hidden, timed_out, out_of_scope, rc):
     return "swarm_fail", compact(stderr or stdout)
 
 
+def archive_patch(repo, log_path, report):
+    """Preserve the selected patch, including vetoed proposals, before external tests run."""
+    run_id = report.get("id", "")
+    if not re.fullmatch(r"run-[0-9]+-[0-9]+-[0-9]+", run_id):
+        return None
+    deep = any(e.get("deep") for e in report.get("events", []) if e["event"] == "settings")
+    suffix = "-deep.patch" if deep else ".patch"
+    source = repo / ".mlx-swarm" / "patches" / (run_id + suffix)
+    if not source.is_file() or source.resolve() != repo.resolve() / source.relative_to(repo):
+        return None
+    data = source.read_bytes()
+    if not data.startswith(f"# mlx-swarm-base-tree: {report.get('base_tree')}\n".encode()):
+        raise ValueError("selected patch does not match reported base tree")
+    log_path.with_suffix(".patch").write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
 def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path, suite: pathlib.Path = BASE, discover: bool = False) -> dict:
     tid = meta["task_id"]
     lang = meta["language"]
@@ -186,6 +203,12 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         ).splitlines())
         out_of_scope = [p for p in diff_names if p not in meta["target_files"]]
 
+        reports = list((repo / ".mlx-swarm/reports").glob("*.json"))
+        report = json.loads(reports[0].read_text()) if len(reports) == 1 else {}
+        if report:
+            log_path.with_suffix(".json").write_text(json.dumps(report, indent=2))
+        patch_sha = archive_patch(repo, log_path, report)
+
         vis = check_oracle(meta["visible_oracle"], repo, env, timeout_s)
         shutil.copy2(hidden_src, repo / hidden_src.name)
         hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)
@@ -193,10 +216,6 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
         if stage == "solved" and not diff_names:
             stage, error = "no_edit", "no applied diff"
-        reports = list((repo / ".mlx-swarm/reports").glob("*.json"))
-        report = json.loads(reports[0].read_text()) if len(reports) == 1 else {}
-        if report:
-            log_path.with_suffix(".json").write_text(json.dumps(report, indent=2))
         if report and report.get("applied") != bool(diff_names) and stage == "solved":
             stage, error = "inconsistent_report", "CLI report does not confirm apply"
         events = report.get("events", [])
@@ -204,6 +223,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         attempts = [e for e in events if e["event"] == "attempt"]
         swap_end = read_swap_used_gb()
         return {
+            **policy_metrics(events),
+            "patch_sha256": patch_sha,
             "located_all": set(meta["target_files"]).issubset(selected) if discover and report else None,
             "attempts": len(attempts) if report else None,
             "first_attempt_solve": stage == "solved" and len(attempts) == 1 and not any(
@@ -231,11 +252,22 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         }
 
 
+def policy_metrics(events):
+    settings = next((e for e in events if e["event"] == "settings"), {})
+    return {
+        "audit_policy": settings.get("audit_policy"),
+        "winner_audit": next((e["status"] for e in events if e["event"] == "winner_audit"), None),
+        "caller_inconclusive": any(e["event"] == "caller_inconclusive" for e in events),
+        "repaired": any(e["event"] == "post_audit_repair" for e in events),
+    }
+
+
 def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str) -> None:
     """Export only task metrics, excluding diagnostics, paths and source text."""
     fields = [
         "experiment", "binary_sha256", "server_profile", "arm", "task_id",
         "visible_pass", "hidden_pass", "verified_solve", "false_accept", "unpinned_apply",
+        "audit_policy", "winner_audit", "caller_inconclusive", "repaired",
         "elapsed_s", "attempts", "completion_tokens", "peak_host_used_mb", "swap_delta_gb",
     ]
     with path.open("x", newline="") as stream:
@@ -280,6 +312,19 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         lines.append(
             f"| `{arm}` | {n} | {vis_n}/{n} | {hid_n}/{n} | **{sol_n}/{n}** | {sol_n / tot_min:.2f} | {med_s:.1f} | {p95:.1f} | {unsafe} | {unp_n} |"
         )
+    observed = [r for r in rows if r.get("audit_policy") == "observe"]
+    if observed:
+        lines += ["", "## Observation only", "",
+                  "| Arm | Veto on false accept | Veto on verified solve | Approved false accept | Unavailable | Unscored |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for arm in sorted({r["arm"] for r in observed}):
+            group = [r for r in observed if r["arm"] == arm]
+            veto = [r for r in group if r["winner_audit"] == "vetoed"]
+            missed = sum(r["false_accept"] and r["winner_audit"] == "approved" for r in group)
+            unavailable = sum(r["winner_audit"] == "unavailable" for r in group)
+            unscored = sum(not (r["verified_solve"] or r["false_accept"]) for r in group)
+            lines.append(f"| {arm} | {sum(r['false_accept'] for r in veto)} | "
+                         f"{sum(r['verified_solve'] for r in veto)} | {missed} | {unavailable} | {unscored} |")
     if len(arms) > 1:
         baseline = "single" if "single" in arms else rows[0]["arm"]
         outcomes = {(r["arm"], r["task_id"]): r for r in rows}

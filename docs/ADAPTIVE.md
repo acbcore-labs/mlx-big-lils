@@ -50,7 +50,7 @@ Applied solves can create a local lesson with base tree, verification command fi
 
 - `--challenge '<command>'` or JSON `challenge_cmd` runs an additional trusted property, differential or integration check in a separate clean worktree. Failed challenges block acceptance. Only user-supplied commands run as checks.
 - `--tdd` requires a new discoverable test file and an attributable assertion failure on the base. The original suite runs independently. The generated regression must then pass with the proposed edit in a fresh worktree. Test files remain temporary. Use a discovery-based oracle such as `python3 -m unittest discover`. Generation errors, ignored tests on the base, file collisions and inconclusive failures block the run.
-- `--caller-check` or JSON `caller_check: true` generates one temporary standalone program before editing. It exercises the outer caller through its existing API and must demonstrate a runtime assertion failure on the base. An inconclusive base run allows one correction using the diagnostic. Each generation has a 384-token ceiling within the run budget. The visible suite and the program run separately on the proposed change. This is suitable for Python modules, standalone Rust modules and header-only C++ code. It uses `python3 -E -B`, `rustc --edition=2021` or `c++ -std=c++20`. It requires a single language and stage, and cannot be combined with `--tdd`. Use `--challenge` for a trusted check that requires a custom build system. Generated assertions can encode a mistaken expectation. Inspect the failure before changing the task or its acceptance criteria.
+- `--caller-check` or JSON `caller_check: true` generates one temporary standalone program before editing. It exercises the outer caller through its existing API and must demonstrate a runtime assertion failure on the base. An inconclusive base run allows one correction using the diagnostic except for a fixed Boolean query. Each generation has a 384-token ceiling within the run budget. The visible suite and the program run separately on the proposed change. This is suitable for Python modules, standalone Rust modules and header-only C++ code. It uses `python3 -E -B`, `rustc --edition=2021` or `c++ -std=c++20`. It requires a single language and stage, and cannot be combined with `--tdd`. Use `--challenge` for a trusted check that requires a custom build system. Generated assertions can encode a mistaken expectation. Inspect the failure before changing the task or its acceptance criteria.
 - `--deep` orders milestones by `depends_on`, carries results forward and checkpoints verified patches in detached staging. Adaptive mode can replan a failed stage once from the previous checkpoint. The final combined diff is replayed against the original snapshot and checked against the original file scope. The challenge runs at integration.
 - To supply stage-specific checks, add e.g. `"milestone_oracles": {"M1": "cargo test --offline parser", "M2": "cargo test --offline consumers"}` to the config. The plan must include these IDs. Each specified check runs at its stage and again on the combined diff alongside the full oracle. Otherwise the full oracle is required at every stage. Acceptance criteria from the model are text for planning and review.
 
@@ -76,4 +76,36 @@ Keep legacy scheduling until a matched fresh evaluation beats the strongest sing
 
 ### Interpreting caller evidence
 
-For a unique outer Python module with one top-level function, the generator supplies one equality assertion. For a recognized unary Rust function taking an `Option` and returning `bool`, the harness asks for the expected result on `None`. That narrow check is useful only when the task specifies missing-input behavior. A retry can invert the original result simply to obtain a failure. For other signatures the generator writes a standalone program. The import and signature heuristics can miss aliases, nested modules and multiline definitions. A passing replay verifies consistency with the check. It cannot establish that the generated expectation is correct.
+For a unique outer Python module with one top-level function, the generator supplies one equality assertion. For a recognized unary Rust function taking an `Option` and returning `bool`, the harness asks for the expected result on `None`. That narrow check is useful only when the task specifies missing-input behavior. The fixed Boolean query never retries because inverting the answer would manufacture a failure. For other signatures the generator writes a standalone program. The import and signature heuristics can miss aliases, nested modules and multiline definitions. A passing replay verifies consistency with the check. It cannot establish that the generated expectation is correct.
+
+## Single-stage verification experiments
+
+Use `--audit-policy` (JSON `audit_policy`) or the legacy auditor switch. Choose only one in each configuration layer.
+
+| Policy | Winner review | Effect |
+|---|---|---|
+| `off` | None | Same as `--no-auditor`. The independent judge still applies. |
+| `observe` | One | Logs findings, disables audit enforcement and skips lesson capture. A veto can still be applied with `--apply`. Use only for evaluation in disposable repositories. |
+| `gate` | One | Vetoes and unavailable reviews block application. No post-review repair. |
+| `repair` | Existing default | A veto or judge rejection can trigger one repair followed by fresh verification and review. |
+
+Observation consumes time and tokens from the same budget. The report records the initial review in `winner_audit` and the enforced result in `audit`. Observation reports the latter as `disabled`. Deep runs use the existing cumulative review and reject observation mode.
+
+Use `--caller-check-mode` (JSON `caller_check_mode`) with `off` (default), `required` (same as `--caller-check`) or `advisory`. Advisory permits editing after an inconclusive base assertion, records `caller_inconclusive` and emits a warning. Once an attributable failure exists, its green replay is mandatory in both modes. Generation errors, malformed answers, infrastructure errors and budget exhaustion remain blocking. A generated expected value may still be wrong.
+
+## Manual wall-power run
+
+With the wall charger connected, both models cached and no other server resident, run `scripts/pilot_wall_power.sh --wall-power`. No background job is installed. A battery bank can also report AC. The script checks external power between jobs and cannot detect the charger type or interrupt a job on unplug.
+
+Select a phase by appending its name to the command. The default runs all four sequentially.
+
+1. `checks` runs offline Rust tests, strict Clippy and Python runner tests.
+2. `baseline` runs full single/adaptive comparisons on 12B and 9B, then repeats in reverse strategy and model order.
+3. `screen` runs the seven arms on five exposed disagreement or shared-failure cases, then compares observation with both baselines across Pilot-24.
+4. `matrix` runs six 9B arms on all tasks, covering both baselines, both one-review gates, adaptive repair and adaptive gate with advisory caller generation.
+
+Keep each experiment separate. A successful process exit confirms receipt checks, not a quality win. Compare vetoes on correct and incorrect applied patches in observation mode. Check unavailable reviews, timeouts, false accepts, regressions, cost and swap before considering any default change. The five-task screen is diagnostic only.
+
+Use `scripts/pilot_wall_power.sh --dry-run` to print the planned model profiles, tasks and arm flags without running checks, starting servers or building binaries. The full plan covers 443 task executions in seven experiments.
+
+The runner saves the selected pinned patch beside its local log before running external tests, including rejected proposals when a patch was emitted. Treat these files as sensitive, untrusted source. A saved patch does not imply approval. The default output directory is Git-ignored. The checker verifies archived patch digests against the run records.

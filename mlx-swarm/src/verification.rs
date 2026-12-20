@@ -46,6 +46,46 @@ impl RedEvidence {
     }
 }
 
+/// Only an inconclusive base check may be waived. Generation transport,
+/// sandbox and budget errors propagate, as do subsequent candidate failures.
+pub fn prepare_caller(
+    cfg: &SwarmConfig,
+    fixed_input: bool,
+    generate: impl Fn(Option<&str>) -> Result<Vec<PatchOp>, String>,
+    validate: impl Fn(&[PatchOp]) -> Result<RedEvidence, String>,
+) -> Result<Option<Vec<PatchOp>>, String> {
+    let initial = generate(None)?;
+    let mut reason = match validate(&initial)? {
+        RedEvidence::Assertion => return Ok(Some(initial)),
+        RedEvidence::Inconclusive(reason) => reason,
+    };
+    // For a fixed Boolean query the only different answer would invert
+    // the expected result after seeing the base implementation.
+    if !fixed_input {
+        let [PatchOp::NewFile { content, .. }] = initial.as_slice() else {
+            return Err("expected one standalone caller test".into());
+        };
+        cfg.execution.event(
+            "caller_retry",
+            J::from_pairs([("reason", reason.as_str().into())]),
+        );
+        let revised = generate(Some(&format!("{content}\n{reason}")))?;
+        match validate(&revised)? {
+            RedEvidence::Assertion => return Ok(Some(revised)),
+            RedEvidence::Inconclusive(err) => reason = err,
+        }
+    }
+    if cfg.caller_mode() != "advisory" {
+        return Err(reason);
+    }
+    cfg.execution.event(
+        "caller_inconclusive",
+        J::from_pairs([("reason", reason.as_str().into())]),
+    );
+    eprintln!("Warning: no caller regression will be enforced: {reason}");
+    Ok(None)
+}
+
 pub fn validate_red(
     cfg: &SwarmConfig,
     root: &Path,
@@ -79,6 +119,12 @@ pub fn validate_red(
         regression_command(cfg, ops, cmd)?,
         "regression_red",
     )?;
+    if cfg.caller_check && matches!(red.exit_code, -1 | 124..=127 | 137 | 143) {
+        return Err(format!(
+            "caller check infrastructure failure (exit {}): {}",
+            red.exit_code, red.summary
+        ));
+    }
     let out = red.raw_output.to_lowercase();
     let assertion = if cfg.caller_check {
         match ops[0].rel_path() {
@@ -466,5 +512,66 @@ mod tests {
             }
         }
         assert!(caller_probe(&["main.rs".into(), "module.py".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn generate(_: Option<&str>) -> Result<Vec<PatchOp>, String> {
+        Ok(vec![PatchOp::NewFile {
+            rel_path: "test_regression.py".into(),
+            content: "assert f(1) == 2".into(),
+        }])
+    }
+
+    #[test]
+    fn fixed_query_cannot_invert_and_only_advisory_can_continue() {
+        let mut cfg = SwarmConfig::default();
+        let calls = Cell::new(0);
+        let validate = |_: &[PatchOp]| {
+            calls.set(calls.get() + 1);
+            Ok(RedEvidence::Inconclusive("base passed".into()))
+        };
+        cfg.set_caller_mode("required").unwrap();
+        assert!(prepare_caller(&cfg, true, generate, validate).is_err());
+        assert_eq!(calls.get(), 1);
+        cfg.set_caller_mode("advisory").unwrap();
+        assert!(prepare_caller(&cfg, false, generate, validate)
+            .unwrap()
+            .is_none());
+        assert_eq!(calls.get(), 3);
+        assert!(prepare_caller(&cfg, true, generate, |_| Err("sandbox".into())).is_err());
+    }
+
+    #[test]
+    fn advisory_retains_a_valid_retry() {
+        let mut cfg = SwarmConfig::default();
+        cfg.set_caller_mode("advisory").unwrap();
+        let first = Cell::new(true);
+        let ops = prepare_caller(&cfg, false, generate, |_| {
+            Ok(if first.replace(false) {
+                RedEvidence::Inconclusive("base passed".into())
+            } else {
+                RedEvidence::Assertion
+            })
+        })
+        .unwrap();
+        assert_eq!(ops.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn audit_settings_preserve_default_and_reject_unknown_modes() {
+        let mut cfg = SwarmConfig::default();
+        assert_eq!(cfg.audit_policy(), "repair");
+        for mode in ["off", "observe", "gate", "repair"] {
+            cfg.set_audit_policy(mode).unwrap();
+            assert_eq!(cfg.audit_policy(), mode);
+            assert_eq!(cfg.enable_auditor, mode != "off");
+        }
+        assert!(cfg.set_audit_policy("unknown").is_err());
+        assert!(cfg.set_caller_mode("unknown").is_err());
     }
 }

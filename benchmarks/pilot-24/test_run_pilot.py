@@ -135,3 +135,70 @@ class OfflineReceipts(unittest.TestCase):
                        dict(events=events[:-2] + events[-2:][::-1])]:
             with self.assertRaises(ValueError):
                 check_report(row, {**report, **change}, flags)
+
+    def test_observed_veto_is_never_gate_approval(self):
+        from check_results import check_report
+        from run_pilot import policy_metrics
+        settings = dict(event="settings", offline=True, audit_policy="observe", audit=True)
+        events = [settings, dict(event="verification", phase="candidate", exit=0),
+                  dict(event="winner_audit", status="vetoed"),
+                  dict(event="verification", phase="final_replay", exit=0)]
+        row = dict(arm="trial", task_id="t", files_changed=["a.py"], completion_tokens=1)
+        report = dict(events=events, applied=True, solved=True, audit="disabled",
+                      completion_tokens=1, limits=dict(tokens=2), charged_tokens=1)
+        check_report({**row, **policy_metrics(events)}, report, ["--audit-policy", "observe"])
+        with self.assertRaises(ValueError):
+            check_report(dict(row, winner_audit="approved"), report, [])
+        settings["audit_policy"] = "gate"
+        report["audit"] = "approved"
+        with self.assertRaises(ValueError):
+            check_report(row, report, ["--audit-policy", "gate"])
+        events[2]["status"] = "approved"
+        check_report(row, report, ["--audit-policy", "gate"])
+        with self.assertRaises(ValueError):
+            check_report(row, dict(report, events=[settings, events[2], events[1], events[3]]), [])
+        events.append(dict(event="post_audit_repair", audit="approved"))
+        with self.assertRaises(ValueError):
+            check_report(row, report, ["--audit-policy", "gate"])
+
+    def test_advisory_waiver_requires_base_attempt_before_candidate(self):
+        from check_results import check_report
+        settings = dict(event="settings", offline=True, caller_check=True, caller_check_mode="advisory")
+        events = [settings, dict(event="verification", phase="regression_red", exit=0),
+                  dict(event="caller_inconclusive"), dict(event="verification", phase="candidate", exit=0),
+                  dict(event="verification", phase="final_replay", exit=0)]
+        row = dict(arm="trial", task_id="t", files_changed=["a.py"], completion_tokens=1)
+        report = dict(events=events, applied=True, solved=True, completion_tokens=1,
+                      limits=dict(tokens=2), charged_tokens=1)
+        check_report(row, report, ["--caller-check-mode", "advisory"])
+        for index in (1, 2, 3, 4):
+            with self.assertRaises(ValueError):
+                check_report(row, dict(report, events=events[:index] + events[index+1:]), [])
+        for code in (-1, 124, 127, 137):
+            events[1]["exit"] = code
+            with self.assertRaises(ValueError):
+                check_report(row, report, [])
+        events[1]["exit"] = 0
+        settings["caller_check_mode"] = "required"
+        with self.assertRaises(ValueError):
+            check_report(row, report, [])
+
+    def test_selected_patch_is_pinned_to_report_and_archived_even_on_veto(self):
+        import hashlib
+        from pathlib import Path
+        import tempfile
+        from run_pilot import archive_patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patches = root / ".mlx-swarm" / "patches"
+            patches.mkdir(parents=True)
+            log = root / "task.log"
+            report = dict(id="run-1-2-3", base_tree="abc", applied=False)
+            for deep, suffix in [(False, ".patch"), (True, "-deep.patch")]:
+                report["events"] = [dict(event="settings", deep=deep)]
+                data = f"# mlx-swarm-base-tree: abc\n{suffix}".encode()
+                (patches / (report["id"] + suffix)).write_bytes(data)
+                self.assertEqual(archive_patch(root, log, report), hashlib.sha256(data).hexdigest())
+                self.assertEqual(log.with_suffix(".patch").read_bytes(), data)
+                with self.assertRaises(ValueError):
+                    archive_patch(root, log, dict(report, base_tree="wrong"))

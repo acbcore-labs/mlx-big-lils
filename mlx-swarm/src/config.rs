@@ -18,7 +18,16 @@ use std::path::{Path, PathBuf};
 const ALLOWED_JEV_HOSTS: &[&str] = &["api.typesafe.ai", "api.us.typesafe.ai", "openrouter.ai"];
 
 #[derive(Debug, Clone)]
+pub enum AuditMode {
+    Observe,
+    Gate,
+    Repair,
+}
+
+#[derive(Debug, Clone)]
 pub struct SwarmConfig {
+    pub audit_mode: AuditMode,
+    pub caller_advisory: bool,
     pub repo_root: PathBuf,
     pub deep_url: String,
     pub deep_model: String,
@@ -122,6 +131,8 @@ impl Default for SwarmConfig {
             oracle_timeout_s: 120,
             http_timeout_s: 180,
             enable_planner: true,
+            audit_mode: AuditMode::Repair,
+            caller_advisory: false,
             caller_check: false,
             enable_tdd: false,
             enable_auditor: true,
@@ -151,6 +162,47 @@ impl Default for SwarmConfig {
 }
 
 impl SwarmConfig {
+    pub fn audit_policy(&self) -> &'static str {
+        if !self.enable_auditor {
+            return "off";
+        }
+        match self.audit_mode {
+            AuditMode::Observe => "observe",
+            AuditMode::Gate => "gate",
+            AuditMode::Repair => "repair",
+        }
+    }
+
+    pub fn set_audit_policy(&mut self, mode: &str) -> Result<(), String> {
+        self.audit_mode = match mode {
+            "observe" => AuditMode::Observe,
+            "gate" => AuditMode::Gate,
+            "off" | "repair" => AuditMode::Repair,
+            _ => return Err("expected audit policy off, observe, gate or repair".into()),
+        };
+        self.enable_auditor = mode != "off";
+        Ok(())
+    }
+
+    pub fn caller_mode(&self) -> &'static str {
+        if !self.caller_check {
+            "off"
+        } else if self.caller_advisory {
+            "advisory"
+        } else {
+            "required"
+        }
+    }
+
+    pub fn set_caller_mode(&mut self, mode: &str) -> Result<(), String> {
+        if !matches!(mode, "off" | "advisory" | "required") {
+            return Err("expected caller mode off, advisory or required".into());
+        }
+        self.caller_advisory = mode == "advisory";
+        self.caller_check = mode != "off";
+        Ok(())
+    }
+
     pub fn load(config_file: Option<&Path>) -> Result<Self, String> {
         Self::load_with_env_file(config_file, None)
     }
@@ -168,6 +220,18 @@ impl SwarmConfig {
             let val = json::parse(&text)
                 .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
             cfg.apply_json(&val);
+            if let Some(mode) = val.get("audit_policy") {
+                if val.get("enable_auditor").is_some() {
+                    return Err("choose either audit_policy or enable_auditor".into());
+                }
+                cfg.set_audit_policy(mode.as_str().ok_or("audit_policy must be a string")?)?;
+            }
+            if let Some(mode) = val.get("caller_check_mode") {
+                if val.get("caller_check").is_some() {
+                    return Err("choose either caller_check_mode or caller_check".into());
+                }
+                cfg.set_caller_mode(mode.as_str().ok_or("caller_check_mode must be a string")?)?;
+            }
             if let Some(s) = val.get("strategy") {
                 cfg.strategy = s.as_str().ok_or("strategy must be a string")?.parse()?;
             }

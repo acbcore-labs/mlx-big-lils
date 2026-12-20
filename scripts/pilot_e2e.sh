@@ -13,18 +13,39 @@ case "$profile" in
 esac
 port=${MLX_DEEP_PORT:-18768}
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || exit 2
+flags="--deep-url 127.0.0.1:$port --fast-url 127.0.0.1:$port --apply --offline --no-planner --no-auto-tier --workers 2 --max-repairs 2 --budget-seconds 90 --budget-tokens 2048"
+single="single:--strategy single --no-auditor $flags"
+adaptive="adaptive:--strategy adaptive --no-auditor $flags"
+case "${2:-full}" in
+  full) args=(--slice 24 --arm "$single" --arm "$adaptive") ;;
+  reverse) args=(--slice 24 --arm "$adaptive" --arm "$single") ;;
+  callers) args=(--tasks py_07,cpp_07,rs_07 --arm "$single" --arm "caller:--strategy single --no-auditor --caller-check $flags") ;;
+  smoke) args=(--slice 6 --arm "$single" --arm "$adaptive") ;;
+  observe|policies|policy-smoke)
+    args=(--slice 24 --arm "$single" --arm "$adaptive")
+    if [[ "$2" == policy-smoke ]]; then
+      args=(--tasks py_06,cpp_06,rs_04,rs_05,rs_07 --arm "$single" --arm "$adaptive")
+    fi
+    if [[ "$2" != policies ]]; then
+      args+=(--arm "observe:--strategy adaptive --audit-policy observe $flags")
+    fi
+    if [[ "$2" != observe ]]; then
+      args+=(--arm "single_gate:--strategy single --audit-policy gate $flags"
+             --arm "adaptive_gate:--strategy adaptive --audit-policy gate $flags"
+             --arm "adaptive_repair:--strategy adaptive --audit-policy repair $flags"
+             --arm "adaptive_caller:--strategy adaptive --audit-policy gate --caller-check-mode advisory $flags")
+    fi ;;
+  *) echo "Expected full, reverse, callers, smoke, observe, policies or policy-smoke" >&2; exit 2 ;;
+esac
+if [[ ${3:-} == --dry-run ]]; then
+  printf '%s\n' "$profile" "${args[@]}"
+  exit 0
+fi
+if (( $# > 2 )); then echo "Unexpected argument" >&2; exit 2; fi
 if nc -z 127.0.0.1 "$port" 2>/dev/null; then
   echo "Port $port already in use. Set MLX_DEEP_PORT to a free port." >&2
   exit 1
 fi
-flags="--deep-url 127.0.0.1:$port --fast-url 127.0.0.1:$port --apply --offline --no-auditor --no-planner --no-auto-tier --workers 2 --max-repairs 2 --budget-seconds 90 --budget-tokens 2048"
-args=(--arm "single:--strategy single $flags")
-case "${2:-full}" in
-  full) args+=(--slice 24 --arm "adaptive:--strategy adaptive $flags") ;;
-  callers) args+=(--tasks py_07,cpp_07,rs_07 --arm "caller:--strategy single --caller-check $flags") ;;
-  smoke) args+=(--slice 6 --arm "adaptive:--strategy adaptive $flags") ;;
-  *) echo "Expected full, callers or smoke" >&2; exit 2 ;;
-esac
 (cd mlx-swarm && cargo build --release --offline)
 mkdir -p .mlx-swarm/experiments
 dest=$(mktemp -d ".mlx-swarm/experiments/$profile.XXXXXXXX")

@@ -75,6 +75,8 @@ pub fn execute_swarm(
             ("attempt_limit", cfg.max_repairs.into()),
             ("planner", cfg.enable_planner.into()),
             ("audit", cfg.enable_auditor.into()),
+            ("audit_policy", cfg.audit_policy().into()),
+            ("caller_check_mode", cfg.caller_mode().into()),
             ("offline", cfg.offline_only.into()),
             ("deep", cfg.deep_decompose.into()),
             ("edit_mode", format!("{:?}", cfg.edit_mode).into()),
@@ -85,6 +87,9 @@ pub fn execute_swarm(
     );
     let result = (|| {
         run.validate_jev_host()?;
+        if run.deep_decompose && run.audit_policy() == "observe" {
+            return Err("observe requires a single stage without --deep".into());
+        }
         if run.caller_check && (run.enable_tdd || run.deep_decompose) {
             return Err("--caller-check requires a single stage without --tdd".into());
         }
@@ -882,46 +887,31 @@ fn execute_single_stage(
                     feedback,
                 )
             };
-            let initial = generate(None)?;
-            match validate(&initial)? {
-                verification::RedEvidence::Assertion => initial,
-                verification::RedEvidence::Inconclusive(err) => {
-                    let crate::patch::PatchOp::NewFile { content, .. } = &initial[0] else {
-                        return Err(err);
-                    };
-                    cfg.execution.event(
-                        "caller_retry",
-                        J::from_pairs([("reason", err.as_str().into())]),
-                    );
-                    let revised = generate(Some(&format!("{content}\n{err}")))?;
-                    validate(&revised)?.require()?;
-                    revised
-                }
-            }
+            let fixed_input = matches!(
+                verification::AssertionFrame::infer(&snapshots),
+                Some(verification::AssertionFrame::OptionalBool { .. })
+            );
+            verification::prepare_caller(cfg, fixed_input, generate, validate)?
         } else {
             let tests = router
                 .deep
                 .write_red_team_tests(task, &plan, &snapshots, cfg.max_tokens_patch)
                 .map_err(|e| format!("TDD generation failed: {e}"))?;
             validate(&tests)?.require()?;
-            tests
+            Some(tests)
         };
-        bb.log_event(
-            &run_id,
-            None,
-            "red_team_tdd",
-            "ok",
-            &format!("validated {} test patch ops", ops.len()),
-        );
+        let status = if ops.is_some() { "ok" } else { "inconclusive" };
+        let detail = format!("ops={}", ops.as_ref().map_or(0, Vec::len));
+        bb.log_event(&run_id, None, "red_team_tdd", status, &detail);
         bb.log_audit(
             &run_id,
             &tdd_id.canonical(),
             "red_team_tests",
             Some(&plan.target_files.join(",")),
-            "ok",
-            &format!("ops={}", ops.len()),
+            status,
+            &detail,
         );
-        Some(Arc::new(ops))
+        ops.map(Arc::new)
     } else {
         None
     };
@@ -1168,7 +1158,10 @@ fn execute_single_stage(
                 outcome
             }
             Err(e) => {
-                println!("[swarm {run_id}] Auditor unavailable ({e}) — failing closed.");
+                println!(
+                    "[swarm {run_id}] Auditor unavailable ({e}), policy={}",
+                    cfg.audit_policy()
+                );
                 bb.log_event(&run_id, Some(cand.id), "auditor", "unavailable", &e);
                 bb.log_audit(
                     &run_id,
@@ -1185,6 +1178,26 @@ fn execute_single_stage(
         AuditOutcome::Disabled
     };
 
+    let observing = cfg.audit_policy() == "observe";
+    if !matches!(audit, AuditOutcome::Disabled) {
+        let mut event = J::from_pairs([("status", audit.label().into())]);
+        if let AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) = &audit {
+            event.insert("risk", v.risk_level.as_str().into());
+            event.insert(
+                "findings",
+                J::array(v.findings.iter().cloned().map(J::from).collect()),
+            );
+        }
+        cfg.execution.event("winner_audit", event);
+        if observing {
+            eprintln!(
+                "Observation only: {}. Audit enforcement is disabled.",
+                audit.label()
+            );
+            audit = AuditOutcome::Disabled;
+        }
+    }
+
     // Stage 5.5: Post-Audit / Post-Jev-Reject 1-Turn Deep Repair Loop (v0.5.0)
     // When a candidate passes the real oracle & all 4 mechanical pins but is vetoed by the
     // Adversarial Auditor or rejected by Jev 1.16, feed the exact findings into 1 targeted
@@ -1193,6 +1206,7 @@ fn execute_single_stage(
     if let (Some(ref cand), Some(_)) = (&winning_cand, &verified_patch) {
         if let Some(feedback) =
             format_post_audit_feedback(&audit, verdict.merge_decision, verdict.safe_to_merge_prob)
+                .filter(|_| !matches!(cfg.audit_policy(), "gate" | "observe"))
         {
             post_audit_repair_turns = 1;
             let repair_id = AgentId::role(&run_id, "audit-repair");
@@ -1393,7 +1407,8 @@ fn execute_single_stage(
         patch_file = Some(ppath.clone());
 
         let jev_blocks_apply = verdict.merge_decision == MergeDecision::Reject
-            || (verdict.merge_decision == MergeDecision::Undecided && !cfg.enable_auditor);
+            || (verdict.merge_decision == MergeDecision::Undecided
+                && (!cfg.enable_auditor || observing));
 
         if let Some(vp) = verified_patch {
             if audit.allows_apply() && !jev_blocks_apply {
@@ -1459,6 +1474,7 @@ fn execute_single_stage(
         // Macro Reflection: ONLY capture lessons from verified + audit-approved solves (F1/F16)
         let notes_summary = scratchpad.render_all(1200);
         if applied
+            && !observing
             && audit.allows_lesson_capture()
             && !notes_summary.is_empty()
             && milestone_tag.is_none()

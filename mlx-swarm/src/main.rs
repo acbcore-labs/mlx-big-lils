@@ -61,6 +61,8 @@ fn print_usage() {
          \x20 --caller-check        Generate a standalone caller regression (Python/Rust/C++)\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip Architect Planner (requires --file)\n\
+         \x20 --audit-policy MODE  off | observe (nonblocking) | gate | repair (default)\n\
+         \x20 --caller-check-mode MODE  off | advisory (allow inconclusive base) | required\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
          \x20 --jev                 Opt into configured Jev with non-legacy strategies\n\
          \x20 --offline             Force offline mode (skip Jev even if key is set)\n\
@@ -146,6 +148,8 @@ struct ParsedArgs {
     tdd: bool,
     lsp: bool,
     no_planner: bool,
+    audit_policy: Option<String>,
+    caller_mode: Option<String>,
     no_auditor: bool,
     jev: bool,
     offline: bool,
@@ -192,6 +196,8 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         tdd: false,
         lsp: false,
         no_planner: false,
+        audit_policy: None,
+        caller_mode: None,
         no_auditor: false,
         jev: false,
         offline: false,
@@ -317,6 +323,8 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--caller-check" => p.caller_check = true,
             "--tdd" => p.tdd = true,
             "--no-planner" => p.no_planner = true,
+            "--audit-policy" => p.audit_policy = Some(next_val(&mut i, flag)?),
+            "--caller-check-mode" => p.caller_mode = Some(next_val(&mut i, flag)?),
             "--no-auditor" => p.no_auditor = true,
             "--jev" => p.jev = true,
             "--offline" => p.offline = true,
@@ -395,7 +403,14 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     if p.no_auto_tier {
         cfg.auto_tier = false;
     }
-    cfg.caller_check |= p.caller_check;
+    if p.caller_check && p.caller_mode.is_some() {
+        return Err("--caller-check conflicts with --caller-check-mode".into());
+    }
+    if let Some(mode) = &p.caller_mode {
+        cfg.set_caller_mode(mode)?;
+    } else if p.caller_check {
+        cfg.set_caller_mode("required")?;
+    }
     if p.tdd {
         cfg.enable_tdd = true;
     }
@@ -404,6 +419,12 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     }
     if p.no_planner {
         cfg.enable_planner = false;
+    }
+    if let Some(mode) = &p.audit_policy {
+        if p.no_auditor {
+            return Err("--no-auditor conflicts with --audit-policy".into());
+        }
+        cfg.set_audit_policy(mode)?;
     }
     if p.no_auditor {
         cfg.enable_auditor = false;

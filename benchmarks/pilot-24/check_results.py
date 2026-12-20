@@ -33,11 +33,56 @@ def check_report(row, report, flags):
     require(not cap or report["charged_tokens"] <= cap, f"{label} over token limit")
     if "--caller-check" in flags:
         require(settings.get("caller_check"), f"{label} caller check missing")
+    from run_pilot import policy_metrics
+    for key, value in policy_metrics(events).items():
+        if key in row:
+            require(row[key] == value, f"{label} {key} receipt mismatch")
+    policy = settings.get("audit_policy")
+    if "--no-auditor" in flags:
+        require(not settings.get("audit") and policy in (None, "off"), f"{label} audit enabled")
+    if "--audit-policy" in flags:
+        require(policy == flags[flags.index("--audit-policy") + 1], f"{label} audit policy mismatch")
+    audits = [e["status"] for e in events if e["event"] == "winner_audit"]
+    repairs = [e["audit"] for e in events if e["event"] == "post_audit_repair"]
+    if policy in ("gate", "observe"):
+        require(not repairs, f"{label} unexpected repair")
+    if "--caller-check-mode" in flags:
+        mode = flags[flags.index("--caller-check-mode") + 1]
+        require(settings.get("caller_check_mode") == mode and settings.get("caller_check") == (mode != "off"),
+                f"{label} caller mode mismatch")
+    skipped = [i for i, e in enumerate(events) if e["event"] == "caller_inconclusive"]
+    if skipped:
+        require(len(skipped) == 1 and settings.get("caller_check_mode") == "advisory"
+                and settings.get("caller_check") and not settings.get("tdd")
+                and any(e.get("phase") == "regression_red" for e in events[:skipped[0]])
+                and not any(e.get("phase") == "regression_red" and e["exit"] in (-1, 124, 125, 126, 127, 137, 143)
+                            for e in events)
+                and not any(e.get("phase") == "candidate" for e in events[:skipped[0]])
+                and not any(e.get("phase") in ("regression_red", "regression_green")
+                            for e in events[skipped[0]:]), f"{label} invalid caller waiver")
     if report["applied"]:
+        if policy in ("observe", "gate", "repair") and not settings.get("deep"):
+            require(len(audits) == 1 and audits[0] in ("approved", "vetoed", "unavailable"),
+                    f"{label} missing winner audit")
+            review = next(i for i, e in enumerate(events) if e["event"] == "winner_audit")
+            require(any(e.get("phase") == "candidate" and e["exit"] == 0 for e in events[:review])
+                    and any(e.get("phase") == "final_replay" and e["exit"] == 0 for e in events[review+1:]),
+                    f"{label} out-of-order review")
+            if repairs:
+                repair = next(i for i, e in enumerate(events) if e["event"] == "post_audit_repair")
+                require(review < repair and any(e.get("phase") == "candidate" and e["exit"] == 0
+                                               for e in events[review+1:repair])
+                        and any(e.get("phase") == "final_replay" and e["exit"] == 0 for e in events[repair+1:]),
+                        f"{label} unverified repair")
+            if policy == "observe":
+                require(report["audit"] == "disabled", f"{label} observation enforced")
+            else:
+                require(report["audit"] == "approved" and (repairs or audits) == ["approved"],
+                        f"{label} missing approval")
         require(report["solved"], f"{label} unapproved application")
         phases = [(e["phase"], e["exit"]) for e in events if e["event"] == "verification"]
         expected = ["candidate", "final_replay"]
-        if settings.get("caller_check") or settings.get("tdd"):
+        if (settings.get("caller_check") and not skipped) or settings.get("tdd"):
             reds = [i for i, (phase, _) in enumerate(phases) if phase == "regression_red"]
             require(reds and phases[reds[-1]][1] in (1, 101, 134), f"{label} missing failing base check")
             phases = phases[reds[-1] + 1:]
@@ -83,6 +128,13 @@ def check_results(folder, suite, binary):
         require(row["false_accept"] == (applied and not passed), "incorrect false accept")
         require(row["unpinned_apply"] == bool(outside or (changed and not applied)), "incorrect scope")
         log = folder / "logs" / arm / f"{task}.json"
+        if "patch_sha256" in row:
+            patch = log.with_suffix(".patch")
+            if row["patch_sha256"]:
+                require(hashlib.sha256(patch.read_bytes()).hexdigest() == row["patch_sha256"],
+                        f"{arm}/{task} changed patch")
+            elif applied and "--config" not in arms[arm]:
+                raise ValueError(f"{arm}/{task} missing selected patch")
         if not row["timed_out"] or log.exists():
             check_report(row, json.loads(log.read_text()), arms[arm])
     require(not pending, "incomplete experiment")
