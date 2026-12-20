@@ -404,7 +404,8 @@ impl MlxClient {
         feedback: Option<&str>,
     ) -> Result<Vec<PatchOp>, String> {
         let sys = "You are a red-team test engineer. Return ONE fenced code block of at most 12 lines. No comments, explanations or source changes. Test the outermost caller directly. The first assertion must fail on the given code and pass after the requested fix. Use only existing names and arguments. Pick an input that exposes the exact change in behavior. Cross numeric thresholds. For optional inputs check absence. Do not invent namespaces or use newly proposed variants.";
-        let mut user = format!("Task: {task}\n{}\n", probe.prompt);
+        let frame = crate::verification::AssertionFrame::infer(snapshots);
+        let mut user = format!("Task: {task}\n");
         let entry = crate::verification::caller_entry(snapshots);
         for (path, body) in snapshots {
             if entry.is_some_and(|e| e != path) {
@@ -417,17 +418,31 @@ impl MlxClient {
             };
             user.push_str(&format!("\n--- {path} ---\n```\n{body}\n```\n"));
         }
-        if let Some(import) = entry.and_then(crate::verification::caller_import) {
+        if let Some(frame) = &frame {
+            user.push_str(&frame.instruction());
+        } else {
+            user.push_str(probe.prompt);
+            user.push('\n');
+        }
+        if let Some(import) = entry
+            .filter(|_| frame.is_none())
+            .and_then(crate::verification::caller_import)
+        {
             user.push_str(&format!("Start your code with:\n{import}\nCall the function defined above, directly and without a module prefix.\n"));
         }
         if let Some(detail) = feedback {
-            user.push_str(&format!("Previous test and base result:\n{detail}\nCorrect the test so it runs and fails by assertion alone. Return the entire corrected program."));
+            user.push_str(&format!("Previous test and base result:\n{detail}\nCorrect the test so it runs and fails by assertion alone. Repeat the required answer format."));
         }
         let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens.min(384), Some(false))?;
         if comp.finish_reason == "length" {
             return Err("caller check generation truncated".into());
         }
-        let content = region::extract_single_code_block(&comp.content)?;
+        let content = if let Some(frame) = frame {
+            let answer = region::extract_single_code_block(&comp.content).unwrap_or(comp.content);
+            frame.wrap(&answer)?
+        } else {
+            region::extract_single_code_block(&comp.content)?
+        };
         Ok(vec![PatchOp::NewFile {
             rel_path: probe.file.into(),
             content,

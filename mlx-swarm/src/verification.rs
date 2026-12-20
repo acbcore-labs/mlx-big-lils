@@ -251,6 +251,86 @@ pub fn caller_import(entry: &str) -> Option<String> {
     }
 }
 
+/// Narrow the model's job when a module exposes one simple callable.
+/// Keep the original program generator for ambiguous signatures.
+pub enum AssertionFrame {
+    OptionalBool {
+        import: String,
+        function: String,
+    },
+    Python {
+        import: String,
+        function: String,
+        signature: String,
+    },
+}
+
+impl AssertionFrame {
+    pub fn infer(snapshots: &[(String, String)]) -> Option<Self> {
+        let path = caller_entry(snapshots)?;
+        let import = caller_import(path)?;
+        let body = &snapshots.iter().find(|(p, _)| p == path)?.1;
+        let prefix = if path.ends_with(".py") {
+            "def "
+        } else if path.ends_with(".rs") {
+            "pub fn "
+        } else {
+            return None;
+        };
+        let mut declarations = body.lines().filter_map(|l| l.strip_prefix(prefix));
+        let signature = declarations.next()?;
+        if declarations.next().is_some() {
+            return None;
+        }
+        let (name, rest) = signature.split_once('(')?;
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let function = name.to_owned();
+        if path.ends_with(".py") && rest.contains(')') {
+            return Some(Self::Python {
+                import,
+                function,
+                signature: signature.into(),
+            });
+        }
+        let (arg, result) = rest.split_once(')')?;
+        if !arg.contains(',')
+            && arg.split_once(':')?.1.trim().starts_with("Option<")
+            && result.trim().starts_with("-> bool")
+        {
+            return Some(Self::OptionalBool { import, function });
+        }
+        None
+    }
+
+    pub fn instruction(&self) -> String {
+        match self {
+            Self::OptionalBool{function,..} => format!("The harness calls {function}(None) on the existing optional argument. Infer the correct result for missing input from the task. Return only true or false in one fenced code block."),
+            Self::Python{function,signature,..} => format!("The ONLY available function is {signature} Write exactly one Python assertion of the form assert {function}(...) == expected. No imports. Use literal arguments with the existing signature. Choose inputs that force the changed behavior, well beyond any threshold. Compute the exact expected result."),
+        }
+    }
+
+    pub fn wrap(&self, answer: &str) -> Result<String, String> {
+        let answer = answer.trim();
+        match self {
+            Self::OptionalBool { import, function } if matches!(answer, "true" | "false") => Ok(
+                format!("{import}\nfn main() {{ assert_eq!({function}(None), {answer}); }}\n"),
+            ),
+            Self::Python {
+                import, function, ..
+            } if answer.lines().count() == 1
+                && answer.starts_with(&format!("assert {function}("))
+                && answer.contains("==")
+                && !answer.contains(';') =>
+            {
+                Ok(format!("{import}\n{answer}\n"))
+            }
+            _ => Err("expected one answer matching the caller signature".into()),
+        }
+    }
+}
+
 pub struct CallerProbe {
     pub file: &'static str,
     pub prompt: &'static str,
@@ -321,6 +401,33 @@ mod tests {
         assert_eq!(caller_entry(&pair), Some("api.rs"));
         pair.push(("other.rs".into(), "mod core;".into()));
         assert_eq!(caller_entry(&pair), None);
+    }
+
+    #[test]
+    fn narrow_frames_fix_the_call_site_and_leave_expectations_to_the_model() {
+        let mut sources = vec![
+            (
+                "view.rs".into(),
+                "pub mod core;\npub fn valid(x: Option<u32>) -> bool { true }".into(),
+            ),
+            ("core.rs".into(), String::new()),
+        ];
+        let frame = AssertionFrame::infer(&sources).unwrap();
+        assert!(frame.wrap("false").unwrap().contains("valid(None), false"));
+        assert!(frame.wrap("true").unwrap().contains("valid(None), true"));
+        assert!(frame.wrap("Some(1)").is_err());
+        sources[0].1.push_str("\npub fn other() {}");
+        assert!(AssertionFrame::infer(&sources).is_none());
+        let py = vec![
+            (
+                "view.py".into(),
+                "from engine import render\ndef show(x): return render(x)".into(),
+            ),
+            ("engine.py".into(), String::new()),
+        ];
+        let frame = AssertionFrame::infer(&py).unwrap();
+        assert!(frame.wrap("assert show(2) == 3").is_ok());
+        assert!(frame.wrap("assert render(2) == 3").is_err());
     }
 
     #[test]
