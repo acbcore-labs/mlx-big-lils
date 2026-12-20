@@ -405,6 +405,13 @@ impl MlxClient {
     ) -> Result<Vec<PatchOp>, String> {
         let sys = "You are a red-team test engineer. Return ONE fenced code block of at most 12 lines. No comments, explanations or source changes. Test the outermost caller directly. The first assertion must fail on the given code and pass after the requested fix. Use only existing names and arguments. Pick an input that exposes the exact change in behavior. Cross numeric thresholds. For optional inputs check absence. Do not invent namespaces or use newly proposed variants.";
         let frame = crate::verification::AssertionFrame::infer(snapshots);
+        let sys = match &frame {
+            Some(crate::verification::AssertionFrame::OptionalBool { .. }) =>
+                "Predict the boolean required by the specification, even if the existing code is wrong. Answer with exactly one lowercase token: true or false. No program, explanation or markdown.",
+            Some(crate::verification::AssertionFrame::Python { .. }) =>
+                "Write only one Python assertion testing the caller after the requested change. Use a simple boundary input for which the old implementation gives a different answer. Trace the return expression and check the arithmetic. The expected value is the caller's final return value, not an intermediate quantity. No explanation.",
+            None => sys,
+        };
         let mut user = format!("Task: {task}\n");
         let entry = crate::verification::caller_entry(snapshots);
         for (path, body) in snapshots {
