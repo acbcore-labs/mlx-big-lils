@@ -26,3 +26,16 @@ Qwen3.5 2B, six development tasks per arm. Each task had a 90-second scheduling 
 Tokens per solve includes failed tasks. Durations cover the agent process, excluding the runner's subsequent independent checks. The baseline binary lacked structured token and memory reporting, so those cells are empty. Measured host memory includes unrelated applications. Swap was already in use at launch (5.66, 7.35 and 8.37 GiB respectively). Compilation and tests overlapped parts of these runs. Treat latency as indicative.
 
 These tasks are exposed and each arm ran once, in sequence, without fixed sampling seeds. The six-task comparison does not qualify a default change, establish improvement on the larger models or measure repository-scale performance. Use the [evaluation procedure](../../docs/ADAPTIVE.md#evaluation) before promotion.
+
+## Qwen3.5 9B follow-up at `4f21233`
+
+The same six development tasks and controller budgets as the 2B comparison ran with one cached 9B model. Single ran first, then adaptive. Swap at launch was 7.57 GiB.
+
+| Strategy | Verified | False accepts | Attempts | Tokens per solve | Median | P95 | Solves/min |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| single | 6/6 | 0 | 6 | 156.8 | 9.5 s | 18.0 s | 5.63 |
+| adaptive | 5/6 | 1 | 7 | 200.4 | 11.3 s | 27.1 s | 3.75 |
+
+Both passed every visible check and stayed within scope. The only changed outcome was `rs_07`. Adaptive added an unavailable state in `audit.rs` but left the caller in `lib.rs` accepting a missing state. Fresh replay reproduced the visible pass. The hidden check caught the missing case. A useful next experiment is to generate a separate caller-level regression before editing, then measure both false accepts and lost solves under the same budget. Keep hidden tests out of generation.
+
+One exposed six-task trial gives no basis for promoting adaptive. All 12 reports matched the observed applications, recorded successful final replays and stayed within the token cap.

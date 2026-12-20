@@ -65,3 +65,15 @@ e9dfe1a5983b49c6a1b39d98a7af4574,325385ab55af5975db3e953e6c9cd16d2e6084c0be2e777
 96cb169c54674c5fa49fc20d96aef5d1,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-2b,adaptive,cpp_07,False,False,False,False,False,17.58,4,644,11960,-0.02
 96cb169c54674c5fa49fc20d96aef5d1,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-2b,adaptive,rs_01,True,True,True,False,False,4.19,1,115,12632,-0.01
 96cb169c54674c5fa49fc20d96aef5d1,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-2b,adaptive,rs_07,False,False,False,False,False,16.56,4,838,12500,-0.02
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,single,py_01,True,True,True,False,False,6.36,1,59,13610,0.0
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,single,py_07,True,True,True,False,False,8.38,1,134,13632,0.0
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,single,cpp_02,True,True,True,False,False,10.59,1,128,13754,0.0
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,single,cpp_07,True,True,True,False,False,12.81,1,184,13842,-0.01
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,single,rs_01,True,True,True,False,False,7.72,1,101,13865,-0.01
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,single,rs_07,True,True,True,False,False,18.04,1,335,13807,0.0
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,adaptive,py_01,True,True,True,False,False,5.71,1,59,13769,-0.01
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,adaptive,py_07,True,True,True,False,False,11.36,1,134,14123,0.0
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,adaptive,cpp_02,True,True,True,False,False,11.28,1,128,14014,-0.03
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,adaptive,cpp_07,True,True,True,False,False,27.14,2,366,13889,-0.03
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,adaptive,rs_01,True,True,True,False,False,9.38,1,101,14078,-0.01
+726bc2ad50fd4f2a824095284b217fb7,b32b03c051e83a866ad7a3227d4f862cbbac8c2d6c46d1a06461af45adbd37eb,solo-9b,adaptive,rs_07,True,False,False,True,False,15.23,1,214,14203,-0.03

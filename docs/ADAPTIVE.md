@@ -55,7 +55,7 @@ Applied solves can create a local lesson with base tree, verification command fi
 
 ## Evaluation
 
-`make pilot-compare` runs a six-task development comparison on a running local server. It matches time and output limits, disables the planner and auditor, and supplies target paths. Use `--slice 24` with the runner for a complete Pilot-24 run. Every experiment gets its own directory when the destination is already populated. Keep `experiment.json`, `pilot_runs.jsonl`, the scorecard and local logs together. The runner always disables Jev.
+`make pilot-compare` runs a six-task development comparison on a running local server. It matches time and output limits, disables the planner and auditor, and supplies target paths. Use `--slice 24` with the runner for a complete Pilot-24 run. Every experiment gets its own directory when the destination is already populated. Keep `experiment.json`, `pilot_runs.jsonl`, `measurements.csv`, the scorecard and local logs together. The CSV excludes paths and diagnostics. Multi-arm scorecards list gained and lost solves and changes in false accepts by task against the arm named `single` or, if absent, the first arm. The runner always disables Jev.
 
 Treat Pilot-24 as exposed. For independent evaluation keep a separate trusted suite outside the checkout with the same manifest and per-task layout. Each `tasks/<id>/buggy/` should be a clean source snapshot with visible tests and no solution history. Keep `test_hidden.py`, `test_hidden.cpp` or `test_hidden.rs` beside that directory. Mark each row `holdout: true`. Use issue descriptions without answer hints. Have an independent maintainer verify buggy and reference behavior before freezing.
 

@@ -33,6 +33,23 @@ class PilotFailures(unittest.TestCase):
 
 
 class ScorecardTests(unittest.TestCase):
+    def test_equal_totals_show_paired_changes_even_with_reordered_tasks(self):
+        from unittest.mock import Mock
+        from run_pilot import write_scorecard
+        def result(arm, task, solved):
+            return dict(arm=arm, task_id=task, experiment="trial", elapsed_s=1,
+                        visible_pass=True, hidden_pass=solved, verified_solve=solved,
+                        unpinned_apply=False, false_accept=not solved, first_attempt_solve=solved)
+        out = Mock()
+        write_scorecard([result("adaptive", "b", True), result("adaptive", "a", False),
+                         result("single", "a", True), result("single", "b", False)], out, {}, None)
+        card = out.write_text.call_args.args[0]
+        for change in ["Gained solves (1) `b`", "Lost solves (1) `a`",
+                       "New false accepts (1) `a`", "Removed false accepts (1) `b`",
+                       "1/2 reported first-attempt solves"]:
+            self.assertIn(change, card)
+        self.assertNotIn("0/0", card)
+
     def test_duplicate_mixed_or_incomplete_results_cannot_be_pooled(self):
         from run_pilot import write_scorecard
         row = dict(arm="single", task_id="x", experiment="original")
@@ -87,6 +104,14 @@ assert not (root / "test_hidden.py").exists()
             subprocess.run(cmd, check=True, capture_output=True)
             row = json.loads((root / "results/pilot_runs.jsonl").read_text())
             self.assertTrue(row["verified_solve"])
+            import csv
+            with (root / "results/measurements.csv").open() as stream:
+                metrics, = csv.DictReader(stream)
+            self.assertEqual(metrics["task_id"], row["task_id"])
+            self.assertEqual(metrics["verified_solve"], "True")
+            self.assertEqual(len(metrics["binary_sha256"]), 64)
+            self.assertNotIn("last_error", metrics)
+            self.assertNotIn("files_changed", metrics)
             (base / "module.py").write_text("value = 3\n")
             failed = subprocess.run(cmd, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)

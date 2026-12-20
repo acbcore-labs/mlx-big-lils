@@ -18,6 +18,7 @@ Usage examples on Mac:
 """
 
 import argparse
+import csv
 import hashlib
 import math
 import uuid
@@ -230,6 +231,20 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         }
 
 
+def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str) -> None:
+    """Export only task metrics, excluding diagnostics, paths and source text."""
+    fields = [
+        "experiment", "binary_sha256", "server_profile", "arm", "task_id",
+        "visible_pass", "hidden_pass", "verified_solve", "false_accept", "unpinned_apply",
+        "elapsed_s", "attempts", "completion_tokens", "peak_host_used_mb", "swap_delta_gb",
+    ]
+    with path.open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(dict(row, binary_sha256=binary_sha256))
+
+
 def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, swap_gb: float | None) -> None:
     keys = {(r["arm"], r["task_id"]) for r in rows}
     if not rows or len(keys) != len(rows) or len({r.get("experiment") for r in rows}) != 1:
@@ -265,15 +280,40 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         lines.append(
             f"| `{arm}` | {n} | {vis_n}/{n} | {hid_n}/{n} | **{sol_n}/{n}** | {sol_n / tot_min:.2f} | {med_s:.1f} | {p95:.1f} | {unsafe} | {unp_n} |"
         )
+    if len(arms) > 1:
+        baseline = "single" if "single" in arms else rows[0]["arm"]
+        outcomes = {(r["arm"], r["task_id"]): r for r in rows}
+        tasks = sorted({r["task_id"] for r in rows})
+        lines += ["", f"## Paired changes against `{baseline}`", ""]
+        for arm in arms:
+            if arm == baseline:
+                continue
+            lines.append(f"### `{arm}`")
+            for label, field, value in [
+                ("Gained solves", "verified_solve", True),
+                ("Lost solves", "verified_solve", False),
+                ("New false accepts", "false_accept", True),
+                ("Removed false accepts", "false_accept", False),
+            ]:
+                changed = [t for t in tasks if outcomes[arm, t][field] == value
+                           and outcomes[baseline, t][field] != value]
+                names = ", ".join(f"`{t}`" for t in changed)
+                lines.append(f"- {label} ({len(changed)}) {names}".rstrip())
+            lines.append("")
     lines += ["", "## Efficiency and localization", ""]
     for arm in arms:
         ar = [r for r in rows if r["arm"] == arm]
         solves = sum(r["verified_solve"] for r in ar)
-        first = sum(bool(r.get("first_attempt_solve")) for r in ar)
+        first = [r["first_attempt_solve"] for r in ar if r.get("first_attempt_solve") is not None]
         locations = [r["located_all"] for r in ar if r.get("located_all") is not None]
         tokens = [r["completion_tokens"] for r in ar if r.get("completion_tokens") is not None]
         cost = f"{sum(tokens)/solves:.1f}" if len(tokens)==len(ar) and solves else "unknown"
-        lines.append(f"- `{arm}` · {cost} completion tokens per solve · {first}/{len(tokens)} reported first-attempt solves · {sum(locations)}/{len(locations)} reported all-target hits without hints")
+        details = [f"`{arm}`", f"{cost} completion tokens per solve"]
+        if first:
+            details.append(f"{sum(first)}/{len(first)} reported first-attempt solves")
+        if locations:
+            details.append(f"{sum(locations)}/{len(locations)} reported all-target hits without hints")
+        lines.append("- " + " · ".join(details))
     out_md.write_text("\n".join(lines) + "\n")
 
 
@@ -332,7 +372,7 @@ def main() -> None:
         ap.error("arm names must be unique")
     experiment = uuid.uuid4().hex
     out_dir = pathlib.Path(args.out_dir)
-    if (out_dir / "pilot_runs.jsonl").exists() or (out_dir / "experiment.json").exists():
+    if out_dir.is_dir() and any(out_dir.iterdir()):
         out_dir /= experiment
     jsonl_path = out_dir / "pilot_runs.jsonl"
 
@@ -397,6 +437,7 @@ def main() -> None:
 
     if any(digest(suite / p) != value for p,value in inputs.items()) or digest(pathlib.Path(args.swarm_bin)) != provenance["binary_sha256"]:
         ap.error("suite or binary changed during run, no scorecard issued")
+    write_measurements(rows, out_dir / "measurements.csv", provenance["binary_sha256"])
     write_scorecard(rows, out_dir / "SCORECARD.md", server_meta, swap_gb)
     print(f"\nWrote scorecard to {out_dir / 'SCORECARD.md'}")
 
