@@ -3,6 +3,7 @@
 //! computes a 1-hop dependency cone around target files, and renders a compact
 //! token-budgeted symbol map for local MLX models.
 
+use crate::intelligence::{calls, fingerprint, Cache};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,18 +72,33 @@ pub struct FileIndex {
     pub symbols: Vec<SymbolEntry>,
     pub imports: Vec<String>,
     pub line_count: usize,
+    pub hash: String,
+    pub calls: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RepoGraph {
     pub files: BTreeMap<String, FileIndex>,
+    pub cache_hits: usize,
 }
 
 impl RepoGraph {
     pub fn index(repo_root: &Path) -> Result<Self, String> {
+        Self::build(repo_root, Cache::default())
+    }
+
+    pub fn cached(repo_root: &Path) -> Result<Self, String> {
+        Self::build(repo_root, Cache::load(repo_root))
+    }
+
+    fn build(repo_root: &Path, mut cache: Cache) -> Result<Self, String> {
         let mut files = BTreeMap::new();
-        walk_dir(repo_root, repo_root, &mut files)?;
-        Ok(Self { files })
+        walk_dir(repo_root, repo_root, &mut files, &mut cache)?;
+        cache.save(&files);
+        Ok(Self {
+            files,
+            cache_hits: cache.hits,
+        })
     }
 
     /// Computes a 1-hop dependency cone around `seed_files`:
@@ -164,6 +180,13 @@ impl RepoGraph {
         focus_files: &[String],
         max_chars: usize,
     ) -> String {
+        self.render_ranked(task, focus_files, max_chars)
+            .chars()
+            .take(max_chars)
+            .collect()
+    }
+
+    fn render_ranked(&self, task: &str, focus_files: &[String], max_chars: usize) -> String {
         let focus_set: BTreeSet<&str> = focus_files.iter().map(|s| s.as_str()).collect();
         let cone = self.dependency_cone(focus_files);
         let cone_set: BTreeSet<&str> = cone.iter().map(|s| s.as_str()).collect();
@@ -276,9 +299,10 @@ fn walk_dir(
     root: &Path,
     dir: &Path,
     files: &mut BTreeMap<String, FileIndex>,
+    cache: &mut Cache,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed reading dir {}: {e}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed reading dir {}: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
     paths.sort();
 
@@ -287,9 +311,12 @@ fn walk_dir(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             if !IGNORED_DIRS.contains(&name) && !name.starts_with('.') {
-                walk_dir(root, &path, files)?;
+                walk_dir(root, &path, files, cache)?;
             }
             continue;
         }
@@ -308,12 +335,19 @@ fn walk_dir(
             .to_string_lossy()
             .replace('\\', "/");
 
+        let hash = fingerprint(&content);
+        if let Some(file) = cache.lookup(&rel, &hash, lang) {
+            files.insert(rel, file);
+            continue;
+        }
         let (symbols, imports) = extract_structure(&content, lang);
         files.insert(
             rel.clone(),
             FileIndex {
                 rel_path: rel,
                 language: lang,
+                hash,
+                calls: calls(&content, &symbols),
                 symbols,
                 imports,
                 line_count: content.lines().count(),
@@ -323,7 +357,7 @@ fn walk_dir(
     Ok(())
 }
 
-fn extract_structure(content: &str, lang: Language) -> (Vec<SymbolEntry>, Vec<String>) {
+pub(crate) fn extract_structure(content: &str, lang: Language) -> (Vec<SymbolEntry>, Vec<String>) {
     match lang {
         Language::Rust => extract_rust(content),
         Language::Cpp => extract_cpp(content),
@@ -371,14 +405,23 @@ fn extract_rust(content: &str) -> (Vec<SymbolEntry>, Vec<String>) {
         }
 
         // Imports: `mod foo;`, `use crate::foo::...;`
-        if let Some(rest) = trimmed.strip_prefix("mod ").or_else(|| trimmed.strip_prefix("pub mod ")) {
-            if let Some(name) = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next() {
+        if let Some(rest) = trimmed
+            .strip_prefix("mod ")
+            .or_else(|| trimmed.strip_prefix("pub mod "))
+        {
+            if let Some(name) = rest
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+            {
                 if !name.is_empty() {
                     imports.push(name.to_string());
                 }
             }
         } else if let Some(rest) = trimmed.strip_prefix("use crate::") {
-            if let Some(name) = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next() {
+            if let Some(name) = rest
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+            {
                 if !name.is_empty() {
                     imports.push(name.to_string());
                 }
@@ -506,7 +549,11 @@ fn looks_like_cpp_function(trimmed: &str) -> bool {
         return false;
     }
     let has_parens = trimmed.contains('(') && trimmed.contains(')');
-    let ends_decl = trimmed.ends_with('{') || trimmed.ends_with(';') || trimmed.ends_with("const") || trimmed.ends_with("noexcept") || trimmed.ends_with("override");
+    let ends_decl = trimmed.ends_with('{')
+        || trimmed.ends_with(';')
+        || trimmed.ends_with("const")
+        || trimmed.ends_with("noexcept")
+        || trimmed.ends_with("override");
     let has_return_or_ctor = trimmed.split_whitespace().count() >= 2;
     has_parens && ends_decl && has_return_or_ctor && !trimmed.contains(" = ")
 }
@@ -570,8 +617,7 @@ fn extract_ts(content: &str) -> (Vec<SymbolEntry>, Vec<String>) {
         if trimmed.starts_with("import ") {
             if let Some(from_idx) = trimmed.find("from ") {
                 let after = trimmed[from_idx + 5..].trim();
-                let unquoted = after
-                    .trim_matches(|c| c == '\'' || c == '"' || c == ';');
+                let unquoted = after.trim_matches(|c| c == '\'' || c == '"' || c == ';');
                 if let Some(stem) = Path::new(unquoted).file_stem().and_then(|s| s.to_str()) {
                     imports.push(stem.to_string());
                 }

@@ -35,6 +35,14 @@ case "$PROFILE" in
     DEEP_MODEL="${MLX_DEEP_MODEL:-mlx-community/Qwen3.5-2B-MLX-4bit}"
     SINGLE_TIER=1
     ;;
+  solo-9b)
+    DEEP_MODEL="${MLX_DEEP_MODEL:-mlx-community/Qwen3.5-9B-MLX-4bit}"
+    SINGLE_TIER=1
+    ;;
+  solo-12b)
+    DEEP_MODEL="${MLX_DEEP_MODEL:-mlx-community/gemma-4-12b-it-4bit}"
+    SINGLE_TIER=1
+    ;;
   wifi-9b)
     DEEP_MODEL="${MLX_DEEP_MODEL:-mlx-community/Qwen3.5-9B-MLX-4bit}"
     ;;
@@ -48,7 +56,7 @@ case "$PROFILE" in
     echo "       sudo sysctl iogpu.wired_limit_mb=13312"
     ;;
   *)
-    echo "Unknown profile: $PROFILE (use: today | single-2b | wifi-9b | wifi-12b | wifi-lfm24b)" >&2
+    echo "Unknown profile: $PROFILE (use: today | single-2b | solo-9b | solo-12b | wifi-9b | wifi-12b | wifi-lfm24b)" >&2
     exit 1
     ;;
 esac
@@ -101,10 +109,15 @@ if [[ "$SINGLE_TIER" -eq 0 ]]; then
   wait_for_port "$FAST_PORT" "Fast Tier ($FAST_MODEL)"
 fi
 
+if [[ "$SINGLE_TIER" -eq 1 ]]; then
+  FAST_MODEL="none"
+  FAST_PORT="$DEEP_PORT"
+fi
 mkdir -p "$ROOT_DIR/.mlx-swarm"
 cat > "$ROOT_DIR/.mlx-swarm/servers.json" <<EOF
 {
   "profile": "$PROFILE",
+  "prompt_cache_size": $PROMPT_CACHE_SIZE,
   "deep_host": "127.0.0.1",
   "deep_port": $DEEP_PORT,
   "deep_model": "$DEEP_MODEL",

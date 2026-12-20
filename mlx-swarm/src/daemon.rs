@@ -36,7 +36,7 @@ pub fn serve_daemon(cfg: SwarmConfig, socket_path: &Path) -> Result<(), String> 
         .unwrap_or_else(|_| cfg.repo_root.clone());
 
     let t0 = Instant::now();
-    let mut graph = RepoGraph::index(&repo_root)?;
+    let mut graph = RepoGraph::cached(&repo_root)?;
     let dominant = graph.dominant_language();
 
     // Optionally warm up Headless LSP once and keep it alive across requests
@@ -120,7 +120,7 @@ pub fn serve_daemon(cfg: SwarmConfig, socket_path: &Path) -> Result<(), String> 
                 ]),
                 false,
             ),
-            "reindex" => match RepoGraph::index(&repo_root) {
+            "reindex" => match RepoGraph::cached(&repo_root) {
                 Ok(g) => {
                     let count = g.files.len();
                     graph = g;
@@ -210,7 +210,7 @@ pub fn serve_daemon(cfg: SwarmConfig, socket_path: &Path) -> Result<(), String> 
                         Ok(out) => {
                             // Refresh graph if changes were applied
                             if out.applied {
-                                if let Ok(g) = RepoGraph::index(&repo_root) {
+                                if let Ok(g) = RepoGraph::cached(&repo_root) {
                                     graph = g;
                                 }
                             }

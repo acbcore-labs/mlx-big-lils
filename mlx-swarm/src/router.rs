@@ -17,12 +17,15 @@ pub struct SwarmRouter {
 
 impl SwarmRouter {
     pub fn from_config(cfg: &SwarmConfig) -> Self {
-        let deep = MlxClient::new(&cfg.deep_url, &cfg.deep_model, cfg.http_timeout_s);
-        let fast_candidate = MlxClient::new(&cfg.fast_url, &cfg.fast_model, cfg.http_timeout_s);
+        let mut deep = MlxClient::new(&cfg.deep_url, &cfg.deep_model, cfg.http_timeout_s);
+        let mut fast_candidate = MlxClient::new(&cfg.fast_url, &cfg.fast_model, cfg.http_timeout_s);
 
+        deep.execution = cfg.execution.clone();
+        fast_candidate.execution = cfg.execution.clone();
         let same_endpoint =
             cfg.fast_url.trim_end_matches('/') == cfg.deep_url.trim_end_matches('/');
-        let fast_available = if same_endpoint {
+        let fast_available = if same_endpoint || cfg.strategy == crate::execution::Strategy::Single
+        {
             false
         } else {
             fast_candidate.is_healthy()

@@ -12,7 +12,9 @@ use crate::cartographer::RepoGraph;
 use crate::config::SwarmConfig;
 use crate::custody::{self, AgentId, LeaseManager, LeaseMode};
 use crate::decision::{self, CandidateReport, DecisionEngine, MergeDecision};
+use crate::execution::{Execution, Strategy};
 use crate::finalize::{self, AuditOutcome, OracleKind, ProposedPatch};
+use crate::json::JsonValue as J;
 use crate::lsp::HeadlessLsp;
 use crate::memory::{RepoMemory, SharedScratchpad};
 use crate::mlx::TaskPlan;
@@ -20,6 +22,7 @@ use crate::oracle;
 use crate::region::{self, EditMode};
 use crate::router::SwarmRouter;
 use crate::worktree::{self, TreeSnapshot, WorktreeSandbox};
+use crate::{search, verification};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,25 +64,94 @@ pub fn execute_swarm(
     task: &str,
     explicit_files: &[String],
 ) -> Result<SwarmOutcome, String> {
-    cfg.validate_jev_host()?;
-    if cfg.deep_decompose {
-        execute_deep_swarm(cfg, task, explicit_files)
-    } else {
-        execute_single_stage(cfg, task, explicit_files, None, None)
+    let mut run = cfg.clone();
+    run.execution = Arc::new(Execution::new(cfg.limits));
+    run.execution.event(
+        "settings",
+        J::from_pairs([
+            ("deep_model", cfg.deep_model.as_str().into()),
+            ("fast_model", cfg.fast_model.as_str().into()),
+            ("workers", cfg.workers.into()),
+            ("attempt_limit", cfg.max_repairs.into()),
+            ("planner", cfg.enable_planner.into()),
+            ("audit", cfg.enable_auditor.into()),
+            ("offline", cfg.offline_only.into()),
+            ("deep", cfg.deep_decompose.into()),
+            ("edit_mode", format!("{:?}", cfg.edit_mode).into()),
+            ("tdd", cfg.enable_tdd.into()),
+            ("task_id", crate::intelligence::fingerprint(task).into()),
+        ]),
+    );
+    let result = (|| {
+        run.validate_jev_host()?;
+        run.execution.timeout(run.http_timeout_s)?;
+        if !run.deep_decompose && !run.milestone_oracles.is_empty() {
+            return Err("milestone_oracles require --deep".into());
+        }
+        if let Some(cmd) = run.challenge_cmd.as_deref() {
+            if oracle::classify_oracle_kind(cmd) == OracleKind::Unchecked {
+                return Err("empty or no-op challenge".into());
+            }
+        }
+        let files = explicit_files
+            .iter()
+            .map(|f| crate::patch::sanitize_rel_path(f))
+            .collect::<Result<Vec<_>, _>>()?;
+        if run.deep_decompose {
+            deep_stages(&run, task, &files)
+        } else {
+            execute_single_stage(&run, task, &files, None, None)
+        }
+    })();
+    let id = result
+        .as_ref()
+        .map(|o| o.run_id.clone())
+        .unwrap_or_else(|_| run_id());
+    if let Err(e) = run
+        .execution
+        .report(&run.repo_root, &id, run.strategy, &result)
+    {
+        eprintln!("run report unavailable: {e}");
     }
+    result
+}
+
+fn run_id() -> String {
+    static ID: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "run-{}-{}-{}",
+        blackboard::unix_now(),
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+pub fn execute_deep_swarm(
+    cfg: &SwarmConfig,
+    task: &str,
+    files: &[String],
+) -> Result<SwarmOutcome, String> {
+    execute_swarm(
+        &SwarmConfig {
+            deep_decompose: true,
+            ..cfg.clone()
+        },
+        task,
+        files,
+    )
 }
 
 /// Meso Multi-Milestone Deep Swarm:
 /// Decomposes a complex task into 2–4 sequential verifiable milestones on an isolated staging
 /// worktree, carries `milestone_handoff` notes forward, keeps telemetry/blackboard under the
 /// real `repo_root` (F11), runs fail-closed finalization, and records the run.
-pub fn execute_deep_swarm(
+fn deep_stages(
     cfg: &SwarmConfig,
     task: &str,
     explicit_files: &[String],
 ) -> Result<SwarmOutcome, String> {
     let t0 = Instant::now();
-    let run_id = format!("run-{}-{}", blackboard::unix_now(), std::process::id());
+    let run_id = run_id();
     let repo_root = cfg
         .repo_root
         .canonicalize()
@@ -94,17 +166,29 @@ pub fn execute_deep_swarm(
     let repo_mem = RepoMemory::open(&repo_root)?;
     let lessons = repo_mem.render_relevant(task, 6, 1200);
 
-    let graph = RepoGraph::index(&repo_root)?;
+    let graph = RepoGraph::cached(&repo_root)?;
     let initial_map = graph.render_map_for_task(task, explicit_files, cfg.repo_map_chars);
     let router = SwarmRouter::from_config(cfg);
 
     let decomposer_id = AgentId::role(&run_id, "decomposer");
     println!("[swarm {run_id}] Meso Decomposer splitting task into sequential milestones...");
+    let objective = if cfg.milestone_oracles.is_empty() {
+        task.into()
+    } else {
+        format!(
+            "{task}\nInclude these mandatory milestone IDs: {:?}",
+            cfg.milestone_oracles.keys().collect::<Vec<_>>()
+        )
+    };
     let milestones = match router.deep.decompose_milestones(
-        task,
+        &objective,
         explicit_files,
         &initial_map,
-        if lessons.is_empty() { None } else { Some(&lessons) },
+        if lessons.is_empty() {
+            None
+        } else {
+            Some(&lessons)
+        },
         cfg.max_tokens_plan,
     ) {
         Ok(ms) if ms.len() > 1 => {
@@ -117,6 +201,9 @@ pub fn execute_deep_swarm(
                 &format!("{} milestones planned", ms.len()),
             );
             ms
+        }
+        _ if !cfg.milestone_oracles.is_empty() => {
+            return Err("could not plan required milestone checks".into())
         }
         Ok(_) => {
             println!("[swarm {run_id}] Task is atomic (1 milestone) — running standard swarm.");
@@ -136,14 +223,38 @@ pub fn execute_deep_swarm(
         }
     };
 
+    if cfg
+        .milestone_oracles
+        .keys()
+        .any(|id| !milestones.iter().any(|m| &m.id == id))
+    {
+        return Err("missing required milestone checks".into());
+    }
     // Isolate all milestone mutations inside a staging worktree rooted at the exact working-tree snapshot (F2)
-    let staging = WorktreeSandbox::create_at_ref(&repo_root, "staging-deep", &base_snap.commit_hash)?;
+    let staging =
+        WorktreeSandbox::create_at_ref(&repo_root, "staging-deep", &base_snap.commit_hash)?;
     let base_head = git_rev_parse_head(staging.dir())?;
     let shared_handoff = Arc::new(SharedScratchpad::new());
 
+    if !explicit_files.is_empty()
+        && milestones
+            .iter()
+            .flat_map(|m| &m.target_files)
+            .any(|f| !explicit_files.contains(f))
+    {
+        return Err("milestone exceeds user scope".into());
+    }
     let mut last_outcome: Option<SwarmOutcome> = None;
     let mut total_jev_cost = 0.0;
-    let mut all_changed_paths: Vec<String> = Vec::new();
+    let mut contracts = Vec::new();
+    let mut all_candidates = Vec::new();
+    let cmd = match &cfg.oracle_cmd {
+        Some(s) => s.clone(),
+        None => oracle::detect_default_oracle(&repo_root, graph.dominant_language())?.0,
+    };
+    let before = WorktreeSandbox::create_at_ref(&repo_root, "deep-base", &base_snap.commit_hash)?;
+    let baseline = verification::check(cfg, before.dir(), &cmd, "deep_baseline")?;
+    before.cleanup();
     let mut total_repair_turns: usize = 0;
 
     for (idx, m) in milestones.iter().enumerate() {
@@ -161,6 +272,8 @@ pub fn execute_deep_swarm(
         stage_cfg.telemetry_jsonl = jsonl_path.clone();
         stage_cfg.deep_decompose = false;
         stage_cfg.apply_winner = false;
+        stage_cfg.oracle_cmd = Some(cfg.milestone_oracles.get(&m.id).unwrap_or(&cmd).clone());
+        stage_cfg.challenge_cmd = None; // cross-milestone contracts are checked on the combined patch
         stage_cfg.enable_auditor = false; // Audit the full cumulative diff at the end
 
         let m_task = format!(
@@ -177,7 +290,18 @@ pub fn execute_deep_swarm(
             m.target_files.clone()
         };
 
-        let m_out = execute_single_stage(
+        cfg.execution.event(
+            "milestone",
+            J::from_pairs([
+                ("id", m.id.clone().into()),
+                ("contract", m.acceptance_criteria.clone().into()),
+                (
+                    "depends_on",
+                    J::array(m.depends_on.iter().cloned().map(J::from).collect()),
+                ),
+            ]),
+        );
+        let mut m_out = execute_single_stage(
             &stage_cfg,
             &m_task,
             &m_files,
@@ -187,6 +311,33 @@ pub fn execute_deep_swarm(
         total_jev_cost += m_out.jev_cost_usd;
         total_repair_turns += m_out.candidates.iter().map(|c| c.attempts).sum::<usize>();
 
+        if !m_out.solved
+            && cfg.strategy == Strategy::Adaptive
+            && m_out
+                .candidates
+                .iter()
+                .all(|c| search::failure(&c.oracle_summary) != "infrastructure")
+        {
+            let evidence = search::branch_feedback(&m_out.candidates).unwrap_or_default();
+            let revised = format!(
+                "{m_task}\nRevise your approach from the last verified checkpoint. {evidence}"
+            );
+            stage_cfg.enable_planner = true;
+            cfg.execution
+                .event("replan", J::from_pairs([("id", m.id.clone().into())]));
+            m_out = execute_single_stage(
+                &stage_cfg,
+                &revised,
+                &m_files,
+                Some(&m.id),
+                Some(Arc::clone(&shared_handoff)),
+            )?;
+            total_jev_cost += m_out.jev_cost_usd;
+            total_repair_turns += m_out.candidates.iter().map(|c| c.attempts).sum::<usize>();
+        }
+        if !m_out.solved {
+            return Err(format!("unapproved milestone {}", m.id));
+        }
         let Some(ref diff) = m_out.winning_diff else {
             return Err(format!(
                 "Deep swarm halted at milestone {} ({}): no candidate passed verification",
@@ -194,15 +345,15 @@ pub fn execute_deep_swarm(
             ));
         };
 
-        worktree::apply_diff_to_repo(staging.dir(), diff)?;
+        worktree::apply_diff_to_repo(
+            staging.dir(),
+            &finalize::format_pinned_patch(&m_out.base_tree_hash, diff),
+        )?;
         git_commit_staging(staging.dir(), &format!("mlx-swarm milestone {}", m.id))?;
 
-        for f in &m_files {
-            if !all_changed_paths.contains(f) {
-                all_changed_paths.push(f.clone());
-            }
-        }
-
+        contracts.push(format!("{}: {}", m.id, m.acceptance_criteria));
+        contracts.extend(m_out.plan.invariants.iter().cloned());
+        all_candidates.append(&mut m_out.candidates);
         let handoff_msg = format!(
             "Completed {} ({}) affecting {:?}; oracle PASS.",
             m.id, m.goal, m_files
@@ -225,9 +376,9 @@ pub fn execute_deep_swarm(
     }
 
     let cumulative_diff = git_diff_range(staging.dir(), &base_head, "HEAD")?;
-    let changed_from_git = git_changed_paths_range(staging.dir(), &base_head, "HEAD");
-    if !changed_from_git.is_empty() {
-        all_changed_paths = changed_from_git;
+    let all_changed_paths = git_changed_paths_range(staging.dir(), &base_head, "HEAD");
+    if all_changed_paths.is_empty() {
+        return Err("no cumulative paths verified".into());
     }
     staging.cleanup();
 
@@ -237,20 +388,52 @@ pub fn execute_deep_swarm(
     final_out.jev_cost_usd = total_jev_cost;
     final_out.base_tree_hash = base_snap.tree_hash.clone();
 
+    final_out.plan.invariants = contracts;
+    final_out.plan.target_files = all_changed_paths.clone();
+    final_out.candidates = all_candidates;
+    let replay = verification::replay(
+        cfg,
+        &repo_root,
+        &base_snap.commit_hash,
+        &cumulative_diff,
+        &cmd,
+    )?;
+    for stage_cmd in cfg.milestone_oracles.values() {
+        verification::replay(
+            cfg,
+            &repo_root,
+            &base_snap.commit_hash,
+            &cumulative_diff,
+            stage_cmd,
+        )?;
+    }
+    if let Some(failed) = verification::challenge(
+        cfg,
+        &repo_root,
+        &base_snap.commit_hash,
+        &cumulative_diff,
+        &cmd,
+        None,
+    )? {
+        return Err(format!("integration challenge failed: {}", failed.summary));
+    }
     // Mechanical pins on cumulative diff
     let proposed = ProposedPatch {
         base_tree_hash: base_snap.tree_hash.clone(),
         diff: cumulative_diff.clone(),
         changed_paths: all_changed_paths.clone(),
-        oracle_kind: OracleKind::TestsPassed,
-        oracle_passed: !cumulative_diff.trim().is_empty(),
-        tests_before: None,
-        tests_after: None,
+        oracle_kind: replay.oracle_kind,
+        oracle_passed: replay.passed,
+        tests_before: baseline.test_count,
+        tests_after: replay.test_count,
     };
-    let verified_res = finalize::verify_mechanical_pins(proposed, &[]);
+    let verified_res = finalize::verify_mechanical_pins(proposed, explicit_files);
     let pin_violations: Vec<String> = match &verified_res {
         Ok(_) => Vec::new(),
-        Err(vs) => vs.iter().map(|v| format!("[{}] {}", v.pin, v.detail)).collect(),
+        Err(vs) => vs
+            .iter()
+            .map(|v| format!("[{}] {}", v.pin, v.detail))
+            .collect(),
     };
 
     // Fail-closed cumulative audit (F1)
@@ -261,7 +444,7 @@ pub fn execute_deep_swarm(
             task,
             &final_out.plan.invariants,
             &cumulative_diff,
-            "All sequential milestones verified by oracle",
+            &replay.summary,
             cfg.max_tokens_audit,
         ) {
             Ok(av) => {
@@ -307,6 +490,7 @@ pub fn execute_deep_swarm(
     if let Ok(verified) = verified_res {
         match finalize::approve_patch(verified, audit.clone()) {
             Ok(approved) => {
+                cfg.execution.timeout(cfg.oracle_timeout_s)?;
                 solved = true;
                 if cfg.apply_winner {
                     worktree::apply_diff_to_repo(&repo_root, &pinned_patch)?;
@@ -317,7 +501,10 @@ pub fn execute_deep_swarm(
                         "repo_apply",
                         Some(&ppath.display().to_string()),
                         "applied",
-                        &format!("deep cumulative diff applied (audit={})", approved.audit.label()),
+                        &format!(
+                            "deep cumulative diff applied (audit={})",
+                            approved.audit.label()
+                        ),
                     );
                 }
             }
@@ -332,6 +519,21 @@ pub fn execute_deep_swarm(
         }
     }
 
+    if applied {
+        let _ = repo_mem.record_verified(
+            &run_id,
+            &all_changed_paths,
+            &final_out
+                .plan
+                .invariants
+                .join(" | ")
+                .chars()
+                .take(450)
+                .collect::<String>(),
+            &base_snap.tree_hash,
+            &cmd,
+        );
+    }
     final_out.audit = audit.clone();
     final_out.pin_violations = pin_violations;
     final_out.solved = solved;
@@ -359,7 +561,7 @@ pub fn execute_deep_swarm(
             .iter()
             .filter(|c| c.passed_oracle)
             .count(),
-        total_workers: cfg.workers,
+        total_workers: final_out.candidates.len(),
         total_repair_turns,
         elapsed_s: final_out.elapsed_s,
         jev_cost_usd: total_jev_cost,
@@ -378,7 +580,7 @@ fn execute_single_stage(
     inherited_scratchpad: Option<Arc<SharedScratchpad>>,
 ) -> Result<SwarmOutcome, String> {
     let t0 = Instant::now();
-    let run_id = format!("run-{}-{}", blackboard::unix_now(), std::process::id());
+    let run_id = run_id();
     let repo_root = cfg
         .repo_root
         .canonicalize()
@@ -407,7 +609,14 @@ fn execute_single_stage(
     );
 
     // Stage 0: Cartographer indexing + strict oracle resolution (F7: never silently `true`)
-    let graph = RepoGraph::index(&repo_root)?;
+    let graph = RepoGraph::cached(&repo_root)?;
+    cfg.execution.event(
+        "index",
+        J::from_pairs([
+            ("files", graph.files.len().into()),
+            ("hits", graph.cache_hits.into()),
+        ]),
+    );
     let dominant_lang = graph.dominant_language();
     let (oracle_cmd, detected_kind) = match &cfg.oracle_cmd {
         Some(cmd) => {
@@ -432,9 +641,11 @@ fn execute_single_stage(
     );
 
     // Stage 0.5: Baseline oracle check (F3) inside an ephemeral worktree at base_snap
+    let mut baseline_diagnostic = String::new();
     let baseline_tests = {
-        let base_wt = WorktreeSandbox::create_at_ref(&repo_root, "baseline", &base_snap.commit_hash)?;
-        let res = oracle::run_oracle(base_wt.dir(), &oracle_cmd, cfg.oracle_timeout_s);
+        let base_wt =
+            WorktreeSandbox::create_at_ref(&repo_root, "baseline", &base_snap.commit_hash)?;
+        let res = verification::check(cfg, base_wt.dir(), &oracle_cmd, "baseline");
         base_wt.cleanup();
         match res {
             Ok(b) => {
@@ -452,12 +663,21 @@ fn execute_single_stage(
                     if b.passed { "pass" } else { "fail" },
                     &format!("exit={} tests={:?}", b.exit_code, b.test_count),
                 );
+                if matches!(b.exit_code, 124 | 126 | 127) {
+                    return Err(format!(
+                        "baseline unavailable (exit {}): {}",
+                        b.exit_code, b.summary
+                    ));
+                }
+                if !b.passed && cfg.strategy == Strategy::Adaptive {
+                    baseline_diagnostic = oracle::extract_repair_diagnostic(
+                        &b.raw_output,
+                        cfg.repo_map_chars.min(650),
+                    );
+                }
                 b.test_count
             }
-            Err(e) => {
-                println!("[swarm {run_id}] Baseline oracle error: {e}");
-                None
-            }
+            Err(e) => return Err(format!("baseline oracle error: {e}")),
         }
     };
 
@@ -466,7 +686,11 @@ fn execute_single_stage(
 
     // Dynamic Auto-Tier Routing via Jev 1.16 / Deterministic router
     let mut use_fast_implementer = false;
-    if cfg.auto_tier && cfg.fast_attempts > 0 && router.fast_available {
+    if cfg.strategy != Strategy::Single
+        && cfg.auto_tier
+        && cfg.fast_attempts > 0
+        && router.fast_available
+    {
         if let Ok(route) = judge.route_task(task, explicit_files.len()) {
             use_fast_implementer = route.use_fast_tier;
             bb.log_audit(
@@ -474,8 +698,15 @@ fn execute_single_stage(
                 &AgentId::role(&run_id, "router").canonical(),
                 "route_tier",
                 None,
-                if use_fast_implementer { "fast_tier" } else { "deep_tier" },
-                &format!("conf={:.2} multi_file={}", route.confidence, route.needs_multi_file_plan),
+                if use_fast_implementer {
+                    "fast_tier"
+                } else {
+                    "deep_tier"
+                },
+                &format!(
+                    "conf={:.2} multi_file={}",
+                    route.confidence, route.needs_multi_file_plan
+                ),
             );
         }
     }
@@ -484,7 +715,11 @@ fn execute_single_stage(
         "[swarm {run_id}] Deep: {} | Fast: {} ({}) | Active: {} | EditMode: {:?} | Judge: {}",
         router.deep.model,
         router.fast.model,
-        if router.fast_available { "2-tier" } else { "1-tier" },
+        if router.fast_available {
+            "2-tier"
+        } else {
+            "1-tier"
+        },
         if use_fast_implementer { "FAST" } else { "DEEP" },
         cfg.edit_mode,
         judge.name()
@@ -493,13 +728,17 @@ fn execute_single_stage(
     // Stage 1: Architect Planner (using task-relevance scored repo map + macro lessons)
     let initial_map = graph.render_map_for_task(task, explicit_files, cfg.repo_map_chars);
     let arch_id = AgentId::role(&run_id, "architect");
-    let plan = if cfg.enable_planner {
+    let mut plan = if cfg.enable_planner {
         println!("[swarm {run_id}] Stage 1: Architect ({arch_id}) planning contract...");
         match router.deep.plan_task(
             task,
             explicit_files,
             &initial_map,
-            if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
+            if repo_lessons.is_empty() {
+                None
+            } else {
+                Some(&repo_lessons)
+            },
             cfg.max_tokens_plan,
         ) {
             Ok(p) => {
@@ -508,7 +747,11 @@ fn execute_single_stage(
                     None,
                     "planner",
                     "ok",
-                    &format!("files={:?} invariants={}", p.target_files, p.invariants.len()),
+                    &format!(
+                        "files={:?} invariants={}",
+                        p.target_files,
+                        p.invariants.len()
+                    ),
                 );
                 bb.log_audit(
                     &run_id,
@@ -516,14 +759,25 @@ fn execute_single_stage(
                     "plan_contract",
                     Some(&p.target_files.join(",")),
                     "ok",
-                    &format!("complexity={} invariants={}", p.complexity, p.invariants.len()),
+                    &format!(
+                        "complexity={} invariants={}",
+                        p.complexity,
+                        p.invariants.len()
+                    ),
                 );
                 p
             }
             Err(e) => {
                 println!("[swarm {run_id}] Architect planner fallback ({e})");
                 bb.log_event(&run_id, None, "planner", "fallback", &e);
-                bb.log_audit(&run_id, &arch_id.canonical(), "plan_contract", None, "fallback", &e);
+                bb.log_audit(
+                    &run_id,
+                    &arch_id.canonical(),
+                    "plan_contract",
+                    None,
+                    "fallback",
+                    &e,
+                );
                 TaskPlan {
                     target_files: explicit_files.to_vec(),
                     invariants: Vec::new(),
@@ -541,6 +795,24 @@ fn execute_single_stage(
         }
     };
 
+    if !explicit_files.is_empty() {
+        plan.target_files = explicit_files.to_vec();
+    }
+    if plan.target_files.is_empty() && cfg.strategy == Strategy::Adaptive {
+        if let Some(path) = graph.locate(task) {
+            plan.target_files.push(path);
+        }
+    }
+    for file in &mut plan.target_files {
+        *file = crate::patch::sanitize_rel_path(file)?;
+        let mut path = repo_root.clone();
+        for part in Path::new(file).components() {
+            path.push(part);
+            if path.is_symlink() {
+                return Err(format!("symlink target {file}"));
+            }
+        }
+    }
     if plan.target_files.is_empty() {
         return Err(
             "no target files identified (pass --file <path> or enable planner on a non-empty repo)"
@@ -548,14 +820,40 @@ fn execute_single_stage(
         );
     }
 
-    let focused_map = Arc::new(graph.render_map_for_task(
+    cfg.execution.event(
+        "targets",
+        J::from_pairs([(
+            "files",
+            J::array(plan.target_files.iter().cloned().map(J::from).collect()),
+        )]),
+    );
+    let mut context = if cfg.strategy == Strategy::Adaptive {
+        graph.evidence(&repo_root, task, &plan.target_files, cfg.repo_map_chars / 3)
+    } else {
+        String::new()
+    };
+    if !baseline_diagnostic.is_empty() {
+        let note = format!("\nBaseline failure:\n{baseline_diagnostic}\n");
+        context.extend(
+            note.chars()
+                .take(cfg.repo_map_chars.saturating_sub(context.len())),
+        );
+    }
+    context.push_str(&graph.render_map_for_task(
         task,
         &plan.target_files,
-        cfg.repo_map_chars,
+        cfg.repo_map_chars.saturating_sub(context.len()),
     ));
+    let focused_map = Arc::new(context);
 
     let lsp_context = if cfg.enable_lsp {
-        gather_lsp_context(&repo_root, &graph, &plan.target_files, cfg.lsp_bin.as_deref())
+        gather_lsp_context(
+            &repo_root,
+            &graph,
+            &plan.target_files,
+            cfg.lsp_bin.as_deref(),
+            task,
+        )
     } else {
         None
     };
@@ -565,7 +863,7 @@ fn execute_single_stage(
     let tdd_ops = if cfg.enable_tdd {
         let tdd_id = AgentId::role(&run_id, "red-team");
         println!("[swarm {run_id}] Stage 2: Red-Team ({tdd_id}) generating tests...");
-        let snapshots = read_snapshots(&repo_root, &plan.target_files);
+        let snapshots = read_snapshots(&repo_root, &plan.target_files)?;
         match router
             .deep
             .write_red_team_tests(task, &plan, &snapshots, cfg.max_tokens_patch)
@@ -586,12 +884,17 @@ fn execute_single_stage(
                     "ok",
                     &format!("ops={}", ops.len()),
                 );
+                verification::validate_red(
+                    cfg,
+                    &repo_root,
+                    &base_snap.commit_hash,
+                    &oracle_cmd,
+                    &ops,
+                )?;
                 Some(Arc::new(ops))
             }
             Err(e) => {
-                println!("[swarm {run_id}] Red-Team TDD skipped ({e})");
-                bb.log_event(&run_id, None, "red_team_tdd", "skipped", &e);
-                None
+                return Err(format!("TDD generation failed: {e}"));
             }
         }
     } else {
@@ -600,48 +903,64 @@ fn execute_single_stage(
 
     // Stage 3: Escalation ladder — default to conservative N=1 on localized single-file tasks,
     // escalating to remaining workers only if Wave 1 fails to pass.
-    let use_ladder = !cfg.workers_explicit && explicit_files.len() == 1 && cfg.workers > 1;
-    let wave1_workers = if use_ladder { 1 } else { cfg.workers };
-
-    println!(
-        "[swarm {run_id}] Stage 3: Launching {} worktree worker(s) (max_repairs={}, quorum={}, ladder={})...",
-        wave1_workers,
-        cfg.max_repairs,
-        if cfg.quorum == 0 { "all".to_string() } else { cfg.quorum.to_string() },
-        use_ladder
-    );
-
+    let adaptive = cfg.strategy == Strategy::Adaptive;
+    let ladder =
+        cfg.strategy == Strategy::Legacy && !cfg.workers_explicit && explicit_files.len() == 1;
+    let limit = if cfg.strategy == Strategy::Single {
+        1
+    } else {
+        cfg.workers
+    };
     let passing_counter = Arc::new(AtomicUsize::new(0));
-    let mut candidates = run_worker_wave(
-        0..wave1_workers,
-        cfg,
-        &repo_root,
-        &base_snap,
-        &router,
-        &judge,
-        &bb,
-        &leases,
-        &scratchpad,
-        &repo_lessons,
-        &plan,
-        &focused_map,
-        &lsp_context,
-        task,
-        &oracle_cmd,
-        &run_id,
-        milestone_tag,
-        use_fast_implementer,
-        &tdd_ops,
-        &passing_counter,
-    )?;
-
-    if use_ladder && passing_counter.load(Ordering::Relaxed) == 0 && cfg.workers > 1 {
+    let mut candidates = Vec::new();
+    while candidates.len() < limit {
+        let first = candidates.len();
+        let pressure = cfg.execution.under_pressure();
+        let end = if adaptive || pressure || (ladder && first == 0) {
+            first + 1
+        } else {
+            limit
+        };
+        if pressure {
+            cfg.execution.event(
+                "memory_serialize",
+                J::from_pairs([("worker", first.into())]),
+            );
+        }
+        cfg.execution.timeout(cfg.oracle_timeout_s)?;
+        let feedback = search::branch_feedback(&candidates);
+        if adaptive {
+            if let Some(ref note) = feedback {
+                scratchpad.post(None, &run_id, "hypothesis", note);
+            }
+        }
         println!(
-            "[swarm {run_id}] Stage 3b: Escalating to {} additional parallel workers (Wave 2)...",
-            cfg.workers - 1
+            "[swarm {run_id}] Stage 3: workers {first}..{end} strategy={:?}",
+            cfg.strategy
         );
-        let wave2 = run_worker_wave(
-            1..cfg.workers,
+        let branch_context = if adaptive
+            && feedback
+                .as_ref()
+                .is_some_and(|x| matches!(search::failure(x), "context" | "compile"))
+        {
+            let query = format!("{task} {}", feedback.as_deref().unwrap_or_default());
+            let mut revised = graph.evidence(
+                &repo_root,
+                &query,
+                &plan.target_files,
+                cfg.repo_map_chars / 2,
+            );
+            revised.push_str(&graph.render_map_for_task(
+                &query,
+                &plan.target_files,
+                cfg.repo_map_chars.saturating_sub(revised.len()),
+            ));
+            Arc::new(revised)
+        } else {
+            focused_map.clone()
+        };
+        let wave = run_worker_wave(
+            first..end,
             cfg,
             &repo_root,
             &base_snap,
@@ -652,22 +971,60 @@ fn execute_single_stage(
             &scratchpad,
             &repo_lessons,
             &plan,
-            &focused_map,
+            &branch_context,
             &lsp_context,
             task,
             &oracle_cmd,
             &run_id,
             milestone_tag,
-            false, // Escalate Wave 2 to Deep tier
+            first == 0 && use_fast_implementer,
             &tdd_ops,
             &passing_counter,
+            feedback,
         )?;
-        candidates.extend(wave2);
+        for c in &wave {
+            cfg.execution.event(
+                "candidate",
+                J::from_pairs([
+                    ("stage", run_id.as_str().into()),
+                    ("worker", c.id.into()),
+                    ("attempts", c.attempts.into()),
+                    ("passed", c.passed_oracle.into()),
+                    (
+                        "files",
+                        J::array(c.changed_paths.iter().cloned().map(J::from).collect()),
+                    ),
+                    (
+                        "diagnostic",
+                        c.oracle_summary
+                            .chars()
+                            .take(600)
+                            .collect::<String>()
+                            .into(),
+                    ),
+                    (
+                        "pruned",
+                        c.pruned_reason.clone().map(J::from).unwrap_or(J::Null),
+                    ),
+                ]),
+            );
+        }
+        candidates.extend(wave);
+        let passed = passing_counter.load(Ordering::Relaxed);
+        if (passed > 0 && (adaptive || ladder || (cfg.quorum > 0 && passed >= cfg.quorum)))
+            || (adaptive
+                && candidates
+                    .last()
+                    .is_some_and(|c| search::failure(&c.oracle_summary) == "infrastructure"))
+        {
+            break;
+        }
     }
     candidates.sort_by_key(|c| c.id);
 
     // Stage 4: Decision Engine Best-of-N Judging (with strict F12 validation)
     let judge_id = AgentId::role(&run_id, "judge");
+    cfg.execution.timeout(cfg.http_timeout_s)?;
     let mut verdict = judge.pick_winner(task, &plan.invariants, &candidates)?;
     verdict.winner_id = decision::validate_or_fallback_winner(verdict.winner_id, &candidates);
 
@@ -675,7 +1032,11 @@ fn execute_single_stage(
         &run_id,
         verdict.winner_id,
         "judge",
-        if verdict.winner_id.is_some() { "selected" } else { "none" },
+        if verdict.winner_id.is_some() {
+            "selected"
+        } else {
+            "none"
+        },
         &format!(
             "engine={} conf={:.2} safe={:.2} decision={:?}",
             verdict.engine, verdict.confidence, verdict.safe_to_merge_prob, verdict.merge_decision
@@ -686,8 +1047,15 @@ fn execute_single_stage(
         &judge_id.canonical(),
         "pick_winner",
         verdict.winner_id.map(|w| format!("worker-{w}")).as_deref(),
-        if verdict.winner_id.is_some() { "selected" } else { "none" },
-        &format!("engine={} conf={:.2} decision={:?}", verdict.engine, verdict.confidence, verdict.merge_decision),
+        if verdict.winner_id.is_some() {
+            "selected"
+        } else {
+            "none"
+        },
+        &format!(
+            "engine={} conf={:.2} decision={:?}",
+            verdict.engine, verdict.confidence, verdict.merge_decision
+        ),
     );
 
     let winning_cand = verdict
@@ -697,7 +1065,7 @@ fn execute_single_stage(
     let mut winning_diff = winning_cand.as_ref().map(|c| c.diff.clone());
 
     // Stage 4.5: Mechanical Pins Verification (`ProposedPatch` -> `VerifiedPatch`)
-    let allowed_scope: Vec<String> = if !explicit_files.is_empty() && !cfg.enable_tdd {
+    let allowed_scope: Vec<String> = if !explicit_files.is_empty() {
         explicit_files.to_vec()
     } else {
         Vec::new()
@@ -716,7 +1084,10 @@ fn execute_single_stage(
         match finalize::verify_mechanical_pins(proposed, &allowed_scope) {
             Ok(vp) => (Some(vp), Vec::new()),
             Err(vs) => {
-                let msgs: Vec<String> = vs.iter().map(|v| format!("[{}] {}", v.pin, v.detail)).collect();
+                let msgs: Vec<String> = vs
+                    .iter()
+                    .map(|v| format!("[{}] {}", v.pin, v.detail))
+                    .collect();
                 bb.log_audit(
                     &run_id,
                     &coord_id.canonical(),
@@ -795,11 +1166,9 @@ fn execute_single_stage(
     // Deep-tier repair turn and re-verify through the full fail-closed trust boundary.
     let mut post_audit_repair_turns: usize = 0;
     if let (Some(ref cand), Some(_)) = (&winning_cand, &verified_patch) {
-        if let Some(feedback) = format_post_audit_feedback(
-            &audit,
-            verdict.merge_decision,
-            verdict.safe_to_merge_prob,
-        ) {
+        if let Some(feedback) =
+            format_post_audit_feedback(&audit, verdict.merge_decision, verdict.safe_to_merge_prob)
+        {
             post_audit_repair_turns = 1;
             let repair_id = AgentId::role(&run_id, "audit-repair");
             println!(
@@ -866,7 +1235,10 @@ fn execute_single_stage(
                                             Some(cand.id),
                                             "auditor_repaired",
                                             outcome.label(),
-                                            &format!("risk={} findings={:?}", av.risk_level, av.findings),
+                                            &format!(
+                                                "risk={} findings={:?}",
+                                                av.risk_level, av.findings
+                                            ),
                                         );
                                         bb.log_audit(
                                             &run_id,
@@ -874,7 +1246,10 @@ fn execute_single_stage(
                                             "audit_diff_repaired",
                                             Some(&format!("worker-{}", cand.id)),
                                             outcome.label(),
-                                            &format!("risk={} findings={:?}", av.risk_level, av.findings),
+                                            &format!(
+                                                "risk={} findings={:?}",
+                                                av.risk_level, av.findings
+                                            ),
                                         );
                                         outcome
                                     }
@@ -895,11 +1270,12 @@ fn execute_single_stage(
                                 AuditOutcome::Disabled
                             };
 
-                            if let Ok(repaired_verdict) = judge.pick_winner(
+                            let repaired_verdict = judge.pick_winner(
                                 task,
                                 &plan.invariants,
                                 std::slice::from_ref(&repaired_cand),
-                            ) {
+                            )?;
+                            {
                                 verdict.merge_decision = repaired_verdict.merge_decision;
                                 verdict.confidence = repaired_verdict.confidence;
                                 verdict.safe_to_merge_prob = repaired_verdict.safe_to_merge_prob;
@@ -909,10 +1285,21 @@ fn execute_single_stage(
                                     "rejudge_repaired",
                                     Some(&format!("worker-{}", cand.id)),
                                     &format!("{:?}", verdict.merge_decision),
-                                    &format!("conf={:.2} safe={:.2}", verdict.confidence, verdict.safe_to_merge_prob),
+                                    &format!(
+                                        "conf={:.2} safe={:.2}",
+                                        verdict.confidence, verdict.safe_to_merge_prob
+                                    ),
                                 );
                             }
 
+                            cfg.execution.event(
+                                "post_audit_repair",
+                                J::from_pairs([
+                                    ("worker", repaired_cand.id.into()),
+                                    ("audit", repaired_audit.label().into()),
+                                    ("passed", repaired_cand.passed_oracle.into()),
+                                ]),
+                            );
                             winning_diff = Some(repaired_cand.diff.clone());
                             verified_patch = Some(repaired_vp);
                             audit = repaired_audit;
@@ -922,12 +1309,17 @@ fn execute_single_stage(
                                 "audit_repair",
                                 Some(&repaired_cand.changed_paths.join(",")),
                                 audit.label(),
-                                &format!("re-verified oracle+pins; merge={:?}", verdict.merge_decision),
+                                &format!(
+                                    "re-verified oracle+pins; merge={:?}",
+                                    verdict.merge_decision
+                                ),
                             );
                         }
                         Err(vs) => {
-                            let msgs: Vec<String> =
-                                vs.iter().map(|v| format!("[{}] {}", v.pin, v.detail)).collect();
+                            let msgs: Vec<String> = vs
+                                .iter()
+                                .map(|v| format!("[{}] {}", v.pin, v.detail))
+                                .collect();
                             println!(
                                 "[swarm {run_id}] Stage 5.5: Repaired patch violated mechanical pins ({:?}) — keeping fail-closed state.",
                                 msgs
@@ -948,7 +1340,14 @@ fn execute_single_stage(
                         "[swarm {run_id}] Stage 5.5: Post-gate repair unsuccessful ({e}) — keeping fail-closed state."
                     );
                     bb.log_event(&run_id, Some(cand.id), "audit_repair", "failed", &e);
-                    bb.log_audit(&run_id, &repair_id.canonical(), "audit_repair", None, "failed", &e);
+                    bb.log_audit(
+                        &run_id,
+                        &repair_id.canonical(),
+                        "audit_repair",
+                        None,
+                        "failed",
+                        &e,
+                    );
                 }
             }
         }
@@ -962,11 +1361,8 @@ fn execute_single_stage(
     if let Some(ref diff) = winning_diff {
         let out_dir = resolve_under(&repo_root, &cfg.patch_out_dir);
         let ppath = out_dir.join(format!("{run_id}.patch"));
-        let _patch_lease = leases.acquire(
-            ppath.display().to_string(),
-            &coord_id,
-            LeaseMode::Write,
-        )?;
+        let _patch_lease =
+            leases.acquire(ppath.display().to_string(), &coord_id, LeaseMode::Write)?;
         let pinned_patch = finalize::format_pinned_patch(&base_snap.tree_hash, diff);
         custody::atomic_write(&ppath, pinned_patch.as_bytes())?;
         patch_file = Some(ppath.clone());
@@ -975,6 +1371,22 @@ fn execute_single_stage(
             || (verdict.merge_decision == MergeDecision::Undecided && !cfg.enable_auditor);
 
         if let Some(vp) = verified_patch {
+            if audit.allows_apply() && !jev_blocks_apply {
+                let replay = verification::replay(
+                    cfg,
+                    &repo_root,
+                    &base_snap.commit_hash,
+                    diff,
+                    &oracle_cmd,
+                )?;
+                if baseline_tests
+                    .zip(replay.test_count)
+                    .is_some_and(|(b, a)| a < b)
+                {
+                    return Err("clean replay lost tests".into());
+                }
+                cfg.execution.timeout(cfg.oracle_timeout_s)?;
+            }
             match finalize::approve_patch(vp, audit.clone()) {
                 Ok(approved) if !jev_blocks_apply => {
                     solved = true;
@@ -1021,10 +1433,38 @@ fn execute_single_stage(
 
         // Macro Reflection: ONLY capture lessons from verified + audit-approved solves (F1/F16)
         let notes_summary = scratchpad.render_all(1200);
-        if solved && audit.allows_lesson_capture() && !notes_summary.is_empty() && milestone_tag.is_none() {
+        if applied
+            && audit.allows_lesson_capture()
+            && !notes_summary.is_empty()
+            && milestone_tag.is_none()
+        {
             let reflector_id = AgentId::role(&run_id, "reflector");
-            if let Ok(Some(lesson)) = router.fast.distill_lesson(task, diff, &notes_summary) {
-                let _ = repo_mem.add_lesson(&reflector_id.canonical(), &plan.target_files, &lesson);
+            let lesson = if router.fast_available && cfg.strategy != Strategy::Single {
+                router
+                    .fast
+                    .distill_lesson(task, diff, &notes_summary)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                format!(
+                    "Verified change to {} for task {}",
+                    plan.target_files.join(", "),
+                    task.chars().take(220).collect::<String>()
+                )
+            });
+            if repo_mem
+                .record_verified(
+                    &reflector_id.canonical(),
+                    &plan.target_files,
+                    &lesson,
+                    &base_snap.tree_hash,
+                    &oracle_cmd,
+                )
+                .is_ok()
+            {
                 bb.log_audit(
                     &run_id,
                     &reflector_id.canonical(),
@@ -1113,6 +1553,7 @@ fn run_worker_wave(
     use_fast_implementer: bool,
     tdd_ops: &Option<Arc<Vec<crate::patch::PatchOp>>>,
     passing_counter: &Arc<AtomicUsize>,
+    feedback: Option<String>,
 ) -> Result<Vec<CandidateReport>, String> {
     let plan_arc = Arc::new(plan.clone());
     let task_arc = Arc::new(task.to_string());
@@ -1145,10 +1586,12 @@ fn run_worker_wave(
         let max_repairs = cfg.max_repairs;
         let fast_attempts = cfg.fast_attempts;
         let max_tokens_patch = cfg.max_tokens_patch;
-        let oracle_timeout_s = cfg.oracle_timeout_s;
+        let worker_cfg = cfg.clone();
         let edit_mode = cfg.edit_mode;
         let worker_thinking = cfg.worker_thinking;
-        let strategy = WORKER_STRATEGIES[worker_id % WORKER_STRATEGIES.len()].to_string();
+        let adaptive = cfg.strategy == Strategy::Adaptive;
+        let feedback = feedback.clone();
+        let initial = WORKER_STRATEGIES[worker_id % WORKER_STRATEGIES.len()];
 
         handles.push(thread::spawn(move || -> CandidateReport {
             let agent_id = AgentId::worker(run_s.as_str(), worker_id, m_tag.as_deref());
@@ -1181,7 +1624,8 @@ fn run_worker_wave(
                 LeaseMode::Write,
             );
 
-            let mut last_error: Option<String> = None;
+            let mut last_error: Option<String> = if adaptive { feedback } else { None };
+            let mut progress = search::Progress::default();
             let mut last_diff: Option<String> = None;
             let mut prev_raw_error: Option<String> = None;
             let mut report = CandidateReport {
@@ -1215,18 +1659,35 @@ fn run_worker_wave(
                 let tier = if fast { "FAST" } else { "DEEP" };
                 println!("  [{agent_str}] attempt {attempt}/{max_repairs} tier={tier}");
                 report.attempts = attempt;
+                if let Err(e)=worker_cfg.execution.timeout(worker_cfg.http_timeout_s) {
+                    report.oracle_summary=e;
+                    break;
+                }
                 if let Err(e) = sandbox.reset_hard() {
                     report.oracle_summary = e;
                     break;
                 }
-                if let Some(ref ops) = tdd_ops {
-                    let _ = sandbox.apply_ops(ops);
-                }
 
-                let snapshots = read_snapshots(sandbox.dir(), &plan.target_files);
+                let snapshots = match read_snapshots(sandbox.dir(), &plan.target_files) {
+                    Ok(x)=>x,
+                    Err(e)=>{report.oracle_summary=e;break;}
+                };
                 let peer_notes = scratchpad.render_for_worker(worker_id, 900);
 
-                let resolved = edit_mode.for_targets(&snapshots, max_tokens_patch);
+                let mut resolved = edit_mode.for_targets(&snapshots, max_tokens_patch);
+                let reason = last_error.as_deref().map(search::failure).unwrap_or("initial");
+                let strategy = if adaptive && last_error.is_some() {
+                    if edit_mode==EditMode::Auto {resolved=search::retry_mode(resolved,snapshots.len(),reason);}
+                    search::hypothesis(reason,worker_id+attempt-1)
+                } else { initial };
+                // Reserve less for tiny edits. A format retry can use the full allowance.
+                let max_tokens_patch = if adaptive && resolved==EditMode::WholeFile && reason!="format" && worker_thinking==Some(false) {
+                    max_tokens_patch.min(384 + snapshots.iter().map(|(_,body)|body.len()/2).sum::<usize>())
+                } else {max_tokens_patch};
+                worker_cfg.execution.event("attempt",J::from_pairs([
+                    ("agent",agent_str.as_str().into()),("attempt",attempt.into()),("tier",tier.into()),
+                    ("reason",reason.into()),("strategy",strategy.into()),("edit",format!("{resolved:?}").into()),
+                ]));
                 let patch = || impl_client.generate_patch(
                     &task_s,
                     &plan,
@@ -1237,7 +1698,7 @@ fn run_worker_wave(
                     if peer_notes.is_empty() { None } else { Some(&peer_notes) },
                     last_diff.as_deref(),
                     last_error.as_deref(),
-                    &strategy,
+                    strategy,
                     temp,
                     max_tokens_patch,
                     worker_thinking,
@@ -1253,14 +1714,14 @@ fn run_worker_wave(
                         if peer_notes.is_empty() { None } else { Some(&peer_notes) },
                         last_diff.as_deref(),
                         last_error.as_deref(),
-                        &strategy,
+                        strategy,
                         temp,
                         max_tokens_patch,
                         worker_thinking,
                     ),
                     EditMode::Region => {
                         let (target_path, base_body) = &snapshots[0];
-                        match region::extract_region(target_path, base_body, 0, 120, 20) {
+                        match region::task_region(target_path,base_body,&task_s,last_error.as_deref(),max_tokens_patch) {
                             Ok(reg) => impl_client.generate_region_edit(
                                 base_body,
                                 &reg,
@@ -1272,7 +1733,7 @@ fn run_worker_wave(
                                 if peer_notes.is_empty() { None } else { Some(&peer_notes) },
                                 last_diff.as_deref(),
                                 last_error.as_deref(),
-                                &strategy,
+                                strategy,
                                 temp,
                                 max_tokens_patch,
                                 worker_thinking,
@@ -1312,9 +1773,8 @@ fn run_worker_wave(
                                     &format!("attempt={attempt} ops={}", ops.len()),
                                 );
                                 // F5: Capture diff strictly from touched paths BEFORE or AFTER oracle (never sweeping build artifacts)
-                                match oracle::run_oracle(sandbox.dir(), &oracle_s, oracle_timeout_s) {
-                                    Ok(ores) => {
-                                        let diff = sandbox.diff_paths(&touched).unwrap_or_default();
+                                match verification::candidate(&worker_cfg, &sandbox, &repo, &base_commit, &oracle_s, &touched, tdd_ops.as_deref()) {
+                                    Ok((diff, ores)) => {
                                         report.passed_oracle = ores.passed;
                                         report.oracle_kind = ores.oracle_kind.clone();
                                         report.test_count = ores.test_count;
@@ -1340,6 +1800,11 @@ fn run_worker_wave(
                                             &ores.summary,
                                         );
 
+                                        worker_cfg.execution.event("attempt_result",J::from_pairs([
+                                            ("agent",agent_str.as_str().into()),("attempt",attempt.into()),
+                                            ("changed_lines",report.diff_lines_changed().into()),("passed",ores.passed.into()),
+                                            ("errors",ores.error_count.into()),("diagnostic",ores.summary.chars().take(500).collect::<String>().into()),
+                                        ]));
                                         if ores.passed {
                                             passing_counter.fetch_add(1, Ordering::Relaxed);
                                             scratchpad.post(
@@ -1371,6 +1836,18 @@ fn run_worker_wave(
                                         );
 
                                         if attempt < max_repairs {
+                                            if adaptive {
+                                                let diagnostic=router.compress_diagnostic(&ores.raw_output);
+                                                if !progress.record(&diff,&diagnostic,ores.error_count) && !fast {
+                                                    report.pruned_reason=Some("repeated diff and diagnostic".into());
+                                                    break;
+                                                }
+                                                if let Some((best,why))=progress.backtrack() {
+                                                    last_diff=Some(best);
+                                                    last_error=Some(why);
+                                                }
+                                                continue;
+                                            }
                                             if let Some(ref prev) = prev_raw_error {
                                                 if let Ok(conv) =
                                                     judge.check_convergence(prev, &ores.summary)
@@ -1432,9 +1909,11 @@ fn run_worker_wave(
                     }
                     Err(e) => {
                         println!("  [{agent_str}] generation failed attempt {attempt}: {e}");
+                        worker_cfg.execution.event("generation_failure",J::from_pairs([("agent",agent_str.as_str().into()),("error",e.chars().take(400).collect::<String>().into())]));
                         bb.log_event(&run_s, Some(worker_id), "implementer", "gen_fail", &e);
                         bb.log_audit(&run_s, &agent_str, "generate_patch", None, "fail", &e);
                         report.oracle_summary = e.clone();
+                        if search::failure(&e)=="infrastructure" && !fast {break;}
                         last_error = Some(e);
                     }
                 }
@@ -1517,18 +1996,15 @@ fn run_post_audit_repair(
 ) -> Result<CandidateReport, String> {
     let agent_id = AgentId::role(run_id, "audit-repair");
     let agent_str = agent_id.canonical();
-    let sandbox = WorktreeSandbox::create_at_ref(repo_root, "audit-repair", &base_snap.commit_hash)?;
+    let sandbox =
+        WorktreeSandbox::create_at_ref(repo_root, "audit-repair", &base_snap.commit_hash)?;
     let _wt_lease = leases.acquire(
         format!("worktree:{}", sandbox.dir().display()),
         &agent_id,
         LeaseMode::Write,
     )?;
 
-    if let Some(ref ops) = tdd_ops {
-        let _ = sandbox.apply_ops(ops);
-    }
-
-    let snapshots = read_snapshots(sandbox.dir(), &plan.target_files);
+    let snapshots = read_snapshots(sandbox.dir(), &plan.target_files)?;
     let strategy = "Fix every adversarial audit finding and edge-case invariant while keeping all tests passing; always fail closed on missing or invalid state.";
     let temp = 0.15;
     let resolved = cfg.edit_mode.for_targets(&snapshots, cfg.max_tokens_patch);
@@ -1539,7 +2015,11 @@ fn run_post_audit_repair(
             plan,
             &snapshots,
             focused_map,
-            if repo_lessons.is_empty() { None } else { Some(repo_lessons.as_str()) },
+            if repo_lessons.is_empty() {
+                None
+            } else {
+                Some(repo_lessons.as_str())
+            },
             lsp_context.as_deref(),
             None,
             Some(&original_cand.diff),
@@ -1556,7 +2036,11 @@ fn run_post_audit_repair(
             plan,
             &snapshots,
             focused_map,
-            if repo_lessons.is_empty() { None } else { Some(repo_lessons.as_str()) },
+            if repo_lessons.is_empty() {
+                None
+            } else {
+                Some(repo_lessons.as_str())
+            },
             lsp_context.as_deref(),
             None,
             Some(&original_cand.diff),
@@ -1568,14 +2052,24 @@ fn run_post_audit_repair(
         )?,
         EditMode::Region => {
             let (target_path, base_body) = &snapshots[0];
-            match region::extract_region(target_path, base_body, 0, 120, 20) {
+            match region::task_region(
+                target_path,
+                base_body,
+                task,
+                Some(feedback),
+                cfg.max_tokens_patch,
+            ) {
                 Ok(reg) => router.deep.generate_region_edit(
                     base_body,
                     &reg,
                     task,
                     plan,
                     focused_map,
-                    if repo_lessons.is_empty() { None } else { Some(repo_lessons.as_str()) },
+                    if repo_lessons.is_empty() {
+                        None
+                    } else {
+                        Some(repo_lessons.as_str())
+                    },
                     lsp_context.as_deref(),
                     None,
                     Some(&original_cand.diff),
@@ -1607,8 +2101,15 @@ fn run_post_audit_repair(
     );
 
     let touched = sandbox.apply_ops(&ops)?;
-    let ores = oracle::run_oracle(sandbox.dir(), oracle_cmd, cfg.oracle_timeout_s)?;
-    let diff = sandbox.diff_paths(&touched)?;
+    let (diff, ores) = verification::candidate(
+        cfg,
+        &sandbox,
+        repo_root,
+        &base_snap.commit_hash,
+        oracle_cmd,
+        &touched,
+        tdd_ops.as_deref(),
+    )?;
     sandbox.cleanup();
 
     bb.log_audit(
@@ -1621,7 +2122,10 @@ fn run_post_audit_repair(
     );
 
     if !ores.passed {
-        return Err(format!("repaired candidate failed oracle: {}", ores.summary));
+        return Err(format!(
+            "repaired candidate failed oracle: {}",
+            ores.summary
+        ));
     }
     if diff.trim().is_empty() {
         return Err("repaired candidate produced empty diff".to_string());
@@ -1648,14 +2152,18 @@ fn run_post_audit_repair(
     })
 }
 
-fn read_snapshots(root: &Path, rel_files: &[String]) -> Vec<(String, String)> {
+fn read_snapshots(root: &Path, rel_files: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for rel in rel_files {
         let full = root.join(rel);
-        let body = fs::read_to_string(&full).unwrap_or_else(|_| String::new());
+        let body = match fs::read_to_string(&full) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("cannot read target {rel}: {e}")),
+        };
         out.push((rel.clone(), body));
     }
-    out
+    Ok(out)
 }
 
 fn resolve_under(repo_root: &Path, path: &Path) -> PathBuf {
@@ -1680,21 +2188,16 @@ fn git_rev_parse_head(dir: &Path) -> Result<String, String> {
 
 fn git_commit_staging(dir: &Path, msg: &str) -> Result<(), String> {
     // F11: Exclude `.mlx-swarm` when staging milestone commits
-    let _ = Command::new("git")
-        .args(["add", "-A", "--", ".", ":!.mlx-swarm"])
+    if !Command::new("git")
+        .args(["add", "-A", "--", ".", ":!.mlx-swar[m]/**"])
         .current_dir(dir)
-        .output();
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Err("failed staging milestone".into());
+    }
     let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=mlx-swarm",
-            "-c",
-            "user.email=swarm@local",
-            "commit",
-            "--allow-empty",
-            "-m",
-            msg,
-        ])
+        .args(["commit", "-m", msg])
         .current_dir(dir)
         .output()
         .map_err(|e| format!("git commit staging failed: {e}"))?;
@@ -1736,6 +2239,7 @@ fn gather_lsp_context(
     graph: &RepoGraph,
     target_files: &[String],
     explicit_bin: Option<&str>,
+    task: &str,
 ) -> Option<String> {
     let first_rel = target_files.first()?;
     let idx = graph.files.get(first_rel)?;
@@ -1745,9 +2249,29 @@ fn gather_lsp_context(
     lsp.open_file(&abs, idx.language.lsp_id()).ok()?;
 
     let mut notes = Vec::new();
-    for sym in idx.symbols.iter().take(6) {
+    let source = fs::read_to_string(&abs).ok()?;
+    let lines = source.lines().collect::<Vec<_>>();
+    for sym in crate::intelligence::rank_symbols(&idx.symbols, task)
+        .into_iter()
+        .take(4)
+    {
         let line0 = sym.line.saturating_sub(1) as u32;
-        if let Ok(Some(hover)) = lsp.hover(&abs, line0, 4) {
+        let Some(name) = crate::intelligence::symbol_name(sym) else {
+            continue;
+        };
+        let line = lines.get(line0 as usize)?;
+        let Some((prefix, _)) = line.split_once(name) else {
+            continue;
+        };
+        let col = prefix.encode_utf16().count() as u32;
+        if let Ok(refs) = lsp.references(&abs, line0, col) {
+            for (path, row) in refs.into_iter().take(4) {
+                if let Ok(rel) = path.strip_prefix(repo_root) {
+                    notes.push(format!("{name} referenced at {}:{row}", rel.display()));
+                }
+            }
+        }
+        if let Ok(Some(hover)) = lsp.hover(&abs, line0, col) {
             let compact = hover.lines().take(3).collect::<Vec<_>>().join(" | ");
             notes.push(format!("{first_rel}:L{} -> {compact}", sym.line));
         }
@@ -1756,6 +2280,6 @@ fn gather_lsp_context(
     if notes.is_empty() {
         None
     } else {
-        Some(notes.join("\n"))
+        Some(notes.join("\n").chars().take(1600).collect())
     }
 }

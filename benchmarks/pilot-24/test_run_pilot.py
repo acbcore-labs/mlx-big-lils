@@ -30,3 +30,64 @@ class PilotFailures(unittest.TestCase):
         self.assertEqual(summarize(*args, self.ok, False, ["extra"], 0)[0], "pin_violation")
         self.assertEqual(summarize(*args, self.ok, True, [], 124)[0], "timeout")
         self.assertNotEqual(summarize(*args, self.ok, False, [], 1)[0], "solved")
+
+
+class ScorecardTests(unittest.TestCase):
+    def test_duplicate_mixed_or_incomplete_results_cannot_be_pooled(self):
+        from run_pilot import write_scorecard
+        row = dict(arm="single", task_id="x", experiment="original")
+        for other in [row, dict(row, experiment="rerun", task_id="y"), dict(row, arm="other", task_id="y")]:
+            with self.assertRaises(ValueError):
+                write_scorecard([row, other], None, {}, None)
+
+    def test_environment_does_not_inherit_task_or_model_overrides(self):
+        from unittest.mock import patch
+        from run_pilot import enriched_env
+        with patch.dict("os.environ", {"SWARM_FILE": "leak", "MLX_MODEL": "other", "SWARM_DEEP": "1"}):
+            env = enriched_env()
+            self.assertNotIn("SWARM_FILE", env)
+            self.assertNotIn("MLX_MODEL", env)
+            self.assertNotIn("SWARM_DEEP", env)
+            self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+
+class FrozenEvaluation(unittest.TestCase):
+    def test_blind_suite_omits_file_hints_and_detects_drift(self):
+        import json
+        import pathlib
+        import sys
+        import tempfile
+        from run_pilot import BASE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            suite = root / "private"
+            task = suite / "tasks" / "repo_01"
+            base = task / "buggy"
+            base.mkdir(parents=True)
+            (base / "module.py").write_text("value = 0\n")
+            (base / "test_visible.py").write_text("import module\nassert module.value == 1\n")
+            (task / "test_hidden.py").write_text("import module\nassert module.value == 1\n")
+            meta = dict(task_id="repo_01", language="python", category="repo", holdout=True,
+                        target_files=["module.py"], prompt="Correct value",
+                        visible_oracle="python3 test_visible.py", hidden_oracle="python3 test_hidden.py")
+            (suite / "manifest.json").write_text(json.dumps([meta]))
+            fake = root / "fake"
+            fake.write_text("""#!/usr/bin/env python3
+import sys,pathlib
+root = pathlib.Path(sys.argv[sys.argv.index("--repo")+1])
+assert "--file" not in sys.argv and "--offline" in sys.argv
+assert not (root / "test_hidden.py").exists()
+(root / "module.py").write_text("value = 1\\n")
+""")
+            fake.chmod(0o700)
+            common = [sys.executable, str(BASE / "run_pilot.py"), "--suite", str(suite),
+                      "--out-dir", str(root / "results"), "--swarm-bin", str(fake)]
+            lock = str(root / "lock.json")
+            subprocess.run(common + ["--freeze", lock], check=True, capture_output=True)
+            cmd = common + ["--blind-lock", lock, "--arm", "probe:--apply"]
+            subprocess.run(cmd, check=True, capture_output=True)
+            row = json.loads((root / "results/pilot_runs.jsonl").read_text())
+            self.assertTrue(row["verified_solve"])
+            (base / "module.py").write_text("value = 3\n")
+            failed = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("changed since freeze", failed.stderr)

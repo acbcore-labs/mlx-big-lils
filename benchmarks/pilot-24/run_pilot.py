@@ -18,6 +18,10 @@ Usage examples on Mac:
 """
 
 import argparse
+import hashlib
+import math
+import uuid
+import platform
 import json
 import os
 import pathlib
@@ -37,6 +41,10 @@ STRATIFIED_6 = ["py_01", "py_07", "cpp_02", "cpp_07", "rs_01", "rs_07"]
 
 def enriched_env() -> dict[str, str]:
     env = os.environ.copy()
+    for key in list(env):
+        if key.startswith(("SWARM_", "JEV_", "MLX_")):
+            env.pop(key)
+    env["HF_HUB_OFFLINE"] = "1"
     env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
     return env
 
@@ -68,10 +76,8 @@ def read_server_metadata() -> dict:
 
 
 def init_git_repo(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> None:
-    shutil.copytree(src_dir, dst_dir)
+    shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns(".git", ".mlx-swarm", "__pycache__"))
     subprocess.run(["git", "init", "-q"], cwd=dst_dir, check=True)
-    subprocess.run(["git", "config", "user.email", "pilot@mlx-swarm.local"], cwd=dst_dir, check=True)
-    subprocess.run(["git", "config", "user.name", "Pilot Runner"], cwd=dst_dir, check=True)
     subprocess.run(["git", "add", "."], cwd=dst_dir, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "buggy baseline"], cwd=dst_dir, check=True)
 
@@ -119,10 +125,10 @@ def summarize(stdout, stderr, visible, hidden, timed_out, out_of_scope, rc):
     return "swarm_fail", compact(stderr or stdout)
 
 
-def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path) -> dict:
+def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path, suite: pathlib.Path = BASE, discover: bool = False) -> dict:
     tid = meta["task_id"]
     lang = meta["language"]
-    tdir = BASE / "tasks" / tid
+    tdir = suite / "tasks" / tid
     ext = {"python": "py", "cpp": "cpp", "rust": "rs"}[lang]
     hidden_src = tdir / f"test_hidden.{ext}"
     env = enriched_env()
@@ -142,9 +148,13 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             "--oracle",
             meta["visible_oracle"],
         ]
-        for f in meta["target_files"]:
+        for f in ([] if discover else meta["target_files"]):
             cmd.extend(["--file", f])
         cmd.extend(extra_flags)
+        # Keep timeouts and disposable worktrees inside the task's temporary area.
+        env["TMPDIR"] = str(pathlib.Path(tmp).resolve())
+        cmd.append("--offline")
+        swap_start = read_swap_used_gb()
 
         t0 = time.monotonic()
         try:
@@ -180,7 +190,27 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)
 
         stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
+        if stage == "solved" and not diff_names:
+            stage, error = "no_edit", "no applied diff"
+        reports = list((repo / ".mlx-swarm/reports").glob("*.json"))
+        report = json.loads(reports[0].read_text()) if len(reports) == 1 else {}
+        if report:
+            log_path.with_suffix(".json").write_text(json.dumps(report, indent=2))
+        if report and report.get("applied") != bool(diff_names) and stage == "solved":
+            stage, error = "inconsistent_report", "CLI report does not confirm apply"
+        events = report.get("events", [])
+        selected = {f for e in events if e["event"] == "targets" for f in e["files"]}
+        attempts = [e for e in events if e["event"] == "attempt"]
+        swap_end = read_swap_used_gb()
         return {
+            "located_all": set(meta["target_files"]).issubset(selected) if discover and report else None,
+            "attempts": len(attempts) if report else None,
+            "first_attempt_solve": stage == "solved" and len(attempts) == 1 and not any(
+                e["event"] == "post_audit_repair" for e in events) if report else None,
+            "completion_tokens": report.get("completion_tokens"),
+            "peak_host_used_mb": report.get("peak_host_used_mb"),
+            "swap_delta_gb": round(swap_end - swap_start, 3) if None not in (swap_start, swap_end) else None,
+            "false_accept": bool(diff_names and rc == 0 and (vis.returncode or hid.returncode or out_of_scope)),
             "failure_stage": stage,
             "last_error": error,
             "arm": arm_name,
@@ -201,8 +231,14 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
 
 
 def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, swap_gb: float | None) -> None:
+    keys = {(r["arm"], r["task_id"]) for r in rows}
+    if not rows or len(keys) != len(rows) or len({r.get("experiment") for r in rows}) != 1:
+        raise ValueError("empty, duplicate or mixed experiment")
     arms = sorted({r["arm"] for r in rows})
-    lines = ["# mlx-swarm Pilot-24 A/B Scorecard\n"]
+    if len(keys) != len(arms) * len({r["task_id"] for r in rows}):
+        raise ValueError("arms evaluated on different task sets")
+    lines = ["# mlx-swarm A/B Scorecard\n"]
+    lines.append(f'- Experiment `{rows[0].get("experiment")}` · {len(keys)//len(arms)} tasks per arm · see experiment.json for provenance')
     if server_meta:
         lines.append(
             f"- **Server profile**: `{server_meta.get('profile', 'unknown')}` "
@@ -212,8 +248,8 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         lines.append(f"- **Swap used at run start**: {swap_gb:.2f} GB")
     lines.extend([
         "",
-        "| Arm | Tasks | Visible Pass | Hidden Pass | Verified Solve | Fixes/Min | Median (s) | Unpinned Applies |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Arm | Tasks | Visible Pass | Hidden Pass | Verified Solve | Fixes/Min | Median (s) | P95 (s) | False accepts | Unpinned Applies |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for arm in arms:
         ar = [r for r in rows if r["arm"] == arm]
@@ -224,16 +260,31 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         unp_n = sum(1 for r in ar if r["unpinned_apply"])
         tot_min = max(sum(r["elapsed_s"] for r in ar) / 60.0, 1e-6)
         med_s = statistics.median(r["elapsed_s"] for r in ar) if ar else 0.0
+        p95 = sorted(r["elapsed_s"] for r in ar)[math.ceil(.95*n)-1]
+        unsafe = sum(r["false_accept"] for r in ar)
         lines.append(
-            f"| `{arm}` | {n} | {vis_n}/{n} | {hid_n}/{n} | **{sol_n}/{n}** | {sol_n / tot_min:.2f} | {med_s:.1f} | {unp_n} |"
+            f"| `{arm}` | {n} | {vis_n}/{n} | {hid_n}/{n} | **{sol_n}/{n}** | {sol_n / tot_min:.2f} | {med_s:.1f} | {p95:.1f} | {unsafe} | {unp_n} |"
         )
+    lines += ["", "## Efficiency and localization", ""]
+    for arm in arms:
+        ar = [r for r in rows if r["arm"] == arm]
+        solves = sum(r["verified_solve"] for r in ar)
+        first = sum(bool(r.get("first_attempt_solve")) for r in ar)
+        locations = [r["located_all"] for r in ar if r.get("located_all") is not None]
+        tokens = [r["completion_tokens"] for r in ar if r.get("completion_tokens") is not None]
+        cost = f"{sum(tokens)/solves:.1f}" if len(tokens)==len(ar) and solves else "unknown"
+        lines.append(f"- `{arm}` · {cost} completion tokens per solve · {first}/{len(tokens)} reported first-attempt solves · {sum(locations)}/{len(locations)} reported all-target hits without hints")
     out_md.write_text("\n".join(lines) + "\n")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--swarm-bin", default=str(REPO_ROOT / "mlx-swarm/target/release/mlx-swarm"))
-    ap.add_argument("--arm", action="append", required=True, help="name:flags")
+    ap.add_argument("--suite", type=pathlib.Path, default=BASE, help="Frozen task directory with manifest.json")
+    ap.add_argument("--discover", action="store_true", help="Do not supply target paths to the agent")
+    ap.add_argument("--freeze", type=pathlib.Path, help="Create a suite fingerprint and exit")
+    ap.add_argument("--blind-lock", type=pathlib.Path, help="Require frozen external suite, no hints or task selection")
+    ap.add_argument("--arm", action="append", default=[], help="name:flags")
     ap.add_argument("--slice", type=int, choices=[6, 18, 24], default=18, help="6=stratified fast slice, 18=dev, 24=all")
     ap.add_argument("--tasks", default="", help="comma-separated task IDs override (e.g. py_01,cpp_02,rs_01)")
     ap.add_argument("--include-holdout", action="store_true")
@@ -254,7 +305,19 @@ def main() -> None:
             f"deep={server_meta.get('deep_model')} fast={server_meta.get('fast_model')}"
         )
 
-    manifest = json.loads((BASE / "manifest.json").read_text())
+    suite = args.suite.resolve()
+    manifest = json.loads((suite / "manifest.json").read_text())
+    ids = [m["task_id"] for m in manifest]
+    if len(set(ids)) != len(ids) or not all(re.fullmatch(r"[A-Za-z0-9_-]+", x) for x in ids):
+        ap.error("duplicate or invalid task id")
+    if args.blind_lock or args.freeze:
+        if suite == BASE or args.tasks or args.slice != 18 or (args.freeze and args.blind_lock):
+            ap.error("use an external complete suite without task or slice overrides")
+        args.discover = args.include_holdout = True
+        if not all(m.get("holdout") for m in manifest):
+            ap.error("blind tasks must be marked holdout")
+    if not args.arm and not args.freeze:
+        ap.error("specify --arm or --freeze")
     if args.tasks:
         wanted = {t.strip() for t in args.tasks.split(",") if t.strip()}
         manifest = [m for m in manifest if m["task_id"] in wanted]
@@ -263,20 +326,67 @@ def main() -> None:
     elif args.slice == 18 and not args.include_holdout:
         manifest = [m for m in manifest if not m["holdout"]]
 
+    if not manifest or (args.tasks and len(manifest) != len(wanted)) or args.timeout < 1:
+        ap.error("unknown or empty task selection, or invalid timeout")
+    if len({spec.partition(":")[0] for spec in args.arm}) != len(args.arm):
+        ap.error("arm names must be unique")
+    experiment = uuid.uuid4().hex
     out_dir = pathlib.Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if (out_dir / "pilot_runs.jsonl").exists() or (out_dir / "experiment.json").exists():
+        out_dir /= experiment
     jsonl_path = out_dir / "pilot_runs.jsonl"
 
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=REPO_ROOT).decode().strip()
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    inputs = {"manifest.json": digest(suite / "manifest.json")}
+    for m in manifest:
+        task_dir = suite / "tasks" / m["task_id"]
+        if not (task_dir / "buggy").is_dir() or not list(task_dir.glob("test_hidden.*")):
+            ap.error(f"incomplete task {m['task_id']}")
+        for path in sorted(task_dir.rglob("*")):
+            if path.is_symlink():
+                ap.error(f"symlink in frozen suite {path}")
+            if path.is_file() and "__pycache__" not in path.parts:
+                inputs[str(path.relative_to(suite))] = digest(path)
+    if args.freeze:
+        with args.freeze.open("x") as f:
+            json.dump(inputs, f, indent=2, sort_keys=True)
+        return
+    if args.blind_lock and json.loads(args.blind_lock.read_text()) != inputs:
+        ap.error("evaluation suite changed since freeze")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    configs = {}
+    for spec in args.arm:
+        flags = shlex.split(spec.partition(":")[2])
+        if not spec.partition(":")[1] or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*",spec.partition(":")[0]):
+            ap.error("expected name:flags")
+        if set(flags).intersection({"--file","--task","--repo","--oracle","--jev","--env-file"}):
+            ap.error("arm cannot override task, oracle, scope or offline settings")
+        if "--config" in flags:
+            path = pathlib.Path(flags[flags.index("--config")+1])
+            configs[str(path)] = digest(path)
+    source = {p.name: digest(p) for p in sorted((REPO_ROOT / "mlx-swarm/src").glob("*.rs"))}
+    provenance = dict(experiment=experiment, revision=git("rev-parse", "HEAD"),
+                      status=git("status", "--short"), binary_sha256=digest(pathlib.Path(args.swarm_bin)),
+                      runner_sha256=digest(pathlib.Path(__file__)), inputs=inputs, tasks=manifest,
+                      suite=suite.name, discover=args.discover, locked=bool(args.blind_lock),
+                      configs=configs, source=source, platform=platform.platform(),
+                      arms=args.arm, timeout=args.timeout, servers=server_meta, swap_gb=swap_gb)
+    with (out_dir / "experiment.json").open("x") as f:
+        json.dump(provenance, f, indent=2)
     rows = []
     for spec in args.arm:
         arm_name, flag_str = spec.split(":", 1)
-        if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", arm_name):
-            ap.error("invalid arm name")
         flags = shlex.split(flag_str)
         print(f"\n=== Arm: {arm_name} ({flag_str}) [{len(manifest)} tasks] ===")
         for meta in manifest:
             log_path = out_dir / "logs" / arm_name / f"{meta['task_id']}.log"
-            res = run_task(args.swarm_bin, arm_name, flags, meta, args.timeout, log_path)
+            res = run_task(args.swarm_bin, arm_name, flags, meta, args.timeout, log_path, suite, args.discover)
+            res["experiment"] = experiment
             res["server_profile"] = server_meta.get("profile", "unknown")
             res["deep_model"] = server_meta.get("deep_model", "unknown")
             rows.append(res)
@@ -285,6 +395,8 @@ def main() -> None:
             status = "SOLVED" if res["verified_solve"] else ("TIMEOUT" if res["timed_out"] else "FAIL")
             print(f"  [{status:7s}] {meta['task_id']} ({res['elapsed_s']}s) {res['failure_stage']}")
 
+    if any(digest(suite / p) != value for p,value in inputs.items()) or digest(pathlib.Path(args.swarm_bin)) != provenance["binary_sha256"]:
+        ap.error("suite or binary changed during run, no scorecard issued")
     write_scorecard(rows, out_dir / "SCORECARD.md", server_meta, swap_gb)
     print(f"\nWrote scorecard to {out_dir / 'SCORECARD.md'}")
 

@@ -4,13 +4,16 @@
 use crate::cartographer::Language;
 use crate::json::{self, JsonValue};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 pub struct HeadlessLsp {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    incoming: Receiver<Result<JsonValue, String>>,
+
     next_id: u64,
 }
 
@@ -39,12 +42,21 @@ impl HeadlessLsp {
             .map_err(|e| format!("failed spawning LSP `{bin}`: {e}"))?;
 
         let stdin = child.stdin.take().ok_or("failed taking LSP stdin")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("failed taking LSP stdout")?);
+        let mut stdout = BufReader::new(child.stdout.take().ok_or("failed taking LSP stdout")?);
 
+        let (tx, incoming) = mpsc::sync_channel(16);
+        std::thread::spawn(move || loop {
+            let item = Self::read_json(&mut stdout);
+            let done = item.is_err();
+            if tx.send(item).is_err() || done {
+                break;
+            }
+        });
         let mut lsp = Self {
             child,
             stdin,
-            stdout,
+            incoming,
+
             next_id: 1,
         };
 
@@ -82,7 +94,12 @@ impl HeadlessLsp {
         self.notify("textDocument/didOpen", params)
     }
 
-    pub fn hover(&mut self, abs_path: &Path, line: u32, col: u32) -> Result<Option<String>, String> {
+    pub fn hover(
+        &mut self,
+        abs_path: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<Option<String>, String> {
         let canonical = abs_path
             .canonicalize()
             .unwrap_or_else(|_| abs_path.to_path_buf());
@@ -119,6 +136,40 @@ impl HeadlessLsp {
         Ok(None)
     }
 
+    pub fn references(
+        &mut self,
+        path: &Path,
+        line: u32,
+        col: u32,
+    ) -> Result<Vec<(PathBuf, u64)>, String> {
+        let uri = format!("file://{}", path.display());
+        let resp = self.request(
+            "textDocument/references",
+            JsonValue::from_pairs([
+                ("textDocument", JsonValue::from_pairs([("uri", uri.into())])),
+                (
+                    "position",
+                    JsonValue::from_pairs([("line", line.into()), ("character", col.into())]),
+                ),
+                (
+                    "context",
+                    JsonValue::from_pairs([("includeDeclaration", false.into())]),
+                ),
+            ]),
+        )?;
+        Ok(resp
+            .get("result")
+            .and_then(|r| r.as_array())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| {
+                let file = r.get("uri")?.as_str()?.strip_prefix("file://")?;
+                let line = r.get("range")?.get("start")?.get("line")?.as_u64()?;
+                Some((PathBuf::from(file), line.saturating_add(1)))
+            })
+            .collect())
+    }
+
     pub fn shutdown(mut self) {
         let _ = self.request("shutdown", JsonValue::Null);
         let _ = self.notify("exit", JsonValue::Null);
@@ -136,6 +187,7 @@ impl HeadlessLsp {
     }
 
     fn request(&mut self, method: &str, params: JsonValue) -> Result<JsonValue, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let id = self.next_id;
         self.next_id += 1;
         let msg = JsonValue::from_pairs([
@@ -148,12 +200,20 @@ impl HeadlessLsp {
 
         // Read until matching response ID (ignoring server notifications)
         for _ in 0..256 {
-            let incoming = self.read_json()?;
+            let incoming = self
+                .incoming
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| format!("LSP timeout or closed channel on {method}"))??;
+            if incoming.get("method").is_some() {
+                continue;
+            }
             if incoming.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 return Ok(incoming);
             }
         }
-        Err(format!("LSP request `{method}` timed out waiting for id={id}"))
+        Err(format!(
+            "LSP request `{method}` timed out waiting for id={id}"
+        ))
     }
 
     fn send_json(&mut self, val: &JsonValue) -> Result<(), String> {
@@ -168,12 +228,11 @@ impl HeadlessLsp {
         Ok(())
     }
 
-    fn read_json(&mut self) -> Result<JsonValue, String> {
+    fn read_json(stdout: &mut BufReader<ChildStdout>) -> Result<JsonValue, String> {
         let mut content_length: usize = 0;
         loop {
             let mut line = String::new();
-            let n = self
-                .stdout
+            let n = stdout
                 .read_line(&mut line)
                 .map_err(|e| format!("LSP header read failed: {e}"))?;
             if n == 0 {
@@ -190,8 +249,11 @@ impl HeadlessLsp {
             }
         }
 
+        if content_length > 16 * 1024 * 1024 {
+            return Err("LSP message too large".into());
+        }
         let mut buf = vec![0u8; content_length];
-        self.stdout
+        stdout
             .read_exact(&mut buf)
             .map_err(|e| format!("LSP body read failed: {e}"))?;
         let text = String::from_utf8_lossy(&buf);

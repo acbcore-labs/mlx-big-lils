@@ -1,0 +1,72 @@
+# Local coding on a shared 16 GB Mac
+
+## Start with a reviewable patch
+
+Use a trusted Git repository with a configured Git identity and a test command that works in a fresh worktree. Worktrees isolate edits. They do **not** sandbox code execution. Oracles, generated programs and generated tests run as the local user.
+
+Start one cached model with `make serve-solo-9b` or `make serve-solo-12b`. In another terminal run the following from the project root.
+
+```sh
+make build
+./mlx-swarm/target/release/mlx-swarm run \
+  --config config/adaptive.example.json --offline \
+  --repo /path/to/repo --file src/parser.rs \
+  --task 'Fix parse_record when the final record has no newline' \
+  --oracle 'cargo test --offline' \
+  --challenge 'cargo test --offline --release'
+```
+
+The example points both tiers to the same server, avoids model switching and keeps automatic application off. Inspect the summary and the pinned patch. A saved patch can be rejected. Only a successful exit confirms approval. Add `--apply` to apply an approved edit after the base tree is checked under the repository lock.
+
+## Scheduling and evidence
+
+| Strategy | Work policy |
+|---|---|
+| `legacy` | Existing default. An implicit worker count on a one-file task starts one worker, then fans out on failure. |
+| `single` | One Deep worker, including repairs. No fast server probe. |
+| `fixed` | Request the configured worker count. Quorum can stop later attempts. |
+| `adaptive` | Try one branch at a time, up to `--workers`. Stop on an oracle pass or unavailable infrastructure. The remaining verification gates still apply. |
+
+For CLI runs the three new strategies use local judging by default. `--jev` opts into configured routing. The existing offline environment settings still win. `--offline` disables Jev. Use local MLX URLs and offline build tools to avoid other network calls.
+
+- `--budget-tokens` reserves MLX **completion** tokens under one lock across roles, tiers and milestones. Unused reservations are refunded when the server reports usage. Unknown usage and failed calls retain their reservation. Cached and input tokens are reported separately.
+- `--budget-seconds` limits scheduling and caps HTTP and test timeouts in whole seconds. Local Git, LSP and cleanup work can extend elapsed time. The controller checks the budget again before accepting a patch.
+- `--memory-mb` samples system-wide usage in MiB at scheduling boundaries. macOS uses anonymous, wired and compressed resident pages. Linux uses total minus available memory. Within 1 GiB of the limit new waves run serially. At the limit the controller stops scheduling. There is no hard allocation cap or continuous peak measurement.
+- Zero disables each limit. Config fields are `budget_tokens`, `budget_seconds` and `memory_mb`. Per-request ceilings are `max_tokens_plan`, `max_tokens_patch` and `max_tokens_audit`.
+
+The local JSON report at `.mlx-swarm/reports/<id>.json` includes settings, phase timings, inference usage, selected paths, branch hypotheses, diagnostics, verification, audit and application status. Diagnostic text may include source code. An interrupted process may have no report.
+
+## Context, edits and learning
+
+The index in `.mlx-swarm/index-v1.jsonl` reuses symbol, import and first call-site facts for unchanged file contents. Each scan still reads source to detect changes. Adaptive workers see candidate callers, related tests, definitions and the baseline failure within the map budget. On context or compiler failures the next branch reranks evidence. `--lsp` adds references and hover results for relevant symbols in the first target file. Name matching is approximate, especially with overloads and aliases.
+
+When the planner supplies no targets, adaptive mode can select an unambiguous path or definition. Explicit files constrain edits across every stage. Region edits use a matching declaration, a diagnostic location or a bounded lexical window. The splicer checks the original region and preserves surrounding bytes. Large multi-file edits still use the patch protocol.
+
+Adaptive repairs distinguish output format, context, compilation and behavior failures. They retain a prior diff with its matching diagnostic, prefer behavioral progress to a compile error and stop repeated failed edits. Additional branches start from the original snapshot. The final winner must pass the original oracle on a fresh replay.
+
+Applied solves can create a local lesson with base tree, verification command fingerprint, affected files and content fingerprints. Retrieval drops stale evidence while preserving user notes. Old unversioned lessons remain readable. Fingerprints support change detection, not authentication.
+
+## Independent checks and multi-step tasks
+
+- `--challenge '<command>'` or JSON `challenge_cmd` runs an additional trusted property, differential or integration check in a separate clean worktree. Failed challenges block acceptance. Only user-supplied commands run as checks.
+- `--tdd` requires a new discoverable test file and an attributable assertion failure on the base. The original suite runs independently. The generated regression must then pass with the proposed edit in a fresh worktree. Test files remain temporary. Use a discovery-based oracle such as `python3 -m unittest discover`. Generation errors, ignored tests on the base, file collisions and inconclusive failures block the run.
+- `--deep` orders milestones by `depends_on`, carries results forward and checkpoints verified patches in detached staging. Adaptive mode can replan a failed stage once from the previous checkpoint. The final combined diff is replayed against the original snapshot and checked against the original file scope. The challenge runs at integration.
+- To supply stage-specific checks, add e.g. `"milestone_oracles": {"M1": "cargo test --offline parser", "M2": "cargo test --offline consumers"}` to the config. The plan must include these IDs. Each specified check runs at its stage and again on the combined diff alongside the full oracle. Otherwise the full oracle is required at every stage. Acceptance criteria from the model are text for planning and review.
+
+## Evaluation
+
+`make pilot-compare` runs a six-task development comparison on a running local server. It matches time and output limits, disables the planner and auditor, and supplies target paths. Use `--slice 24` with the runner for a complete Pilot-24 run. Every experiment gets its own directory when the destination is already populated. Keep `experiment.json`, `pilot_runs.jsonl`, the scorecard and local logs together. The runner always disables Jev.
+
+Treat Pilot-24 as exposed. For independent evaluation keep a separate trusted suite outside the checkout with the same manifest and per-task layout. Each `tasks/<id>/buggy/` should be a clean source snapshot with visible tests and no solution history. Keep `test_hidden.py`, `test_hidden.cpp` or `test_hidden.rs` beside that directory. Mark each row `holdout: true`. Use issue descriptions without answer hints. Have an independent maintainer verify buggy and reference behavior before freezing.
+
+```sh
+python3 benchmarks/pilot-24/run_pilot.py --suite "$SUITE" --freeze "$LOCK"
+python3 benchmarks/pilot-24/run_pilot.py --suite "$SUITE" --blind-lock "$LOCK" \
+  --out-dir "$RESULTS" --timeout 310 \
+  --arm 'single:--strategy single --budget-seconds 300 --budget-tokens 6000 --apply' \
+  --arm 'adaptive:--strategy adaptive --budget-seconds 300 --budget-tokens 6000 --apply'
+```
+
+The lock covers file contents and manifest. Locked runs withhold target flags and copy hidden tests only after the agent exits. This is evaluation hygiene, not a filesystem access barrier. Keep the lock and results outside the suite. Retire tasks from blind evaluation after inspection or tuning. Do not merge targeted reruns into full-run results.
+
+Keep legacy scheduling until a matched fresh evaluation beats the strongest single-worker baseline on verified solves or efficiency without increasing false accepts or unpinned applications. Check per-language results, timeouts, tail latency, token use, swap growth and repeated trials before deciding.

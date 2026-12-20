@@ -3,7 +3,7 @@ SWARM_DIR := mlx-swarm
 SWARM_BIN := $(SWARM_DIR)/target/release/mlx-swarm
 VENV_PY := mlx-2b-bench/.venv/bin/python
 
-.PHONY: help build test clippy fmt doctor serve-today serve-2b serve-wifi-9b serve-wifi-12b bench-offline clean
+.PHONY: help build test clippy fmt doctor serve-today serve-2b serve-solo-9b serve-solo-12b pilot-compare serve-wifi-9b serve-wifi-12b bench-offline clean
 
 help:
 	@echo "mlx-big-lils — Local Apple Silicon MLX Coding Swarm"
@@ -15,6 +15,9 @@ help:
 	@echo "  make doctor          Run zero-download hardware, toolchain & cache check"
 	@echo "  make serve-today     Start 2-tier cached servers (gemma-4-e2b :8080 + Qwen3.5-2B :8081)"
 	@echo "  make serve-2b        Start ultra-light single-tier Qwen3.5-2B on :8080"
+	@echo "  make serve-solo-9b   Start only Qwen3.5-9B (:8080)"
+	@echo "  make serve-solo-12b  Start only Gemma 4 12B (:8080)"
+	@echo "  make pilot-compare   Compare three offline strategies on six development tasks"
 	@echo "  make serve-wifi-9b   Start Qwen3.5-9B (:8080) + Qwen3.5-2B (:8081) [after WiFi pull]"
 	@echo "  make serve-wifi-12b  Start Gemma 4 12B (:8080) + Qwen3.5-2B (:8081) [after WiFi pull]"
 	@echo "  make bench-offline   Run Rust + C++23 compile-verified benchmark on cached models"
@@ -28,6 +31,7 @@ build:
 
 test:
 	cd $(SWARM_DIR) && cargo test --offline
+	python3 -m unittest discover -s benchmarks/pilot-24
 
 clippy:
 	cd $(SWARM_DIR) && cargo clippy --all-targets --offline -- -D warnings
@@ -55,6 +59,19 @@ serve-today:
 
 serve-2b:
 	@./scripts/start_servers.sh single-2b
+
+serve-solo-9b:
+	@./scripts/start_servers.sh solo-9b
+
+serve-solo-12b:
+	@./scripts/start_servers.sh solo-12b
+
+PILOT_FLAGS := --apply --offline --no-auditor --no-planner --no-auto-tier --workers 2 --max-repairs 2 --budget-seconds 90 --budget-tokens 2048
+pilot-compare: build
+	python3 benchmarks/pilot-24/run_pilot.py --slice 6 --timeout 100 \
+	  --arm "single:--strategy single $(PILOT_FLAGS)" \
+	  --arm "fixed:--strategy fixed $(PILOT_FLAGS)" \
+	  --arm "adaptive:--strategy adaptive $(PILOT_FLAGS)"
 
 serve-wifi-9b:
 	@./scripts/start_servers.sh wifi-9b

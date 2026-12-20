@@ -4,12 +4,9 @@ use mlx_swarm::blackboard::{Blackboard, RunSummaryRecord};
 use mlx_swarm::cartographer::RepoGraph;
 use mlx_swarm::config::{self, SwarmConfig};
 use mlx_swarm::decision::{
-    validate_or_fallback_winner, CandidateReport, DecisionEngine, DeterministicJudge,
-    MergeDecision,
+    validate_or_fallback_winner, CandidateReport, DecisionEngine, DeterministicJudge, MergeDecision,
 };
-use mlx_swarm::finalize::{
-    self, AuditOutcome, AuditVerdict, OracleKind, ProposedPatch,
-};
+use mlx_swarm::finalize::{self, AuditOutcome, AuditVerdict, OracleKind, ProposedPatch};
 use mlx_swarm::json::{self, JsonValue};
 use mlx_swarm::oracle;
 use mlx_swarm::patch::{self, PatchOp};
@@ -35,8 +32,6 @@ fn make_temp_git_repo(name: &str) -> PathBuf {
     fs::create_dir_all(&dir).unwrap();
 
     run_git(&dir, &["init"]);
-    run_git(&dir, &["config", "user.email", "test@mlx-swarm.local"]);
-    run_git(&dir, &["config", "user.name", "MLX Swarm Test"]);
     dir
 }
 
@@ -119,7 +114,11 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
         .unwrap();
         let touched = sb.apply_ops(&good_ops).unwrap();
         let pass_res = oracle::run_oracle(sb.dir(), oracle_cmd, 30).unwrap();
-        assert!(pass_res.passed, "expected pass, got: {}", pass_res.raw_output);
+        assert!(
+            pass_res.passed,
+            "expected pass, got: {}",
+            pass_res.raw_output
+        );
         let diff = sb.diff_paths(&touched).unwrap();
         CandidateReport {
             id: 0,
@@ -222,7 +221,10 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
         .output()
         .unwrap();
     let wt_str = String::from_utf8_lossy(&wt_out.stdout);
-    let wt_count = wt_str.lines().filter(|l| l.starts_with("worktree ")).count();
+    let wt_count = wt_str
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
     assert_eq!(wt_count, 1, "leaked worktrees:\n{wt_str}");
 
     let _ = fs::remove_dir_all(&repo);
@@ -297,16 +299,25 @@ fn auditor_error_and_veto_block_apply_and_solved_stats() {
     .unwrap();
     let stats = bb.model_stats().unwrap();
     assert!(stats.contains("test-model"));
-    assert!(stats.contains("0.0"), "expected 0.0% solved in stats:\n{stats}");
+    assert!(
+        stats.contains("0.0"),
+        "expected 0.0% solved in stats:\n{stats}"
+    );
     let _ = fs::remove_dir_all(&repo);
 }
 
 #[test]
 fn dotenv_never_exfiltrates_key_to_repo_url() {
     // F8: Non-allowlisted host is rejected by default
-    assert!(config::is_allowed_jev_host("https://api.typesafe.ai/v1/systemone"));
-    assert!(config::is_allowed_jev_host("https://openrouter.ai/api/v1/chat"));
-    assert!(!config::is_allowed_jev_host("https://evil.example.com/steal"));
+    assert!(config::is_allowed_jev_host(
+        "https://api.typesafe.ai/v1/systemone"
+    ));
+    assert!(config::is_allowed_jev_host(
+        "https://openrouter.ai/api/v1/chat"
+    ));
+    assert!(!config::is_allowed_jev_host(
+        "https://evil.example.com/steal"
+    ));
 
     let mut cfg = SwarmConfig {
         jev_api_key: Some("secret-dummy".to_string()),
@@ -319,7 +330,9 @@ fn dotenv_never_exfiltrates_key_to_repo_url() {
     assert!(cfg.validate_jev_host().is_ok());
 
     // Verify parse_dotenv handles quotes and export prefixes cleanly
-    let parsed = config::parse_dotenv("export JEV_API_KEY=\"k1\"\nJEV_API_URL='https://api.typesafe.ai/v1/systemone'\n");
+    let parsed = config::parse_dotenv(
+        "export JEV_API_KEY=\"k1\"\nJEV_API_URL='https://api.typesafe.ai/v1/systemone'\n",
+    );
     assert_eq!(parsed.get("JEV_API_KEY").map(|s| s.as_str()), Some("k1"));
     assert_eq!(
         parsed.get("JEV_API_URL").map(|s| s.as_str()),
@@ -332,13 +345,11 @@ fn oracle_drains_large_output_and_kills_process_group_on_timeout() {
     let dir = std::env::temp_dir();
 
     // F4a: >64KB stdout must NOT deadlock (400KB test)
-    let big = oracle::run_oracle(
-        &dir,
-        "python3 -c 'print(\"x\" * 400000)'",
-        10,
-    )
-    .unwrap();
-    assert!(big.passed, "expected 400KB output to pass without pipe deadlock");
+    let big = oracle::run_oracle(&dir, "python3 -c 'print(\"x\" * 400000)'", 10).unwrap();
+    assert!(
+        big.passed,
+        "expected 400KB output to pass without pipe deadlock"
+    );
     assert_eq!(big.exit_code, 0);
 
     // F4b: Child spawning background sleeper must be killed within timeout bound via process group
@@ -369,11 +380,9 @@ fn missing_oracle_refuses_to_run_and_test_failure_preserved() {
         "all:\n\t@true\ntest:\n\t@exit 1\n",
     )
     .unwrap();
-    let (cmd, kind) = oracle::detect_default_oracle(
-        &empty_dir,
-        Some(mlx_swarm::cartographer::Language::Cpp),
-    )
-    .unwrap();
+    let (cmd, kind) =
+        oracle::detect_default_oracle(&empty_dir, Some(mlx_swarm::cartographer::Language::Cpp))
+            .unwrap();
     assert_eq!(cmd, "make test");
     assert_eq!(kind, OracleKind::TestsPassed);
     let res = oracle::run_oracle(&empty_dir, &cmd, 10).unwrap();
@@ -396,11 +405,18 @@ fn diff_excludes_build_byproducts_and_dirty_snapshot_verified() {
 
     let sb = WorktreeSandbox::create_at_ref(&repo, "f5-wt", &snap.commit_hash).unwrap();
     let wt_content = sb.read_file("app.py").unwrap();
-    assert!(wt_content.contains("return x + 2"), "worktree should see dirty working tree");
+    assert!(
+        wt_content.contains("return x + 2"),
+        "worktree should see dirty working tree"
+    );
 
     // Simulate a build byproduct (`__pycache__/app.cpython.pyc`) created by oracle
     fs::create_dir_all(sb.dir().join("__pycache__")).unwrap();
-    fs::write(sb.dir().join("__pycache__/app.cpython.pyc"), [0u8, 1, 2, 3, 255]).unwrap();
+    fs::write(
+        sb.dir().join("__pycache__/app.cpython.pyc"),
+        [0u8, 1, 2, 3, 255],
+    )
+    .unwrap();
 
     // Edit app.py
     let ops = vec![PatchOp::SearchReplace {
@@ -534,12 +550,15 @@ fn mechanical_pins_and_region_splice_behave_deterministically() {
     let src = "line1\nline2\nline3\nline4\n";
     let reg = region::extract_region("f.py", src, 1, 3, 1).unwrap();
     assert_eq!(reg.editable_text, "line2\nline3");
-    let extracted = region::extract_single_code_block("```python\nline2_fixed\nline3\n```").unwrap();
+    let extracted =
+        region::extract_single_code_block("```python\nline2_fixed\nline3\n```").unwrap();
     let spliced = region::splice_region(src, &reg, &extracted).unwrap();
     assert_eq!(spliced, "line1\nline2_fixed\nline3\nline4\n");
 }
 
-fn try_start_mock_mlx_server(patch_calls: Arc<AtomicUsize>) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
+fn try_start_mock_mlx_server(
+    patch_calls: Arc<AtomicUsize>,
+) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -560,6 +579,7 @@ fn try_start_mock_mlx_server(patch_calls: Arc<AtomicUsize>) -> Option<(String, A
                 Ok((mut stream, _)) => {
                     let calls = Arc::clone(&patch_calls);
                     thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let mut buf = Vec::new();
                         let mut chunk = [0u8; 4096];
@@ -640,7 +660,15 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
         .and_then(|t| t.as_f64())
         .unwrap_or(0.2);
 
-    let content = if sys.contains("principal systems architect") {
+    let content = if sys.contains("principal systems architect") && sys.contains("milestones") {
+        r#"{"milestones":[{"id":"B","depends_on":["A"],"goal":"Step B","target_files":["b.py"],"acceptance_criteria":"b returns 2"},{"id":"A","goal":"Step A","target_files":["a.py"],"acceptance_criteria":"a returns 1"}]}"#.to_string()
+    } else if sys.contains("red-team test engineer") {
+        "<<<NEW_FILE: test_regression.py\nimport unittest, a\nclass Regression(unittest.TestCase):\n    def test_value(self): self.assertEqual(a.value(), 1)\n>>>END_FILE".into()
+    } else if sys.contains("=== FILE: a.py") {
+        "```python\ndef value(): return 1\n```".into()
+    } else if sys.contains("=== FILE: b.py") {
+        "```python\ndef value(): return 2\n```".into()
+    } else if sys.contains("principal systems architect") {
         "<|channel>thought\nFix off-by-one in sum_to_n.\n<channel|>\
          {\"target_files\":[\"main.cpp\"],\"invariants\":[\"sum_to_n(5) == 15\"],\"test_strategy\":\"compile and run main.cpp\",\"complexity\":\"low\"}"
             .to_string()
@@ -691,7 +719,9 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
 
 #[test]
 fn end_to_end_cpp_swarm_repair_prune_audit_apply() {
-    let Some((base_url, stop, server_handle)) = try_start_mock_mlx_server(Arc::new(AtomicUsize::new(0))) else {
+    let Some((base_url, stop, server_handle)) =
+        try_start_mock_mlx_server(Arc::new(AtomicUsize::new(0)))
+    else {
         return;
     };
 
@@ -747,7 +777,8 @@ fn end_to_end_cpp_swarm_repair_prune_audit_apply() {
 fn single_worker_repairs_fast_compiler_error_on_deep() {
     let fast_calls = Arc::new(AtomicUsize::new(0));
     let deep_calls = Arc::new(AtomicUsize::new(0));
-    let Some((fast_url, fast_stop, fast_server)) = try_start_mock_mlx_server(fast_calls.clone()) else {
+    let Some((fast_url, fast_stop, fast_server)) = try_start_mock_mlx_server(fast_calls.clone())
+    else {
         return;
     };
     let (deep_url, deep_stop, deep_server) = try_start_mock_mlx_server(deep_calls.clone()).unwrap();
@@ -800,7 +831,10 @@ fn direct_patch_ops_reject_symlinks_and_traversal_before_writing() {
         ];
         assert!(patch::apply_patches_atomic(&worktree, &ops).is_err());
         assert!(!worktree.join("inside").exists());
-        assert_eq!(fs::read_to_string(root.join("outside")).unwrap(), "original");
+        assert_eq!(
+            fs::read_to_string(root.join("outside")).unwrap(),
+            "original"
+        );
     }
     let _ = fs::remove_dir_all(root);
 }
@@ -870,6 +904,7 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
                     let ac = Arc::clone(&audit_calls_srv);
                     let rs = Arc::clone(&repair_seen_srv);
                     thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let mut buf = Vec::new();
                         let mut chunk = [0u8; 4096];
@@ -880,7 +915,8 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
                             }
                             buf.extend_from_slice(&chunk[..n]);
                             if expected_total.is_none() {
-                                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
                                     let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
                                     let mut cl = 0usize;
                                     for line in hdrs.lines() {
@@ -903,7 +939,8 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
                         let resp_body = if req_str.starts_with("GET /v1/models") {
                             r#"{"object":"list","data":[{"id":"mock-deep"}]}"#.to_string()
                         } else if let Some(body_idx) = req_str.find("\r\n\r\n") {
-                            let parsed = json::parse(&req_str[body_idx + 4..]).unwrap_or(JsonValue::Null);
+                            let parsed =
+                                json::parse(&req_str[body_idx + 4..]).unwrap_or(JsonValue::Null);
                             let sys = parsed
                                 .get("messages")
                                 .and_then(|m| m.get_index(0))
@@ -921,7 +958,8 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
                                 if n == 0 {
                                     r#"{"approved":false,"risk_level":"high","findings":["Handle negative inputs explicitly by returning 0"]}"#.to_string()
                                 } else {
-                                    r#"{"approved":true,"risk_level":"low","findings":[]}"#.to_string()
+                                    r#"{"approved":true,"risk_level":"low","findings":[]}"#
+                                        .to_string()
                                 }
                             } else if user.contains("ADVERSARIAL AUDITOR VETO") {
                                 rs.store(true, Ordering::Relaxed);
@@ -936,7 +974,10 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
                                         ("finish_reason", JsonValue::from("stop")),
                                         (
                                             "message",
-                                            JsonValue::from_pairs([("content", JsonValue::from(content))]),
+                                            JsonValue::from_pairs([(
+                                                "content",
+                                                JsonValue::from(content),
+                                            )]),
                                         ),
                                     ])]),
                                 ),
@@ -992,18 +1033,267 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
         ..SwarmConfig::default()
     };
 
-    let outcome = swarm::execute_swarm(&cfg, "Fix sum_to_n including negative inputs", &["main.cpp".into()])
-        .expect("swarm execution should succeed");
+    let outcome = swarm::execute_swarm(
+        &cfg,
+        "Fix sum_to_n including negative inputs",
+        &["main.cpp".into()],
+    )
+    .expect("swarm execution should succeed");
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 
-    assert!(repair_seen.load(Ordering::Relaxed), "expected Stage 5.5 repair prompt to receive auditor veto");
-    assert_eq!(audit_calls.load(Ordering::Relaxed), 2, "expected initial audit + re-audit after repair");
+    assert!(
+        repair_seen.load(Ordering::Relaxed),
+        "expected Stage 5.5 repair prompt to receive auditor veto"
+    );
+    assert_eq!(
+        audit_calls.load(Ordering::Relaxed),
+        2,
+        "expected initial audit + re-audit after repair"
+    );
     assert!(matches!(outcome.audit, AuditOutcome::Approved(_)));
     assert!(outcome.solved);
     assert!(outcome.applied);
     let updated = fs::read_to_string(repo.join("main.cpp")).unwrap();
     assert!(updated.contains("if (n <= 0) return 0;"));
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn content_cache_callers_and_verified_memory_expire() {
+    let repo = make_temp_git_repo("evidence");
+    fs::write(repo.join("engine.py"), "def price(x): return x + 1\n").unwrap();
+    fs::write(repo.join("test_engine.py"), "assert price(1) == 2\n").unwrap();
+    let files = vec!["engine.py".to_string()];
+    let g = RepoGraph::cached(&repo).unwrap();
+    assert_eq!(g.cache_hits, 0);
+    assert_eq!(g.locate("fix price"), Some("engine.py".into()));
+    assert!(g
+        .evidence(&repo, "price", &files, 200)
+        .contains("test_engine.py:1"));
+    assert!(g.evidence(&repo, "price", &files, 5).is_empty());
+    let warm = RepoGraph::cached(&repo).unwrap();
+    assert_eq!(warm.cache_hits, 2);
+    assert_eq!(
+        warm.evidence(&repo, "price", &files, 200),
+        g.evidence(&repo, "price", &files, 200)
+    );
+    let mem = mlx_swarm::memory::RepoMemory::open(&repo).unwrap();
+    mem.record_verified("r", &files, "price is inclusive", "tree", "pytest")
+        .unwrap();
+    mem.add_lesson("user", &[], "pinned").unwrap();
+    assert!(mem.render_relevant("price", 2, 300).contains("inclusive"));
+    fs::write(repo.join("engine.py"), "def price(x): return x - 1\n").unwrap();
+    assert_eq!(RepoGraph::cached(&repo).unwrap().cache_hits, 1);
+    assert!(!mem.render_relevant("price", 2, 300).contains("inclusive"));
+    assert!(mem.render_relevant("price", 2, 300).contains("pinned"));
+    fs::remove_file(repo.join("engine.py")).unwrap();
+    assert_eq!(RepoGraph::cached(&repo).unwrap().files.len(), 1);
+    fs::remove_dir_all(repo).unwrap();
+}
+
+fn python_run_config(name: &str, url: String) -> SwarmConfig {
+    let repo = make_temp_git_repo(name);
+    fs::write(repo.join("test_visible.py"), "import a,b,unittest\nclass Visible(unittest.TestCase):\n    def test_types(self): self.assertIsInstance(a.value()+b.value(),int)\n").unwrap();
+    for f in ["a.py", "b.py"] {
+        fs::write(repo.join(f), "def value(): return 0\n").unwrap();
+    }
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "fixture"]);
+    SwarmConfig {
+        repo_root: repo,
+        strategy: mlx_swarm::execution::Strategy::Adaptive,
+        offline_only: true,
+        enable_planner: false,
+        enable_auditor: false,
+        apply_winner: true,
+        deep_url: url.clone(),
+        fast_url: url,
+        max_repairs: 1,
+        oracle_cmd: Some("python3 -m unittest discover".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn adaptive_uses_one_worker_on_success_and_requires_red_then_green() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let mut cfg = python_run_config("red-green", url);
+    cfg.enable_tdd = true;
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert!(out.applied);
+    assert_eq!(out.candidates.len(), 1);
+    assert!(!cfg.repo_root.join("test_regression.py").exists());
+    let report = fs::read_to_string(
+        cfg.repo_root
+            .join(format!(".mlx-swarm/reports/{}.json", out.run_id)),
+    )
+    .unwrap();
+    for phase in ["regression_red", "regression_green", "final_replay"] {
+        assert!(report.contains(phase));
+    }
+    assert_eq!(
+        json::parse(&report)
+            .unwrap()
+            .get("completion_tokens")
+            .unwrap()
+            .as_u64(),
+        Some(90)
+    );
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn independent_challenge_can_reject_all_apparently_passing_branches() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let mut cfg = python_run_config("challenge", url);
+    cfg.challenge_cmd = Some("python3 -c 'import a; assert a.value() == 9'".into());
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(out.candidates.len(), cfg.workers);
+    assert!(!out.solved && !out.applied);
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    assert!(!cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists());
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn deep_sorts_dependencies_checks_combined_patch_and_enforces_scope() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let mut cfg = python_run_config("deep-order", url);
+    cfg.deep_decompose = true;
+    cfg.challenge_cmd = Some("python3 -c 'import a,b; assert a.value()+b.value()==3'".into());
+    let scope = ["a.py".to_owned(), "b.py".to_owned()];
+    let blocked = swarm::execute_swarm(&cfg, "steps", &scope[..1]);
+    assert!(blocked.unwrap_err().contains("exceeds user scope"));
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    cfg.limits.tokens = 90;
+    assert!(swarm::execute_swarm(&cfg, "steps", &scope).is_err());
+    cfg.limits.tokens = 0;
+    cfg.milestone_oracles.insert(
+        "A".into(),
+        "python3 -c 'import a,b; assert a.value()==1 and b.value()==0'".into(),
+    );
+    // A initially passes, but B violates A's contract. The cumulative replay must catch it.
+    assert!(swarm::execute_swarm(&cfg, "steps", &scope)
+        .unwrap_err()
+        .contains("clean replay failed"));
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    cfg.milestone_oracles.insert(
+        "A".into(),
+        "python3 -c 'import a; assert a.value()==1'".into(),
+    );
+    let out = swarm::execute_swarm(&cfg, "steps", &scope).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert!(out.applied);
+    assert_eq!(out.candidates.len(), 2);
+    assert!(out.plan.invariants[0].starts_with("A:"));
+    assert!(out.plan.invariants[1].starts_with("B:"));
+    assert_eq!(out.plan.target_files, scope);
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn strategies_respect_worker_caps_and_stop_on_missing_server() {
+    use mlx_swarm::execution::Strategy;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut cfg = python_run_config("unavailable", url);
+    for (mode, expected) in [
+        (Strategy::Single, 1),
+        (Strategy::Adaptive, 1),
+        (Strategy::Fixed, 3),
+    ] {
+        cfg.strategy = mode;
+        let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+        assert_eq!(out.candidates.len(), expected);
+        assert!(!out.solved);
+    }
+    cfg.limits.memory_mb = 1;
+    assert!(swarm::execute_swarm(&cfg, "fix", &[])
+        .unwrap_err()
+        .contains("memory"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn concurrent_worktree_registration_preserves_siblings() {
+    let repo = setup_buggy_cpp_repo("registry");
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let r = repo.clone();
+            let b = barrier.clone();
+            thread::spawn(move || {
+                b.wait();
+                let w = WorktreeSandbox::create(&r, "peer").unwrap();
+                assert!(w.dir().join("main.cpp").is_file());
+                w.cleanup();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let out = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|s| s.starts_with("worktree "))
+            .count(),
+        1
+    );
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn invalid_dependencies_and_malformed_budgets_are_rejected() {
+    use mlx_swarm::mlx::{order_milestones, Milestone};
+    let stage = |id: &str, dep: &str| Milestone {
+        id: id.into(),
+        depends_on: vec![dep.into()],
+        goal: String::new(),
+        target_files: vec![],
+        acceptance_criteria: String::new(),
+    };
+    assert!(order_milestones(vec![stage("A", "B"), stage("B", "A")]).is_err());
+    assert!(order_milestones(vec![stage("A", "B")]).is_err());
+    assert!(order_milestones(vec![stage("A", "B"), stage("A", "C")]).is_err());
+    let repo = make_temp_git_repo("budget-config");
+    let file = repo.join("config.json");
+    for text in [
+        r#"{"budget_tokens":-1}"#,
+        r#"{"memory_mb":0.5}"#,
+        r#"{"strategy":"oops"}"#,
+    ] {
+        fs::write(&file, text).unwrap();
+        assert!(SwarmConfig::load(Some(&file)).is_err());
+    }
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn exited_shell_does_not_leave_a_reader_waiting_forever() {
+    let dir = make_temp_git_repo("pipe");
+    let result = oracle::run_oracle(&dir, "sleep 6 & exit 0", 1).unwrap();
+    assert_eq!(result.exit_code, 124);
+    assert!(result.duration_ms < 4000);
+    fs::remove_dir_all(dir).unwrap();
 }

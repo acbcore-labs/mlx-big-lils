@@ -34,7 +34,7 @@ User Task + Target Repo
        ├─ Stage 1: Architect Planner (Deep tier) -> strict JSON contract (target_files, invariants)
        │           Optional Headless LSP type hover enrichment (--lsp)
        │
-       ├─ Stage 2: Optional Red-Team TDD (--tdd) -> pre-patches failing tests into worker sandboxes
+       ├─ Stage 2: Optional Red-Team TDD (--tdd) -> separate red and green test worktrees
        │
        ├─ Stage 3: Parallel Git Worktree Workers (Wave 1 -> Wave 2 escalation ladder)
        │     ├─ Worker 0 (T=0.15): Fast tier (:8081) attempt 1 -> escalates to Deep (:8080) on repair
@@ -63,6 +63,8 @@ User Task + Target Repo
 
 ---
 
+See [adaptive execution](ADAPTIVE.md) for the alternative scheduling policies, budgets, verified memory, checkpoint recovery and clean final replay shared across modes.
+
 ## 3. Fail-Closed Trust Boundary (`finalize.rs`)
 
 No model output is ever trusted directly. A patch must traverse three Rust types before `--apply` can touch your working tree:
@@ -70,8 +72,8 @@ No model output is ever trusted directly. A patch must traverse three Rust types
 1. **`ProposedPatch`**: Raw diff + touched paths + oracle output produced inside a worker worktree.
 2. **`VerifiedPatch`**: Constructed **only** by `finalize::verify_mechanical_pins`, which enforces **4 Mechanical Pins**:
    - **Pin 1 (`real_oracle`)**: `oracle_passed == true`, `oracle_kind != Unchecked`, and diff is non-empty. Passing `--oracle true` or running on a repo with no detectable build/test system fails closed immediately.
-   - **Pin 2 (`scope`)**: When `--file` is specified (and `--tdd` is off), every modified path must be inside the requested file set.
-   - **Pin 3 (`protected_path`)**: Blocks modifications to sensitive or infrastructure paths (`.env`, `.env.*`, `.git/`, `.mlx-swarm/`, SSH keys, credentials).
+   - **Pin 2 (`scope`)**: When `--file` is specified, every modified path must be inside the requested file set.
+   - **Pin 3 (`protected_path`)**: Blocks modifications to sensitive or infrastructure paths (`.env`, `.env.*`, `.git/`, `.mlx-swarm/`, `.github/`, `.cargo/config*`).
    - **Pin 4 (`test_preservation`)**: Compares `tests_after` against `tests_before` (from Stage 0.5 baseline oracle) and rejects patches that silently delete tests to make the suite pass.
 3. **`ApprovedPatch`**: Constructed **only** by `finalize::approve_patch(verified, audit)`:
    - `AuditOutcome::Approved(_)` -> **Allowed** (unless Jev returned `MergeDecision::Reject`).

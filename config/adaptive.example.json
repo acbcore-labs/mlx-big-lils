@@ -1,0 +1,16 @@
+{
+  "strategy": "adaptive",
+  "deep_url": "127.0.0.1:8080",
+  "fast_url": "127.0.0.1:8080",
+  "deep_model": "default_model",
+  "workers": 3,
+  "max_repairs": 2,
+  "max_tokens_patch": 1536,
+  "budget_seconds": 300,
+  "budget_tokens": 6000,
+  "memory_mb": 15000,
+  "repo_map_chars": 6000,
+  "enable_planner": true,
+  "enable_auditor": true,
+  "worker_thinking": false
+}

@@ -192,7 +192,16 @@ pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<
         match child.try_wait() {
             Ok(Some(st)) => {
                 exit_status = Some(st);
-                break false;
+                // An exited shell may leave descendants holding both pipe ends.
+                // Deadline still applies until the readers have observed EOF.
+                while !out_handle.is_finished() || !err_handle.is_finished() {
+                    if t0.elapsed()>=timeout {
+                        unsafe { let _ = kill(-pgid,SIGKILL); }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                break t0.elapsed()>=timeout;
             }
             Ok(None) => {
                 if t0.elapsed() >= timeout {

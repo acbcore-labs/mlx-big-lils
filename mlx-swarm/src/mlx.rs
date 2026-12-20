@@ -39,6 +39,7 @@ pub struct Milestone {
     pub goal: String,
     pub target_files: Vec<String>,
     pub acceptance_criteria: String,
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,8 +47,8 @@ pub struct MlxClient {
     pub base_url: String,
     pub model: String,
     pub timeout_s: u64,
-    /// Serializes HTTP inference calls per MLX server endpoint so parallel swarm workers
-    /// never trigger concurrent Metal GPU allocations / crashes inside `mlx_lm.server`.
+    pub(crate) execution: Arc<crate::execution::Execution>,
+    /// Serialize HTTP inference calls per MLX server endpoint.
     request_lock: Arc<Mutex<()>>,
 }
 
@@ -57,6 +58,7 @@ impl MlxClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             timeout_s,
+            execution: Default::default(),
             request_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -110,13 +112,34 @@ impl MlxClient {
             );
         }
 
+        let max_tokens_reserved;
         let resp = {
             let _guard = self
                 .request_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            http::post_json(&url, &payload, None, self.timeout_s)?
+            let timeout = self.execution.timeout(self.timeout_s)?;
+            max_tokens_reserved = self.execution.reserve(max_tokens)?;
+            payload.insert("max_tokens", max_tokens_reserved.into());
+            let result = http::post_json(&url, &payload, None, timeout);
+            let usage = result.as_ref().ok().and_then(|v| v.get("usage"));
+            self.execution.event(
+                "inference",
+                JsonValue::from_pairs([
+                    ("model", self.model.as_str().into()),
+                    ("reserved", max_tokens_reserved.into()),
+                    ("temperature", temperature.into()),
+                    ("system_id", crate::intelligence::fingerprint(system).into()),
+                    ("user_id", crate::intelligence::fingerprint(user).into()),
+                    ("ok", result.is_ok().into()),
+                    ("usage", usage.cloned().unwrap_or(JsonValue::Null)),
+                    ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
+                ]),
+            );
+            self.execution.settle(max_tokens_reserved, usage)?;
+            result?
         };
+        let max_tokens = max_tokens_reserved;
         let choice0 = resp
             .get("choices")
             .and_then(|c| c.get_index(0))
@@ -206,6 +229,7 @@ impl MlxClient {
         let sys = "You are a principal systems architect breaking a complex task into 2 to 4 sequential, independently verifiable milestones (each milestone must leave the repo compiling and passing tests).\n\
                    Output ONLY a single valid JSON object with exact key \"milestones\" containing an array of objects, each with:\n\
                    - \"id\": short label like \"M1\", \"M2\"\n\
+                   - \"depends_on\": array of milestone IDs required before this one\n\
                    - \"goal\": concrete engineering sub-task\n\
                    - \"target_files\": array of relative file paths for this milestone\n\
                    - \"acceptance_criteria\": concise check that proves this milestone succeeded\n\
@@ -213,10 +237,7 @@ impl MlxClient {
 
         let mut user = format!("Overall task:\n{task}\n");
         if !explicit_files.is_empty() {
-            user.push_str(&format!(
-                "\nFocus files: {}\n",
-                explicit_files.join(", ")
-            ));
+            user.push_str(&format!("\nFocus files: {}\n", explicit_files.join(", ")));
         }
         if let Some(lessons) = repo_lessons {
             if !lessons.trim().is_empty() {
@@ -234,8 +255,11 @@ impl MlxClient {
             .and_then(|v| v.as_array())
             .ok_or_else(|| "Meso decomposer JSON missing `milestones` array".to_string())?;
 
+        if arr.len() > 4 {
+            return Err("too many milestones".into());
+        }
         let mut out = Vec::new();
-        for (i, item) in arr.iter().enumerate().take(4) {
+        for (i, item) in arr.iter().enumerate() {
             let id = item
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -268,7 +292,17 @@ impl MlxClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Oracle passes with zero regressions")
                 .to_string();
+            let depends_on = match item.get("depends_on") {
+                Some(v) => v
+                    .as_array()
+                    .ok_or("invalid milestone dependencies")?
+                    .iter()
+                    .map(|x| x.as_str().map(String::from).ok_or("invalid dependency ID"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            };
             out.push(Milestone {
+                depends_on,
                 id,
                 goal,
                 target_files,
@@ -278,7 +312,7 @@ impl MlxClient {
         if out.is_empty() {
             return Err("Meso decomposer returned zero valid milestones".to_string());
         }
-        Ok(out)
+        order_milestones(out)
     }
 
     /// Role 1: Architect Planner — produces a strict JSON contract before any code is edited.
@@ -369,10 +403,8 @@ impl MlxClient {
         file_snapshots: &[(String, String)],
         max_tokens: usize,
     ) -> Result<Vec<PatchOp>, String> {
-        let sys = "You are a red-team test engineer. Write minimal, sharp unit/edge-case tests that verify the task requirements and invariants.\n\
-                   Output ONLY surgical patch blocks using:\n\
-                   <<<FILE: relative/path\n<<<SEARCH\n<exact existing lines>\n===\n<replacement lines>\n>>>REPLACE\n\
-                   or for a new test file:\n\
+        let sys = "You are a red-team test engineer. Write boundary and invariant regression tests in NEW discoverable test files only. Include concrete assertions that fail on the old implementation. Do not modify existing files.\n\
+                   Output ONLY new test files using:\n\
                    <<<NEW_FILE: relative/path\n<file contents>\n>>>END_FILE\n\
                    Never output explanations outside patch blocks.";
 
@@ -493,9 +525,11 @@ impl MlxClient {
         let (target_rel_path, base_content) = file_snapshots.first().ok_or("no target files")?;
         let multi = file_snapshots.len() > 1;
         let (role_header, closing) = if multi {
-            let labels = file_snapshots.iter()
+            let labels = file_snapshots
+                .iter()
                 .map(|(path, _)| format!("### FILE: {path}"))
-                .collect::<Vec<_>>().join("\n");
+                .collect::<Vec<_>>()
+                .join("\n");
             (
                 format!("Update the implementation AND its callers as requested. Include necessary imports, preserve tests and unrelated code. Output every complete file exactly once. Put each label on its own line followed by a fenced code block (or raw source code). No prose. Labels in order:\n{labels}"),
                 format!("\n{task}\nReturn all labeled files using `### FILE: <path>` headers. Check caller behavior for missing and boundary values."),
@@ -525,9 +559,12 @@ impl MlxClient {
             &closing,
         );
 
-        let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp =
+            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
         if comp.finish_reason == "length" {
-            return Err("truncated whole-file output: return complete files without commentary".into());
+            return Err(
+                "truncated whole-file output: return complete files without commentary".into(),
+            );
         }
         if multi {
             let ops = region::parse_whole_files(&comp.content, file_snapshots)
@@ -540,7 +577,9 @@ impl MlxClient {
             updated.push('\n');
         }
         if updated == *base_content {
-            return Err(format!("whole-file output made no changes to `{target_rel_path}`"));
+            return Err(format!(
+                "whole-file output made no changes to `{target_rel_path}`"
+            ));
         }
         let rel = patch::sanitize_rel_path(target_rel_path)?;
         Ok((
@@ -601,7 +640,11 @@ impl MlxClient {
             "\nOutput ONLY the updated editable region inside a single fenced code block.",
         );
 
-        let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp =
+            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        if comp.finish_reason == "length" {
+            return Err("truncated region".into());
+        }
         let replacement = region::extract_single_code_block(&comp.content)
             .map_err(|e| format!("parse error: {e}"))?;
         let spliced = region::splice_region(base_content, reg, &replacement)?;
@@ -673,7 +716,8 @@ Repeat the full block for every change. Use only paths from the target files.",
             &closing,
         );
 
-        let comp = self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp =
+            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
         if comp.finish_reason == "length" {
             return Err("truncated patch: use fewer unchanged context lines".into());
         }
@@ -687,9 +731,17 @@ Repeat the full block for every change. Use only paths from the target files.",
             let (_, base) = file_snapshots
                 .iter()
                 .find(|(path, _)| path.trim_start_matches("./") == op.rel_path())
-                .ok_or_else(|| format!("out-of-scope patch for {}: edit listed targets only", op.rel_path()))?;
+                .ok_or_else(|| {
+                    format!(
+                        "out-of-scope patch for {}: edit listed targets only",
+                        op.rel_path()
+                    )
+                })?;
             if matches!(op, PatchOp::NewFile { .. }) && !base.is_empty() {
-                return Err(format!("use SEARCH to edit existing file {}", op.rel_path()));
+                return Err(format!(
+                    "use SEARCH to edit existing file {}",
+                    op.rel_path()
+                ));
             }
         }
         Ok((ops, comp))
@@ -704,7 +756,7 @@ Repeat the full block for every change. Use only paths from the target files.",
         oracle_summary: &str,
         max_tokens: usize,
     ) -> Result<AuditVerdict, String> {
-        let sys = "You are a strict adversarial code auditor. Inspect the git diff against the task and invariants for bugs, race conditions, undefined behavior, regressions, or incomplete fixes.\n\
+        let sys = "You are a strict adversarial code auditor. For each veto give a concrete input, expected and actual behavior or a specific affected line and broken contract. Inspect the git diff against the task and invariants for bugs, race conditions, undefined behavior, regressions, or incomplete fixes.\n\
                    Output ONLY valid RFC 8259 JSON with exact keys:\n\
                    - \"approved\": boolean (true only if safe to merge)\n\
                    - \"risk_level\": \"low\" | \"medium\" | \"high\"\n\
@@ -812,6 +864,34 @@ fn escape_backtick_quotes_in_json(raw: &str) -> String {
     out
 }
 
+pub fn order_milestones(mut pending: Vec<Milestone>) -> Result<Vec<Milestone>, String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for m in &pending {
+        if m.id.is_empty()
+            || !m
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            || !ids.insert(&m.id)
+        {
+            return Err("invalid or duplicate milestone ID".into());
+        }
+    }
+    let mut done: Vec<Milestone> = Vec::new();
+    while !pending.is_empty() {
+        let next = pending
+            .iter()
+            .position(|m| {
+                m.depends_on
+                    .iter()
+                    .all(|id| done.iter().any(|d| d.id == *id))
+            })
+            .ok_or("unknown or cyclic milestone dependency")?;
+        done.push(pending.remove(next));
+    }
+    Ok(done)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,7 +910,10 @@ mod tests {
         assert!(json::parse_first_object(malformed_from_gemma).is_err());
         let fixed = escape_backtick_quotes_in_json(malformed_from_gemma);
         let parsed = json::parse_first_object(&fixed).expect("sanitized auditor JSON should parse");
-        assert_eq!(parsed.get("approved").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            parsed.get("approved").and_then(|v| v.as_bool()),
+            Some(false)
+        );
         assert_eq!(
             parsed.get("risk_level").and_then(|v| v.as_str()),
             Some("high")

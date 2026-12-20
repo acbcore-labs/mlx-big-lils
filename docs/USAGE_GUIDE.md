@@ -9,7 +9,7 @@ This guide breaks down every subcommand, flag, configuration layer, and workflow
 Always start your local MLX servers in Terminal 1 using `scripts/start_servers.sh` (which enforces `HF_HUB_OFFLINE=1`, bounds `--prompt-cache-size 4`, and writes `.mlx-swarm/servers.json`):
 
 ```bash
-# Max IQ (recommended default — 21/24 = 87.5% on Pilot-24, ~8.3 GB Metal)
+# Gemma 12B with a fast tier (~8.3 GB model memory)
 make serve-wifi-12b
 
 # Fast Daily Driver (17/24 = 70.8%, 9.2s median, ~7.0 GB Metal)
@@ -87,17 +87,13 @@ For tasks that naturally break into 2–4 sequential steps (e.g., data model -> 
 *(Inspect the generated `.mlx-swarm/patches/run-<id>-deep.patch` first, or add `--apply` to apply automatically if approved.)*
 
 ### Recipe E: Red-Team TDD (`--tdd`) + Headless LSP Type Grounding (`--lsp`)
-For strongly typed C++23 or Rust codebases where you want the swarm to write adversarial tests first and inspect live compiler type signatures:
+Use an oracle that discovers new tests. Generated tests run in temporary worktrees and cannot expand the allowed source files.
+
 ```bash
-./mlx-swarm/target/release/mlx-swarm run \
-  --repo /path/to/cpp-repo \
-  --file include/ring_buffer.hpp \
-  --file src/ring_buffer.cpp \
-  --task "Fix wrap-around race in RingBuffer::try_push" \
-  --oracle "cmake --build build && ctest --test-dir build --output-on-failure" \
-  --tdd \
-  --lsp \
-  --workers 3
+./mlx-swarm/target/release/mlx-swarm run --strategy adaptive --offline --tdd --lsp \
+  --repo /path/to/python-repo --file parser.py \
+  --task "Fix parse_record when the last line lacks a newline" \
+  --oracle "python3 -m unittest discover"
 ```
 
 ### Recipe F: 100% Offline / Airplane Mode
@@ -146,7 +142,9 @@ If you want even `worker-0` Attempt 1 to start on the Deep tier (`:8080`) for ma
 
 ---
 
-## 4. Exhaustive `run` Flag Reference
+## 4. Run flags
+
+See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, stage-specific checks and examples.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -156,6 +154,12 @@ If you want even `worker-0` Attempt 1 to start on the Deep tier (`:8080`) for ma
 | `--oracle <CMD>` | *(auto-detected)* | Shell command returning 0 on pass; fails closed if none detected or no-op |
 | `--edit-mode <MODE>` | `auto` | `auto` \| `whole` \| `region` \| `patch` |
 | `--thinking <on\|off>` | `off` | Control worker reasoning tokens (keep `off` for fast coding loops) |
+| `--strategy <MODE>` | `legacy` | `legacy`, `single`, `fixed` or `adaptive` |
+| `--budget-seconds <N>` | 0 | Run-wide scheduling deadline |
+| `--budget-tokens <N>` | 0 | MLX completion tokens shared by all roles |
+| `--memory-mb <N>` | 0 | Host memory admission threshold in MiB |
+| `--challenge <CMD>` | unset | Extra independent check in a fresh worktree |
+| `--jev` | unset | Enable configured Jev for non-legacy strategies |
 | `--workers <N>` | `3` *(1->3 ladder)* | Parallel git worktree workers (passing explicitly disables 1->N ladder) |
 | `--quorum <N>` | `0` *(run all)* | Early-stop remaining workers once `N` workers pass oracle |
 | `--max-repairs <N>` | `3` | Max generate-and-repair attempts per worker |
@@ -168,7 +172,7 @@ If you want even `worker-0` Attempt 1 to start on the Deep tier (`:8080`) for ma
 | `--config <FILE>` | *(none)* | Load layered JSON config (see `config/swarm.example.json`) |
 | `--env-file <FILE>` | *(tool-home `.env`)* | Explicit trusted `.env` for Jev credentials |
 | `--allow-jev-host` | `false` | Allow non-allowlisted Jev API hostnames |
-| `--tdd` | `false` | Enable Stage 2 Red-Team TDD pre-patch |
+| `--tdd` | `false` | Require generated tests to fail on base and pass on candidate |
 | `--lsp` | `false` | Enable Headless LSP type-hover context injection |
 | `--no-planner` | `false` | Skip Stage 1 Architect Planner (requires `--file`) |
 | `--no-auditor` | `false` | Skip Stage 5 Adversarial Auditor gate |
@@ -222,17 +226,17 @@ python3 benchmarks/pilot-24/run_pilot.py \
   --out-dir benchmarks/pilot-24/results/smoke-check \
   --arm auto:"--workers 1 --max-repairs 3 --no-planner --no-auditor --offline --edit-mode auto --apply"
 
-# Full 24-task evaluation including 6 unseen holdouts
+# Full 24-task evaluation including all exposed tasks
 python3 benchmarks/pilot-24/run_pilot.py \
   --slice 24 --include-holdout \
   --out-dir benchmarks/pilot-24/results/full-eval \
   --arm wifi12b:"--workers 1 --max-repairs 3 --no-planner --no-auditor --offline --edit-mode auto --apply"
 
-# Targeted re-run on specific hard tasks with Swarm4 + Auditor + Jev
+# Targeted re-run on specific hard tasks with four workers and auditor
 python3 benchmarks/pilot-24/run_pilot.py \
   --tasks rs_04,rs_05,rs_07 --timeout 300 \
   --out-dir benchmarks/pilot-24/results/hard-rust \
-  --arm swarm4_jev:"--workers 4 --quorum 1 --max-repairs 3 --no-planner --edit-mode auto --apply"
+  --arm swarm4_local:"--workers 4 --quorum 1 --max-repairs 3 --no-planner --edit-mode auto --apply"
 ```
 
 Every run writes:

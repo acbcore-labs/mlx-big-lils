@@ -10,7 +10,7 @@ All models below are stored in `config/models.json` and downloadable via `./down
 
 | Model ID | Tier | Download | Peak Metal | Speed / Warm TTFT | Pilot-24 Verified | Best Role(s) |
 |---|---|---:|---:|---:|---:|---|
-| **`mlx-community/gemma-4-12b-it-4bit`** | Deep | 6.74 GB | ~7.1 GB | ~20–28 tok/s | **21/24 (87.5%)** *(Py 8/8, C++ 8/8, Rs 5/8, Holdout 5/6)* | **Primary Max-IQ Implementer**, Architect Planner, Adversarial Auditor |
+| **`mlx-community/gemma-4-12b-it-4bit`** | Deep | 6.74 GB | ~7.1 GB | ~20–28 tok/s | **21/24 composite after targeted rerun** *(Py 8/8, C++ 8/8, Rs 5/8, Holdout 5/6)* | **Primary Max-IQ Implementer**, Architect Planner, Adversarial Auditor |
 | **`mlx-community/Qwen3.5-9B-MLX-4bit`** | Deep | 5.60 GB | ~5.8 GB | ~35–42 tok/s | **17/24 (70.8%)** *(9.2s median, 2.94 fixes/min)* | **Fast Daily-Driver Deep Tier**, low-latency multi-file edits |
 | **`mlx-community/Qwen3.5-2B-MLX-4bit`** | Fast | 1.63 GB | 1.16 GB | **112.55 tok/s** / 0.374s | Fast tier paired | **Fast Worker-0 (`T <= 0.2`)**, Macro Lesson Reflector, offline smoke test |
 | **`mlx-community/gemma-4-e2b-it-4bit`** | Fast/Reason | 3.18 GB | 2.57 GB | 78.19 tok/s / 3.056s | Light baseline | Lightweight fallback planner / multimodal edge |
@@ -127,7 +127,7 @@ python3 benchmarks/pilot-24/run_pilot.py \
   --arm new_deep:"--workers 1 --max-repairs 3 --no-planner --no-auditor --offline --edit-mode auto --apply"
 ```
 Compare `SCORECARD.md` directly against our current champions:
-- **Max IQ bar to beat**: `wifi-12b` (`gemma-4-12b-it-4bit` + `Qwen3.5-2B`) = **21/24 (87.5%)**, Holdout **5/6 (83.3%)**.
+- **Historical composite, superseded for comparisons by [full runs](../benchmarks/pilot-24/MEASUREMENTS.md)**: `wifi-12b` (`gemma-4-12b-it-4bit` + `Qwen3.5-2B`) = **21/24 composite after targeted rerun**, Holdout **5/6 (83.3%)**.
 - **Speed/Efficiency bar to beat**: `wifi-9b` (`Qwen3.5-9B` + `Qwen3.5-2B`) = **17/24 (70.8%)** at **9.2s median / 2.94 fixes/min**.
 
 ### Step 6: Test as Adversarial Auditor & Swarm4 Worker

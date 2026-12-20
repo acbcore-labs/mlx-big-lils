@@ -7,6 +7,7 @@
 
 use crate::blackboard::unix_now;
 use crate::custody::FileLock;
+use crate::intelligence::fingerprint;
 use crate::json::{self, JsonValue};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -68,7 +69,7 @@ impl SharedScratchpad {
             return String::new();
         };
         let mut out = String::new();
-        for note in guard.iter() {
+        for note in guard.iter().rev() {
             if note.worker_id == Some(for_worker) {
                 continue;
             }
@@ -87,7 +88,7 @@ impl SharedScratchpad {
             return String::new();
         };
         let mut out = String::new();
-        for note in guard.iter() {
+        for note in guard.iter().rev() {
             let line = format!("- [{}:{}] {}\n", note.agent_id, note.kind, note.text);
             if out.len() + line.len() > max_chars {
                 break;
@@ -125,6 +126,43 @@ impl RepoMemory {
     }
 
     pub fn add_lesson(&self, source: &str, tags: &[String], text: &str) -> Result<(), String> {
+        self.store(source, tags, text, None)
+    }
+
+    pub fn record_verified(
+        &self,
+        source: &str,
+        files: &[String],
+        lesson: &str,
+        base: &str,
+        cmd: &str,
+    ) -> Result<(), String> {
+        let root = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("missing repository root")?;
+        let mut hashes = JsonValue::object();
+        for file in files {
+            let path = root.join(file);
+            let body = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            hashes.insert(file, fingerprint(&body).into());
+        }
+        let evidence = JsonValue::from_pairs([
+            ("base_tree", base.into()),
+            ("oracle_id", fingerprint(cmd).into()),
+            ("files", hashes),
+        ]);
+        self.store(source, files, lesson, Some(evidence))
+    }
+
+    fn store(
+        &self,
+        source: &str,
+        tags: &[String],
+        text: &str,
+        evidence: Option<JsonValue>,
+    ) -> Result<(), String> {
         let cleaned = text.trim();
         if cleaned.is_empty() {
             return Ok(());
@@ -142,7 +180,7 @@ impl RepoMemory {
             return Ok(());
         }
 
-        let obj = JsonValue::from_pairs([
+        let mut obj = JsonValue::from_pairs([
             ("created_at", JsonValue::from(unix_now())),
             ("source", JsonValue::from(source)),
             (
@@ -152,6 +190,9 @@ impl RepoMemory {
             ("text", JsonValue::from(cleaned)),
         ]);
 
+        if let Some(e) = evidence {
+            obj.insert("evidence", e);
+        }
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -169,6 +210,29 @@ impl RepoMemory {
         let mut out = Vec::new();
         for line in raw.lines() {
             if let Ok(v) = json::parse(line) {
+                if let Some(e) = v.get("evidence") {
+                    let Some(files) = e.get("files").and_then(JsonValue::as_object) else {
+                        continue;
+                    };
+                    let Some(root) = self.path.parent().and_then(Path::parent) else {
+                        continue;
+                    };
+                    if files.is_empty()
+                        || !files.iter().all(|(path, hash)| {
+                            if crate::patch::sanitize_rel_path(path).as_deref() != Ok(path.as_str())
+                            {
+                                return false;
+                            }
+                            let full = root.join(path);
+                            full.canonicalize().is_ok_and(|p| {
+                                p.starts_with(root.canonicalize().unwrap_or_default())
+                            }) && fs::read_to_string(full)
+                                .is_ok_and(|s| Some(fingerprint(&s).as_str()) == hash.as_str())
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let text = v
                     .get("text")
                     .and_then(|x| x.as_str())
@@ -239,7 +303,11 @@ impl RepoMemory {
         });
 
         let mut out = String::new();
-        for (_, l) in scored.into_iter().take(max_lessons) {
+        for (_, l) in scored
+            .into_iter()
+            .filter(|(score, _)| *score > 1)
+            .take(max_lessons)
+        {
             let line = format!("- [{}] {}\n", l.source, l.text);
             if out.len() + line.len() > max_chars {
                 break;

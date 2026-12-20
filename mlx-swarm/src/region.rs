@@ -38,6 +38,9 @@ impl EditMode {
     /// Keep room for labels and edits within the configured completion budget.
     pub fn for_targets(self, snapshots: &[(String, String)], max_tokens: usize) -> Self {
         if let [(_, body)] = snapshots {
+            if self == Self::Auto && body.len() > max_tokens.saturating_mul(3) {
+                return Self::Region;
+            }
             return self.resolve(body.lines().count(), true);
         }
         let lines: usize = snapshots.iter().map(|(_, body)| body.lines().count()).sum();
@@ -231,21 +234,30 @@ pub fn splice_region(
         return Err("editable region bounds out of range".to_string());
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    for l in &lines[..region.start_line] {
-        out.push((*l).to_string());
+    if lines[region.start_line..region.end_line].join("\n") != region.editable_text {
+        return Err("editable region no longer matches the source".into());
     }
-    for l in replacement.lines() {
-        out.push(l.to_string());
+    let start: usize = base_content
+        .split_inclusive('\n')
+        .take(region.start_line)
+        .map(str::len)
+        .sum();
+    let end: usize = base_content
+        .split_inclusive('\n')
+        .take(region.end_line)
+        .map(str::len)
+        .sum();
+    let sep = if base_content[start..end].contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut joined = base_content[..start].to_owned();
+    joined.push_str(&replacement.lines().collect::<Vec<_>>().join(sep));
+    if region.end_line < lines.len() || had_trailing_nl {
+        joined.push_str(sep);
     }
-    for l in &lines[region.end_line..] {
-        out.push((*l).to_string());
-    }
-
-    let mut joined = out.join("\n");
-    if had_trailing_nl {
-        joined.push('\n');
-    }
+    joined.push_str(&base_content[end..]);
     if joined == base_content {
         return Err("replacement made no changes to the file".to_string());
     }
@@ -320,5 +332,121 @@ mod tests {
         ] {
             assert!(parse_whole_files(&invalid, &files).is_err(), "{invalid}");
         }
+    }
+}
+
+/// Prefer a named declaration. When a whole function won't fit, center the
+/// editable window on the diagnostic or most distinctive task identifier.
+pub fn task_region(
+    path: &str,
+    body: &str,
+    task: &str,
+    diagnostic: Option<&str>,
+    max_tokens: usize,
+) -> Result<EditableRegion, String> {
+    use crate::cartographer::{extract_structure, Language};
+    use crate::intelligence::{rank_symbols, symbol_name};
+    let lines: Vec<_> = body.lines().collect();
+    let limit = (max_tokens / 12).clamp(8, 120);
+    let diag = diagnostic.unwrap_or_default();
+    let reported = diag.lines().find_map(|l| {
+        let suffix = l.split_once(&format!("{path}:"))?.1;
+        let n = suffix
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<usize>()
+            .ok()?;
+        (n > 0 && n <= lines.len()).then(|| n - 1)
+    });
+    let tokens: Vec<_> = task
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let lang = Language::from_path(std::path::Path::new(path));
+    let mut anchor = reported;
+    if let Some(lang) = lang {
+        let (symbols, _) = extract_structure(body, lang);
+        let named = rank_symbols(&symbols, task)
+            .into_iter()
+            .find(|s| symbol_name(s).is_some_and(|n| tokens.contains(&n)));
+        if let Some(sym) = named {
+            let start = sym.line - 1;
+            let end = if lang == Language::Python {
+                let indent = lines[start].len() - lines[start].trim_start().len();
+                (start + 1..lines.len())
+                    .find(|&i| {
+                        !lines[i].trim().is_empty()
+                            && lines[i].len() - lines[i].trim_start().len() <= indent
+                    })
+                    .unwrap_or(lines.len())
+            } else {
+                let mut depth = 0i64;
+                let mut opened = false;
+                let mut end = lines.len() + 1;
+                for (i, l) in lines.iter().enumerate().skip(start).take(limit) {
+                    let code = l.split("//").next().unwrap_or_default();
+                    opened |= code.contains('{');
+                    depth += code.matches('{').count() as i64 - code.matches('}').count() as i64;
+                    if opened && depth == 0 || !opened && code.ends_with(';') {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                end
+            };
+            if end <= lines.len()
+                && end - start <= limit
+                && reported.is_none_or(|n| n >= start && n < end)
+            {
+                return extract_region(path, body, start, end, 16);
+            }
+            anchor = anchor.or(Some(start));
+        }
+    }
+    let center = anchor
+        .or_else(|| {
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let score = tokens
+                        .iter()
+                        .filter(|t| t.len() >= 4 && l.contains(**t))
+                        .map(|t| t.len())
+                        .sum::<usize>();
+                    (score > 0).then_some((score, i))
+                })
+                .max_by_key(|x| x.0)
+                .map(|x| x.1)
+        })
+        .unwrap_or(0);
+    let start = center
+        .saturating_sub(limit / 3)
+        .min(lines.len().saturating_sub(limit));
+    extract_region(path, body, start, start + limit, 16)
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    #[test]
+    fn late_function_and_exact_splice() {
+        let body = format!(
+            "{}def correct(x):\r\n    return 0\r\ndef unrelated(x):\r\n    return x",
+            "\r\n".repeat(180)
+        );
+        let r = task_region("a.py", &body, "fix correct", None, 1000).unwrap();
+        assert_eq!((r.start_line, r.end_line), (180, 182));
+        assert_eq!(
+            splice_region(&body, &r, "def correct(x):\n    return x").unwrap(),
+            body.replace("return 0", "return x")
+        );
+        assert!(splice_region(&body.replace("return 0", "return 1"), &r, "wrong").is_err());
+    }
+    #[test]
+    fn compiler_line_beats_unrelated_declaration() {
+        let body = format!("fn f() {{}}\n{}", "// filler\n".repeat(300));
+        let r = task_region("lib.rs", &body, "fix f", Some(" --> lib.rs:269:7"), 600).unwrap();
+        assert!((r.start_line..r.end_line).contains(&268));
     }
 }

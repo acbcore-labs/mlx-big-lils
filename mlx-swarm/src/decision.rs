@@ -138,7 +138,7 @@ pub struct JevClient {
     convergence_threshold: f64,
     merge_threshold: f64,
     max_state_bytes: usize,
-    timeout_s: u64,
+    execution: std::sync::Arc<crate::execution::Execution>,
     cost_micro_usd: AtomicU64,
 }
 
@@ -160,7 +160,7 @@ impl JevClient {
             convergence_threshold: cfg.jev_convergence_threshold,
             merge_threshold: cfg.jev_merge_threshold,
             max_state_bytes: cfg.jev_max_state_bytes,
-            timeout_s: 30,
+            execution: cfg.execution.clone(),
             cost_micro_usd: AtomicU64::new(0),
         })
     }
@@ -206,7 +206,7 @@ impl JevClient {
             ("state", JsonValue::from("test result: ok. 10 passed; 0 failed.")),
             ("questions", JsonValue::from_pairs([("ok", q)])),
         ]);
-        let resp = http::post_json(&self.api_url, &payload, Some(&self.api_key), self.timeout_s)?;
+        let resp = http::post_json(&self.api_url, &payload, Some(&self.api_key), self.execution.timeout(30)?)?;
         let cost = self.record_cost(&resp);
         let served_model = resp
             .get("model")
@@ -277,7 +277,7 @@ impl DecisionEngine for JevClient {
                 JsonValue::from_pairs([("fast_tier", fast_q), ("multi_file", plan_q)]),
             ),
         ]);
-        let resp = match http::post_json(&self.api_url, &payload, Some(&self.api_key), self.timeout_s) {
+        let resp = match http::post_json(&self.api_url, &payload, Some(&self.api_key), self.execution.timeout(30)?) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[jev] route_task fallback ({e})");
@@ -393,7 +393,7 @@ impl DecisionEngine for JevClient {
                 ("questions", JsonValue::from_pairs([("winner", winner_q)])),
             ]);
 
-            match http::post_json(&self.api_url, &payload1, Some(&self.api_key), self.timeout_s) {
+            match http::post_json(&self.api_url, &payload1, Some(&self.api_key), self.execution.timeout(30)?) {
                 Ok(resp1) => {
                     total_cost += self.record_cost(&resp1);
                     let raw_label = resp1
@@ -481,7 +481,7 @@ impl DecisionEngine for JevClient {
         ]);
 
         let (safe_prob, quality_score) =
-            match http::post_json(&self.api_url, &payload2, Some(&self.api_key), self.timeout_s) {
+            match http::post_json(&self.api_url, &payload2, Some(&self.api_key), self.execution.timeout(30)?) {
                 Ok(resp2) => {
                     total_cost += self.record_cost(&resp2);
                     let answers = resp2.get("answers");
@@ -561,7 +561,7 @@ impl DecisionEngine for JevClient {
             ("questions", JsonValue::from_pairs([("converging", conv_q)])),
         ]);
 
-        let resp = match http::post_json(&self.api_url, &payload, Some(&self.api_key), self.timeout_s) {
+        let resp = match http::post_json(&self.api_url, &payload, Some(&self.api_key), self.execution.timeout(30)?) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[jev] convergence check fallback ({e})");

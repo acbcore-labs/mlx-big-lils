@@ -1,0 +1,28 @@
+# Pilot-24 local measurements
+
+December 19, 2026 · M1 Pro · 16 GB unified memory · local MLX · one model resident at a time. See [task-level measurements](measurements.csv). The models were cached 4-bit MLX builds. The prompt cache held two sequences. No Jev, planner, auditor or fast tier was used in these comparisons. Each experiment started with a new model server, each task with a disposable repository. The runner supplied target paths, applied patches only in those repositories and added hidden tests after the agent exited.
+
+## Original binary, complete runs
+
+Both runs used revision `13b5372`, one worker, auto edits, up to three attempts and a 120-second task timeout. These are separate complete runs of the pre-change binary. The earlier two-tier composite score was excluded.
+
+| Solo model | Visible | Verified | Python | C++ | Rust | False accepts | Median | P95 | Solves/min |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3.5 9B | 22/24 | 19/24 | 6/8 | 7/8 | 6/8 | 3 | 14.9 s | 33.5 s | 2.74 |
+| Gemma 4 12B | 24/24 | 21/24 | 8/8 | 8/8 | 5/8 | 3 | 20.5 s | 34.5 s | 2.38 |
+
+Gemma independently reached the old 21/24 headline in one run. Every Gemma miss passed the visible check. Both models accepted incorrect edits on `rs_04` and `rs_05`. The other false accepts were `py_06` (9B) and `rs_07` (12B). No out-of-scope or failed-exit application was observed. Scope compliance and correctness measure different things.
+
+## Updated binary, strategy comparison
+
+Qwen3.5 2B, six development tasks per arm. Each task had a 90-second scheduling budget, a 100-second external timeout and a shared 2,048 completion-token limit. Each worker had at most two attempts. Fixed and adaptive could use up to two workers. The single-worker arm used one. Adaptive includes additional context and changes how the controller retries, so this compares policies as a whole.
+
+| Strategy | Verified | False accepts | Attempts | Tokens per solve | Median | P95 | Solves/min |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| single | 2/6 | 0 | 11 | 727.0 | 6.1 s | 8.8 s | 3.33 |
+| fixed | 2/6 | 1 | 19 | 1276.0 | 8.8 s | 13.1 s | 2.42 |
+| adaptive | 3/6 | 0 | 15 | 766.7 | 8.4 s | 17.6 s | 3.19 |
+
+Tokens per solve includes failed tasks. Durations cover the agent process, excluding the runner's subsequent independent checks. The baseline binary lacked structured token and memory reporting, so those cells are empty. Measured host memory includes unrelated applications. Swap was already in use at launch (5.66, 7.35 and 8.37 GiB respectively). Compilation and tests overlapped parts of these runs. Treat latency as indicative.
+
+These tasks are exposed and each arm ran once, in sequence, without fixed sampling seeds. The six-task comparison does not qualify a default change, establish improvement on the larger models or measure repository-scale performance. Use the [evaluation procedure](../../docs/ADAPTIVE.md#evaluation) before promotion.

@@ -4,15 +4,11 @@ A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to pu
 
 ---
 
-## Verified Pilot-24 Scorecard (16 GB M1 Pro)
+## Adaptive coding and evaluation
 
-Measured on the 24-task multi-language Pilot-24 benchmark (8 Python, 8 C++23, 8 Rust — including 6 unseen holdout tasks) with strict visible + hidden test oracles:
+[Adaptive usage and checks](docs/ADAPTIVE.md) covers the opt-in controller, shared budgets, repository indexing, regression challenges, dependency-aware milestones and frozen evaluations. Start with `make serve-solo-9b` and `make pilot-compare`. The existing scheduling policy remains the default.
 
-| Profile | Deep Tier (`:8080`) | Fast Tier (`:8081`) | Metal RAM | Verified Solves | Python | C++23 | Rust | Unseen Holdouts | Unpinned Applies |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`wifi-12b`** *(Max IQ)* | `gemma-4-12b-it-4bit` | `Qwen3.5-2B-MLX-4bit` | ~8.3 GB | **21/24 (87.5%)** | **8/8 (100%)** | **8/8 (100%)** | 5/8 (62.5%) | **5/6 (83.3%)** | **0** |
-| **`wifi-9b`** *(Fast Daily Driver)* | `Qwen3.5-9B-MLX-4bit` | `Qwen3.5-2B-MLX-4bit` | ~7.0 GB | **17/24 (70.8%)** | 5/8 (62.5%) | 7/8 (87.5%) | 5/8 (62.5%) | 3/6 (50.0%) | **0** |
-| **`wifi-lfm24b`** *(24 GB+ Only)* | `LFM2.5-24B-A2B-MLX-4bit` | *(solo)* | ~13.8 GB | OOM (`Killed: 9`) on 16 GB | — | — | — | — | **0** |
+Pilot-24 contains eight tasks per language and normally supplies the edit paths. All 24 tasks have been exposed during development. The earlier two-tier **21/24** Gemma figure combined 16 successes in one run with five additional successes in a targeted six-task rerun. The earlier Qwen 9B run scored 17/24. See the [fresh local measurements](benchmarks/pilot-24/MEASUREMENTS.md) for separate complete runs and their limits.
 
 *Highlights:*
 - **KV Prefix Caching**: System-message prefix alignment cuts repair-turn prompt prefill from **6.16s to 0.16s** (`Prompt processing progress: 1/1`).
@@ -35,7 +31,7 @@ Measured on the 24-task multi-language Pilot-24 benchmark (8 Python, 8 C++23, 8 
 ### 1. Build, Test, and Check Preflight (0 bytes network)
 ```bash
 make build
-make test      # 33/33 unit + integration tests (offline)
+make test      # Rust integration and unit tests plus Python runner tests
 make clippy    # Zero warnings (-D warnings)
 make doctor    # Checks hardware, Metal GPU, Rust/C++/Python toolchains, cached models
 ```
@@ -65,6 +61,7 @@ make serve-wifi-12b            # Max IQ: Gemma-4-12B (:8080) + Qwen3.5-2B (:8081
   --file src/main.rs \
   --task "Add bounded timeout support to the worker pool" \
   --oracle "cargo test" \
+  --offline \
   --workers 3 \
   --quorum 1 \
   --max-repairs 3 \

@@ -40,6 +40,11 @@ fn print_usage() {
          \x20 --oracle <CMD>        Verification command (default: auto-detected; fails if none)\n\
          \x20 --edit-mode <MODE>    auto | whole | region | patch (default: auto)\n\
          \x20 --thinking <on|off>   Control worker reasoning tokens (default: off)\n\
+         \x20 --strategy <MODE>     legacy (default), single, fixed or adaptive\n\
+         \x20 --budget-seconds <N>  Run-wide scheduling deadline\n\
+         \x20 --budget-tokens <N>   Shared MLX completion token limit\n\
+         \x20 --memory-mb <N>       Stop scheduling at this host memory usage (MiB)\n\
+         \x20 --challenge <CMD>     Additional independent verification command\n\
          \x20 --workers <N>         Parallel git worktree workers (default: 3; 1-file escalates 1->3)\n\
          \x20 --quorum <N>          Early-stop once N workers pass oracle (default: 0 = run all)\n\
          \x20 --max-repairs <N>     Max compiler repair turns per worker (default: 3)\n\
@@ -56,6 +61,7 @@ fn print_usage() {
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip Architect Planner (requires --file)\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
+         \x20 --jev                 Opt into configured Jev with non-legacy strategies\n\
          \x20 --offline             Force offline mode (skip Jev even if key is set)\n\
          \x20 --apply               Apply winning diff to repo under OS flock if approved\n"
     );
@@ -86,7 +92,9 @@ fn main() -> ExitCode {
         "apply" => cmd_apply(rest),
         "jev-ping" => cmd_jev_ping(rest),
         "doctor" => cmd_doctor(rest),
-        other => Err(format!("unknown subcommand `{other}` (run `mlx-swarm --help`)")),
+        other => Err(format!(
+            "unknown subcommand `{other}` (run `mlx-swarm --help`)"
+        )),
     };
 
     match result {
@@ -107,6 +115,11 @@ struct ParsedArgs {
     oracle: Option<String>,
     edit_mode: Option<EditMode>,
     thinking: Option<bool>,
+    strategy: Option<mlx_swarm::execution::Strategy>,
+    seconds: Option<u64>,
+    tokens: Option<usize>,
+    memory_mb: Option<u64>,
+    challenge: Option<String>,
     workers: Option<usize>,
     quorum: Option<usize>,
     max_repairs: Option<usize>,
@@ -132,6 +145,7 @@ struct ParsedArgs {
     lsp: bool,
     no_planner: bool,
     no_auditor: bool,
+    jev: bool,
     offline: bool,
     apply: bool,
 }
@@ -146,6 +160,11 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         oracle: None,
         edit_mode: None,
         thinking: None,
+        strategy: None,
+        seconds: None,
+        tokens: None,
+        memory_mb: None,
+        challenge: None,
         workers: None,
         quorum: None,
         max_repairs: None,
@@ -171,6 +190,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         lsp: false,
         no_planner: false,
         no_auditor: false,
+        jev: false,
         offline: false,
         apply: false,
     };
@@ -204,6 +224,29 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
                     other => return Err(format!("invalid --thinking `{other}` (use on|off)")),
                 };
             }
+            "--strategy" => p.strategy = Some(next_val(&mut i, "--strategy")?.parse()?),
+            "--budget-seconds" => {
+                p.seconds = Some(
+                    next_val(&mut i, "--budget-seconds")?
+                        .parse()
+                        .map_err(|_| "invalid seconds")?,
+                )
+            }
+            "--budget-tokens" => {
+                p.tokens = Some(
+                    next_val(&mut i, "--budget-tokens")?
+                        .parse()
+                        .map_err(|_| "invalid token limit")?,
+                )
+            }
+            "--memory-mb" => {
+                p.memory_mb = Some(
+                    next_val(&mut i, "--memory-mb")?
+                        .parse()
+                        .map_err(|_| "invalid memory limit")?,
+                )
+            }
+            "--challenge" => p.challenge = Some(next_val(&mut i, "--challenge")?),
             "--workers" => {
                 p.workers = Some(
                     next_val(&mut i, "--workers")?
@@ -271,6 +314,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--tdd" => p.tdd = true,
             "--no-planner" => p.no_planner = true,
             "--no-auditor" => p.no_auditor = true,
+            "--jev" => p.jev = true,
             "--offline" => p.offline = true,
             "--apply" => p.apply = true,
             other => return Err(format!("unrecognized flag: {other}")),
@@ -294,6 +338,21 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     }
     if let Some(th) = p.thinking {
         cfg.worker_thinking = Some(th);
+    }
+    if let Some(x) = p.strategy {
+        cfg.strategy = x;
+    }
+    if let Some(x) = p.seconds {
+        cfg.limits.seconds = x;
+    }
+    if let Some(x) = p.tokens {
+        cfg.limits.tokens = x;
+    }
+    if let Some(x) = p.memory_mb {
+        cfg.limits.memory_mb = x;
+    }
+    if let Some(x) = &p.challenge {
+        cfg.challenge_cmd = Some(x.clone());
     }
     if let Some(w) = p.workers {
         cfg.workers = w.max(1);
@@ -344,7 +403,10 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     if p.no_auditor {
         cfg.enable_auditor = false;
     }
-    if p.offline {
+    if p.jev && p.offline {
+        return Err("--jev conflicts with --offline".into());
+    }
+    if p.offline || (cfg.strategy != mlx_swarm::execution::Strategy::Legacy && !p.jev) {
         cfg.offline_only = true;
     }
     if p.apply {
@@ -449,7 +511,11 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
         &task,
         &p.files,
         &map,
-        if lessons.is_empty() { None } else { Some(&lessons) },
+        if lessons.is_empty() {
+            None
+        } else {
+            Some(&lessons)
+        },
         cfg.max_tokens_plan,
     )?;
     println!("Target files: {:?}", plan.target_files);
@@ -468,7 +534,11 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
     let max_chars = p.max_chars.unwrap_or(6000);
     let graph = RepoGraph::index(&repo)?;
     if let Some(ref query) = p.task {
-        println!("{}", graph.render_map_for_task(query, &p.files, max_chars));
+        let snippets = graph.evidence(&repo, query, &p.files, max_chars / 3);
+        println!(
+            "{snippets}{}",
+            graph.render_map_for_task(query, &p.files, max_chars.saturating_sub(snippets.len()))
+        );
     } else {
         println!("{}", graph.render_map(&p.files, max_chars));
     }
@@ -489,9 +559,8 @@ fn cmd_client(args: &[String]) -> Result<(), String> {
     let sock = p
         .socket
         .unwrap_or_else(|| PathBuf::from(daemon::DEFAULT_SOCKET_PATH));
-    let op = p
-        .op
-        .ok_or("missing --op <ping|status|reindex|map|hover|run|shutdown>")?;
+    let op =
+        p.op.ok_or("missing --op <ping|status|reindex|map|hover|run|shutdown>")?;
 
     let mut req = JsonValue::from_pairs([("op", JsonValue::from(op.as_str()))]);
     if let Some(ref t) = p.task {
@@ -500,7 +569,12 @@ fn cmd_client(args: &[String]) -> Result<(), String> {
     if !p.files.is_empty() {
         req.insert(
             "files",
-            JsonValue::array(p.files.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+            JsonValue::array(
+                p.files
+                    .iter()
+                    .map(|s| JsonValue::from(s.as_str()))
+                    .collect(),
+            ),
         );
         req.insert("file", JsonValue::from(p.files[0].as_str()));
     }
@@ -600,7 +674,10 @@ fn cmd_note(args: &[String]) -> Result<(), String> {
     let text = p.text.ok_or("missing --text <LESSON>")?;
     let mem = RepoMemory::open(&repo)?;
     mem.add_lesson("user", &p.tags, &text)?;
-    println!("Saved institutional repo note to {}/.mlx-swarm/lessons.jsonl", repo.display());
+    println!(
+        "Saved institutional repo note to {}/.mlx-swarm/lessons.jsonl",
+        repo.display()
+    );
     Ok(())
 }
 
@@ -640,7 +717,11 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
     let diff = fs::read_to_string(&patch_path)
         .map_err(|e| format!("failed reading {}: {e}", patch_path.display()))?;
     worktree::apply_diff_to_repo(&repo, &diff)?;
-    println!("Applied {} cleanly to {} (under OS flock)", patch_path.display(), repo.display());
+    println!(
+        "Applied {} cleanly to {} (under OS flock)",
+        patch_path.display(),
+        repo.display()
+    );
     Ok(())
 }
 
@@ -667,13 +748,21 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     println!(
         "  Deep MLX ({}) : {} (request_model={})",
         router.deep.base_url,
-        if router.deep.is_healthy() { "ONLINE" } else { "OFFLINE" },
+        if router.deep.is_healthy() {
+            "ONLINE"
+        } else {
+            "OFFLINE"
+        },
         cfg.deep_model
     );
     println!(
         "  Fast MLX ({}) : {} (request_model={})",
         cfg.fast_url,
-        if router.fast_available { "ONLINE (dedicated 2-tier)" } else { "OFFLINE (falls back to Deep)" },
+        if router.fast_available {
+            "ONLINE (dedicated 2-tier)"
+        } else {
+            "OFFLINE (falls back to Deep)"
+        },
         cfg.fast_model
     );
     println!(
@@ -695,7 +784,8 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
                 cfg.jev_credential_source.as_deref().unwrap_or("unknown")
             )
         } else {
-            "OFFLINE FALLBACK (set JEV_API_KEY + JEV_API_URL in tool-home .env or --env-file)".to_string()
+            "OFFLINE FALLBACK (set JEV_API_KEY + JEV_API_URL in tool-home .env or --env-file)"
+                .to_string()
         }
     );
     Ok(())

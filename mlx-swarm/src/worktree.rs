@@ -45,10 +45,8 @@ pub fn snapshot_working_tree(repo_root: &Path) -> Result<TreeSnapshot, String> {
         .to_string();
 
     let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_index = std::env::temp_dir().join(format!(
-        "mlx-swarm-idx-{}-{seq}",
-        std::process::id()
-    ));
+    let tmp_index =
+        std::env::temp_dir().join(format!("mlx-swarm-idx-{}-{seq}", std::process::id()));
     let _ = fs::remove_file(&tmp_index);
 
     let read_res = Command::new("git")
@@ -58,19 +56,20 @@ pub fn snapshot_working_tree(repo_root: &Path) -> Result<TreeSnapshot, String> {
         .output();
     if !read_res.as_ref().is_ok_and(|o| o.status.success()) {
         let _ = fs::remove_file(&tmp_index);
-        return Ok(TreeSnapshot {
-            commit_hash: head_commit,
-            tree_hash: head_tree,
-            is_dirty: false,
-        });
+        return Err("cannot initialize working tree snapshot".into());
     }
 
-    let _ = Command::new("git")
-        .args(["add", "-A", "--", ".", ":!.mlx-swarm"])
+    // A literal excluded directory makes git add fail when it is already ignored.
+    let added = Command::new("git")
+        .args(["add", "-A", "--", ".", ":!.mlx-swar[m]/**"])
         .current_dir(repo_root)
         .env("GIT_INDEX_FILE", &tmp_index)
         .output();
 
+    if !added.is_ok_and(|out| out.status.success()) {
+        let _ = fs::remove_file(&tmp_index);
+        return Err("cannot stage working tree snapshot".into());
+    }
     let tree_out = Command::new("git")
         .args(["write-tree"])
         .current_dir(repo_root)
@@ -97,10 +96,6 @@ pub fn snapshot_working_tree(repo_root: &Path) -> Result<TreeSnapshot, String> {
 
     let commit_out = Command::new("git")
         .args([
-            "-c",
-            "user.name=mlx-swarm",
-            "-c",
-            "user.email=swarm@local",
             "commit-tree",
             &tree_hash,
             "-p",
@@ -135,6 +130,26 @@ pub struct WorktreeSandbox {
     cleaned: bool,
 }
 
+// Git enumerates other worktrees while adding one and can observe a sibling's
+// partially initialized commondir. Serialize metadata changes, never inference.
+fn lock_registry(repo: &Path) -> Result<crate::custody::FileLock, String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("no git worktree registry".into());
+    }
+    let dir = std::str::from_utf8(&out.stdout)
+        .map_err(|e| e.to_string())?
+        .trim_end();
+    crate::custody::FileLock::exclusive(
+        &repo.join(dir).join("mlx-swarm-worktrees.lock"),
+        "worktree",
+    )
+}
+
 impl WorktreeSandbox {
     pub fn create(repo_root: &Path, label: &str) -> Result<Self, String> {
         Self::create_at_ref(repo_root, label, "HEAD")
@@ -149,6 +164,7 @@ impl WorktreeSandbox {
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("mlx-swarm-{label}-{pid}-{ts}-{seq}"));
 
+        let _registry = lock_registry(repo_root)?;
         let output = Command::new("git")
             .args([
                 "worktree",
@@ -215,11 +231,15 @@ impl WorktreeSandbox {
             return Ok(String::new());
         }
         let mut add_cmd = Command::new("git");
-        add_cmd.args(["add", "-N", "--"]).current_dir(&self.worktree_dir);
+        add_cmd
+            .args(["add", "-N", "--"])
+            .current_dir(&self.worktree_dir);
         for p in touched {
             add_cmd.arg(p);
         }
-        let _ = add_cmd.output();
+        if !add_cmd.output().is_ok_and(|o| o.status.success()) {
+            return Err("could not stage touched paths for diff".into());
+        }
 
         let mut diff_cmd = Command::new("git");
         diff_cmd
@@ -232,7 +252,10 @@ impl WorktreeSandbox {
             .output()
             .map_err(|e| format!("git diff failed: {e}"))?;
 
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        if !out.status.success() {
+            return Err("could not capture git diff".into());
+        }
+        String::from_utf8(out.stdout).map_err(|_| "non-UTF8 diff".into())
     }
 
     /// Returns unified diff of tracked files only (never runs `git add -N .`).
@@ -243,7 +266,10 @@ impl WorktreeSandbox {
             .output()
             .map_err(|e| format!("git diff failed: {e}"))?;
 
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        if !out.status.success() {
+            return Err("could not capture git diff".into());
+        }
+        String::from_utf8(out.stdout).map_err(|_| "non-UTF8 diff".into())
     }
 
     pub fn cleanup(mut self) {
@@ -255,6 +281,7 @@ impl WorktreeSandbox {
             return;
         }
         self.cleaned = true;
+        let _registry = lock_registry(&self.repo_root);
         if let Some(dir_str) = self.worktree_dir.to_str() {
             let _ = Command::new("git")
                 .args(["worktree", "remove", "--force", dir_str])
@@ -264,10 +291,6 @@ impl WorktreeSandbox {
         if self.worktree_dir.exists() {
             let _ = fs::remove_dir_all(&self.worktree_dir);
         }
-        let _ = Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(&self.repo_root)
-            .output();
     }
 }
 
@@ -295,20 +318,19 @@ pub fn apply_diff_to_repo(repo_root: &Path, patch_text: &str) -> Result<(), Stri
     use std::io::Write;
     use std::process::Stdio;
 
-    if let Some(expected_tree) = finalize::parse_pinned_base_tree(patch_text) {
-        if let Ok(curr) = snapshot_working_tree(repo_root) {
-            if curr.tree_hash != expected_tree {
-                return Err(format!(
-                    "working tree drifted since patch was verified (expected base tree {expected_tree}, current {})",
-                    curr.tree_hash
-                ));
-            }
-        }
-    }
-
     let diff_text = strip_pin_header(patch_text);
     let lock_path = repo_root.join(".mlx-swarm/locks/repo-apply.lock");
     let _repo_lock = FileLock::exclusive(&lock_path, "git-apply")?;
+
+    if let Some(expected_tree) = finalize::parse_pinned_base_tree(patch_text) {
+        let curr = snapshot_working_tree(repo_root)?;
+        if curr.tree_hash != expected_tree {
+            return Err(format!(
+                    "working tree drifted since patch was verified (expected base tree {expected_tree}, current {})",
+                    curr.tree_hash
+                ));
+        }
+    }
 
     let mut check = Command::new("git")
         .args(["apply", "--check", "-"])

@@ -7,6 +7,7 @@
 //!   (process env, explicit `--env-file`, or tool-home `.env`).
 //! - Enforces a Jev host allowlist unless `--allow-jev-host` is explicitly passed.
 
+use crate::execution::{Execution, Limits, Strategy};
 use crate::json::{self, JsonValue};
 use crate::region::EditMode;
 use std::collections::BTreeMap;
@@ -14,11 +15,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALLOWED_JEV_HOSTS: &[&str] = &[
-    "api.typesafe.ai",
-    "api.us.typesafe.ai",
-    "openrouter.ai",
-];
+const ALLOWED_JEV_HOSTS: &[&str] = &["api.typesafe.ai", "api.us.typesafe.ai", "openrouter.ai"];
 
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
@@ -27,6 +24,11 @@ pub struct SwarmConfig {
     pub deep_model: String,
     pub fast_url: String,
     pub fast_model: String,
+    pub strategy: Strategy,
+    pub limits: Limits,
+    pub execution: std::sync::Arc<Execution>,
+    pub challenge_cmd: Option<String>,
+    pub milestone_oracles: BTreeMap<String, String>,
     pub workers: usize,
     pub workers_explicit: bool,
     pub quorum: usize,
@@ -101,6 +103,11 @@ impl Default for SwarmConfig {
             deep_model: "default_model".to_string(),
             fast_url: normalize_endpoint("127.0.0.1:8081"),
             fast_model: "default_model".to_string(),
+            strategy: Strategy::Legacy,
+            limits: Limits::default(),
+            execution: Default::default(),
+            challenge_cmd: None,
+            milestone_oracles: Default::default(),
             workers: 3,
             workers_explicit: false,
             quorum: 0,
@@ -159,6 +166,43 @@ impl SwarmConfig {
             let val = json::parse(&text)
                 .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
             cfg.apply_json(&val);
+            if let Some(s) = val.get("strategy") {
+                cfg.strategy = s.as_str().ok_or("strategy must be a string")?.parse()?;
+            }
+            let limit = |k| match val.get(k) {
+                None => Ok(0),
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| v.as_f64() == Some(*n as f64))
+                    .ok_or_else(|| format!("{k} must be an unsigned integer")),
+            };
+            cfg.limits = Limits {
+                seconds: limit("budget_seconds")?,
+                tokens: limit("budget_tokens")? as usize,
+                memory_mb: limit("memory_mb")?,
+            };
+            if let Some(command) = val.get("challenge_cmd") {
+                cfg.challenge_cmd = Some(
+                    command
+                        .as_str()
+                        .ok_or("challenge_cmd must be a string")?
+                        .into(),
+                );
+            }
+            if let Some(commands) = val.get("milestone_oracles") {
+                for (id, command) in commands
+                    .as_object()
+                    .ok_or("milestone_oracles must map IDs to commands")?
+                {
+                    cfg.milestone_oracles.insert(
+                        id.clone(),
+                        command
+                            .as_str()
+                            .ok_or("milestone oracle must be a string")?
+                            .into(),
+                    );
+                }
+            }
         }
 
         cfg.apply_env(&dotenv_map, dotenv_source.as_deref());
@@ -239,6 +283,15 @@ impl SwarmConfig {
                 self.temperatures = parsed;
             }
         }
+        if let Some(n) = v.get("max_tokens_patch").and_then(|x| x.as_usize()) {
+            self.max_tokens_patch = n.max(1);
+        }
+        if let Some(n) = v.get("max_tokens_plan").and_then(|x| x.as_usize()) {
+            self.max_tokens_plan = n.max(1);
+        }
+        if let Some(n) = v.get("max_tokens_audit").and_then(|x| x.as_usize()) {
+            self.max_tokens_audit = n.max(1);
+        }
         if let Some(n) = v.get("max_repairs").and_then(|x| x.as_usize()) {
             self.max_repairs = n.max(1);
         }
@@ -275,9 +328,8 @@ impl SwarmConfig {
     }
 
     fn apply_env(&mut self, dotenv: &BTreeMap<String, String>, dotenv_source: Option<&str>) {
-        let get_proc = |k: &str| -> Option<String> {
-            env::var(k).ok().filter(|v| !v.trim().is_empty())
-        };
+        let get_proc =
+            |k: &str| -> Option<String> { env::var(k).ok().filter(|v| !v.trim().is_empty()) };
         let get_any = |k: &str| -> Option<String> {
             get_proc(k).or_else(|| dotenv.get(k).cloned().filter(|v| !v.trim().is_empty()))
         };
