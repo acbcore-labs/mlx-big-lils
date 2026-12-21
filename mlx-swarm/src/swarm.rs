@@ -462,16 +462,20 @@ fn deep_stages(
     };
 
     // Fail-closed cumulative audit (F1)
+    let mut audit_ms: Option<u64> = None;
     let audit = if cfg.enable_auditor && !cumulative_diff.trim().is_empty() {
         let auditor_id = AgentId::role(&run_id, "auditor");
         println!("[swarm {run_id}] Auditing cumulative multi-milestone diff...");
-        match router.deep.audit_diff(
+        let audit_t0 = Instant::now();
+        let res = router.deep.audit_diff(
             task,
             &final_out.plan.invariants,
             &cumulative_diff,
             &replay.summary,
             cfg.max_tokens_audit,
-        ) {
+        );
+        audit_ms = Some(audit_t0.elapsed().as_millis() as u64);
+        match res {
             Ok(av) => {
                 let outcome = if av.approved {
                     AuditOutcome::Approved(av.clone())
@@ -506,12 +510,21 @@ fn deep_stages(
     if !matches!(audit, AuditOutcome::Disabled) {
         let mut event = J::from_pairs([("status", audit.label().into())]);
         deep_lineage.stamp(&mut event);
-        if let AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) = &audit {
-            event.insert("risk", v.risk_level.as_str().into());
-            event.insert(
-                "findings",
-                J::array(v.findings.iter().cloned().map(J::from).collect()),
-            );
+        if let Some(ms) = audit_ms {
+            event.insert("audit_ms", ms.into());
+        }
+        match &audit {
+            AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) => {
+                event.insert("risk", v.risk_level.as_str().into());
+                event.insert(
+                    "findings",
+                    J::array(v.findings.iter().cloned().map(J::from).collect()),
+                );
+            }
+            AuditOutcome::Unavailable(err) => {
+                event.insert("unavailable_reason", classify_audit_unavailable(err).into());
+            }
+            AuditOutcome::Disabled => {}
         }
         cfg.execution.event("winner_audit", event);
     }
@@ -1178,6 +1191,7 @@ fn execute_single_stage(
     };
 
     // Stage 5: Fail-Closed Adversarial Auditor Gate (F1)
+    let mut audit_ms: Option<u64> = None;
     let mut audit = if !cfg.enable_auditor {
         AuditOutcome::Disabled
     } else if let (Some(ref cand), Some(_)) = (&winning_cand, &verified_patch) {
@@ -1186,13 +1200,16 @@ fn execute_single_stage(
             "[swarm {run_id}] Stage 5: Adversarial Auditor ({auditor_id}) reviewing worker {} diff...",
             cand.id
         );
-        match router.deep.audit_diff(
+        let audit_t0 = Instant::now();
+        let res = router.deep.audit_diff(
             task,
             &plan.invariants,
             &cand.diff,
             &cand.oracle_summary,
             cfg.max_tokens_audit,
-        ) {
+        );
+        audit_ms = Some(audit_t0.elapsed().as_millis() as u64);
+        match res {
             Ok(av) => {
                 let outcome = if av.approved {
                     AuditOutcome::Approved(av.clone())
@@ -1243,12 +1260,21 @@ fn execute_single_stage(
         if let Some(ref lin) = active_lineage {
             lin.stamp(&mut event);
         }
-        if let AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) = &audit {
-            event.insert("risk", v.risk_level.as_str().into());
-            event.insert(
-                "findings",
-                J::array(v.findings.iter().cloned().map(J::from).collect()),
-            );
+        if let Some(ms) = audit_ms {
+            event.insert("audit_ms", ms.into());
+        }
+        match &audit {
+            AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) => {
+                event.insert("risk", v.risk_level.as_str().into());
+                event.insert(
+                    "findings",
+                    J::array(v.findings.iter().cloned().map(J::from).collect()),
+                );
+            }
+            AuditOutcome::Unavailable(err) => {
+                event.insert("unavailable_reason", classify_audit_unavailable(err).into());
+            }
+            AuditOutcome::Disabled => {}
         }
         cfg.execution.event("winner_audit", event);
         if observing {
@@ -2169,6 +2195,20 @@ fn run_worker_wave(
 /// Builds targeted feedback for the 1-turn post-gate Deep repair loop when a candidate
 /// passes the oracle & mechanical pins but is vetoed by the Adversarial Auditor or rejected by Jev.
 /// Returns `None` when the candidate already passed both gates or when the auditor was unavailable.
+pub fn classify_audit_unavailable(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("truncated") || lower.contains("finish_reason=length") {
+        "truncated"
+    } else if lower.contains("valid json")
+        || lower.contains("json error")
+        || lower.contains("missing required boolean")
+    {
+        "parse_error"
+    } else {
+        "other"
+    }
+}
+
 pub fn format_post_audit_feedback(
     audit: &AuditOutcome,
     merge_decision: MergeDecision,

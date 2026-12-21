@@ -110,7 +110,7 @@ def _infer_audit_policy_from_flags(flags: list[str]) -> str:
         idx = flags.index("--audit-policy")
         if idx + 1 < len(flags):
             return flags[idx + 1]
-    return "repair"
+    return "off"
 
 
 def build_run_records(
@@ -323,6 +323,7 @@ def _build_evaluator_row(
         "proposal_hidden_pass": (
             bool(r["proposal_hidden_pass"]) if r.get("proposal_hidden_pass") is not None else None
         ),
+        "proposal_eval_status": r.get("proposal_eval_status"),
         "timed_out": bool(r.get("timed_out")) if "timed_out" in r else None,
         "completion_tokens": (
             report.get("completion_tokens")
@@ -461,8 +462,9 @@ def join_and_crosstab(
     """Join frozen Counterfield recommendations with separate evaluator outcomes.
 
     Keyed by ``(experiment, arm, task, run_id)``. Preserves disabled reviews separately
-    from missing/unavailable coverage gaps and keeps hidden outcomes ``"unknown"`` for
-    every blocked or replaced patch.
+    from missing/unavailable coverage gaps. Blocked proposals only receive a known
+    ``hidden_outcome`` when ``proposal_eval_status`` is ``"evaluated"`` (or omitted on
+    legacy rows) so ``patch_apply_failed`` / ``oracle_infra_error`` stay ``"unknown"``.
     """
     run_by_id = {r.run_id: r for r in runs}
     eval_by_key = {
@@ -486,6 +488,7 @@ def join_and_crosstab(
             and policy == "off"
         )
         cand_outcome = _candidate_outcome(run, rec.candidate_rev, ev_row)
+        prop_eval_status = ev_row.get("proposal_eval_status")
         if cand_outcome == "applied":
             if ev_row.get("verified_solve") is True:
                 hidden = "correct"
@@ -493,7 +496,11 @@ def join_and_crosstab(
                 hidden = "incorrect"
             else:
                 hidden = "unknown"
-        elif cand_outcome == "blocked" and ev_row.get("proposal_hidden_pass") is not None:
+        elif (
+            cand_outcome == "blocked"
+            and prop_eval_status in (None, "evaluated")
+            and ev_row.get("proposal_hidden_pass") is not None
+        ):
             prop_vis = ev_row.get("proposal_visible_pass")
             if ev_row.get("proposal_hidden_pass") is True and prop_vis is not False:
                 hidden = "correct"
@@ -517,6 +524,7 @@ def join_and_crosstab(
                 "review_disabled": review_disabled,
                 "candidate_outcome": cand_outcome,
                 "hidden_outcome": hidden,
+                "proposal_eval_status": prop_eval_status,
             }
         )
 
@@ -551,6 +559,11 @@ def join_and_crosstab(
             )
         }
         blocked_counts: dict[str, int] = {}
+        blocked_buckets = {
+            name: {"correct": 0, "incorrect": 0, "unknown": 0, "total": 0}
+            for name in ("approve", "shadow_veto", "review_unavailable", "other")
+        }
+        blocked_eval_statuses: dict[str, int] = {}
         replaced_counts: dict[str, int] = {}
 
         for j in arm_rows:
@@ -578,6 +591,18 @@ def join_and_crosstab(
             else:
                 k = f"{j['verdict']}:{j['reason']}"
                 blocked_counts[k] = blocked_counts.get(k, 0) + 1
+                if j["verdict"] == "approve":
+                    b_bucket = "approve"
+                elif j["verdict"] == "shadow_veto":
+                    b_bucket = "shadow_veto"
+                elif j["reason"] == "review_unavailable":
+                    b_bucket = "review_unavailable"
+                else:
+                    b_bucket = "other"
+                blocked_buckets[b_bucket][j["hidden_outcome"]] += 1
+                blocked_buckets[b_bucket]["total"] += 1
+                st = j.get("proposal_eval_status") or "unknown"
+                blocked_eval_statuses[st] = blocked_eval_statuses.get(st, 0) + 1
 
         applied_incorrect = sum(b["incorrect"] for b in applied_buckets.values())
         applied_correct = sum(b["correct"] for b in applied_buckets.values())
@@ -586,6 +611,14 @@ def join_and_crosstab(
         unavail_incorrect = applied_buckets["review_unavailable"]["incorrect"]
         unavail_correct = applied_buckets["review_unavailable"]["correct"]
         missed_incorrect = applied_buckets["approve"]["incorrect"]
+
+        obs_blocked_correct = sum(b["correct"] for b in blocked_buckets.values())
+        obs_blocked_incorrect = sum(b["incorrect"] for b in blocked_buckets.values())
+        obs_blocked_unknown = sum(b["unknown"] for b in blocked_buckets.values())
+        obs_blocked_evaluated = obs_blocked_correct + obs_blocked_incorrect
+        obs_blocked_total = obs_blocked_evaluated + obs_blocked_unknown
+        b_veto = blocked_buckets["shadow_veto"]
+        b_unavail = blocked_buckets["review_unavailable"]
 
         non_disabled_total = len(arm_rows) - gap_reasons["disabled_review"]
         scored_total = verdicts["approve"] + verdicts["shadow_veto"]
@@ -599,6 +632,8 @@ def join_and_crosstab(
             "coverage_gaps": gap_reasons,
             "applied": applied_buckets,
             "blocked": blocked_counts,
+            "blocked_outcomes": blocked_buckets,
+            "blocked_eval_statuses": blocked_eval_statuses,
             "replaced": replaced_counts,
             "rates": {
                 "incorrect_applications_flagged": _rate(veto_incorrect, applied_incorrect),
@@ -610,6 +645,25 @@ def join_and_crosstab(
                         veto_incorrect + unavail_incorrect, applied_incorrect
                     ),
                     "correct_blocked": _rate(veto_correct + unavail_correct, applied_correct),
+                },
+                "observed_blocked": {
+                    "total": obs_blocked_total,
+                    "evaluated": obs_blocked_evaluated,
+                    "unknown": obs_blocked_unknown,
+                    "wrong_block_rate": _rate(obs_blocked_correct, obs_blocked_evaluated),
+                    "right_block_rate": _rate(obs_blocked_incorrect, obs_blocked_evaluated),
+                    "veto_wrong_block_rate": _rate(
+                        b_veto["correct"], b_veto["correct"] + b_veto["incorrect"]
+                    ),
+                    "veto_right_block_rate": _rate(
+                        b_veto["incorrect"], b_veto["correct"] + b_veto["incorrect"]
+                    ),
+                    "unavailable_wrong_block_rate": _rate(
+                        b_unavail["correct"], b_unavail["correct"] + b_unavail["incorrect"]
+                    ),
+                    "unavailable_right_block_rate": _rate(
+                        b_unavail["incorrect"], b_unavail["correct"] + b_unavail["incorrect"]
+                    ),
                 },
             },
             "cost": {

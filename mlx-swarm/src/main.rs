@@ -61,7 +61,7 @@ fn print_usage() {
          \x20 --caller-check        Generate a standalone caller regression (Python/Rust/C++)\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip Architect Planner (requires --file)\n\
-         \x20 --audit-policy MODE  off | observe (nonblocking) | gate | repair (default)\n\
+         \x20 --audit-policy MODE  off (default) | observe (nonblocking) | gate | repair (opt-in)\n\
          \x20 --caller-check-mode MODE  off | advisory (allow inconclusive base) | required\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
          \x20 --jev                 Opt into configured Jev with non-legacy strategies\n\

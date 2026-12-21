@@ -1362,6 +1362,15 @@ fn start_scripted_mlx_server<F>(
 where
     F: Fn(&str, &str) -> Result<(String, u64), (u16, String)> + Send + Sync + 'static,
 {
+    start_scripted_mlx_server_with_temp(move |sys, user, _temp| handler(sys, user))
+}
+
+fn start_scripted_mlx_server_with_temp<F>(
+    handler: F,
+) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)>
+where
+    F: Fn(&str, &str, f64) -> Result<(String, u64), (u16, String)> + Send + Sync + 'static,
+{
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -1435,7 +1444,11 @@ where
                                 .and_then(|m| m.get("content"))
                                 .and_then(|c| c.as_str())
                                 .unwrap_or("");
-                            match h(sys, user) {
+                            let temp = parsed
+                                .get("temperature")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            match h(sys, user, temp) {
                                 Ok((content, comp_tok)) => (
                                     200u16,
                                     JsonValue::from_pairs([
@@ -1949,4 +1962,90 @@ fn controller_advisory_caller_waiver_still_blocks_on_failing_trusted_challenge_a
 
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+#[test]
+fn controller_duplicate_diff_skips_oracle_bumps_temp_steers_and_prunes() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<(f64, String)>::new()));
+    let calls_srv = Arc::clone(&calls);
+    let recorded_srv = Arc::clone(&recorded);
+    let Some((url, stop, handle)) = start_scripted_mlx_server_with_temp(move |_sys, user, temp| {
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        recorded_srv.lock().unwrap().push((temp, user.to_string()));
+        // Always emit the same wrong edit so attempts 2 and 3 produce byte-identical diffs.
+        Ok(("```python\ndef value(): return 2\n```".to_string(), 20))
+    }) else {
+        return;
+    };
+
+    let mut cfg = python_run_config("ctrl-r9-dedup-prune", url);
+    cfg.oracle_cmd = Some("python3 -c 'import a; assert a.value() == 1'".into());
+    cfg.workers = 1;
+    cfg.max_repairs = 4;
+    cfg.temperatures = vec![0.15];
+    cfg.auto_tier = false;
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    assert!(!out.solved && !out.applied);
+    // Pruned on the 2nd duplicate (attempt 3), so attempt 4 must never run.
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "expected early prune after 2nd duplicate");
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    // Attempt 1 starts at configured temperature 0.15.
+    assert!(
+        (reqs[0].0 - 0.15).abs() < 1e-4,
+        "attempt 1 temp expected 0.15, got {}",
+        reqs[0].0
+    );
+    // Attempt 2 runs after normal oracle failure (same temp 0.15).
+    assert!(
+        (reqs[1].0 - 0.15).abs() < 1e-4,
+        "attempt 2 temp expected 0.15, got {}",
+        reqs[1].0
+    );
+    // Attempt 3 MUST show +0.15 temperature bump (0.15 -> 0.30) and steering message.
+    assert!(
+        (reqs[2].0 - 0.30).abs() < 1e-4,
+        "attempt 3 temp expected 0.30 after duplicate bump, got {}",
+        reqs[2].0
+    );
+    assert!(
+        reqs[2].1.contains("byte-identical diff") && reqs[2].1.contains("Do NOT repeat this edit"),
+        "attempt 3 prompt missing R9 steering message: {}",
+        reqs[2].1
+    );
+
+    let report = read_run_report(&cfg.repo_root, &out.run_id);
+    // Two duplicate_diff events (attempts 2 and 3).
+    assert_eq!(events_by_name(&report, "duplicate_diff").len(), 2);
+    // Candidate oracle ran ONLY once (attempt 1); attempts 2 and 3 skipped the oracle.
+    let candidate_verifications: Vec<_> = events_by_name(&report, "verification")
+        .into_iter()
+        .filter(|e| e.get("phase").and_then(|v| v.as_str()) == Some("candidate"))
+        .collect();
+    assert_eq!(
+        candidate_verifications.len(),
+        1,
+        "expected oracle to run only on attempt 1, got {}",
+        candidate_verifications.len()
+    );
+    // Candidate report records the prune reason.
+    assert_eq!(out.candidates.len(), 1);
+    assert!(
+        out.candidates[0]
+            .pruned_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("repeated identical diff")),
+        "expected repeated identical diff prune reason, got {:?}",
+        out.candidates[0].pruned_reason
+    );
+    // Working tree remains untouched.
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
 }

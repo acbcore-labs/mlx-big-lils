@@ -227,7 +227,7 @@ class OfflineReceipts(unittest.TestCase):
                 "-    return a - b\n"
                 "+    return a + b\n"
             )
-            vis_ok, hid_ok = evaluate_archived_patch(
+            res = evaluate_archived_patch(
                 buggy,
                 patch,
                 hidden,
@@ -236,5 +236,221 @@ class OfflineReceipts(unittest.TestCase):
                 dict(os.environ),
                 30,
             )
-            self.assertEqual((vis_ok, hid_ok), (True, True))
+            self.assertEqual(res["proposal_eval_status"], "evaluated")
+            self.assertEqual((res["proposal_visible_pass"], res["proposal_hidden_pass"]), (True, True))
+
+            # Unapplicable patch -> patch_apply_failed with None pass/fail (never False, False)
+            bad_patch = root / "bad.patch"
+            bad_patch.write_text(
+                "# mlx-swarm-base-tree: deadbeef\n"
+                "diff --git a/mod.py b/mod.py\n"
+                "--- a/mod.py\n"
+                "+++ b/mod.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def nonexistent():\n"
+                "-    pass\n"
+                "+    return 1\n"
+            )
+            bad_res = evaluate_archived_patch(
+                buggy,
+                bad_patch,
+                hidden,
+                "python3 test_vis.py",
+                "python3 test_hidden.py",
+                dict(os.environ),
+                30,
+            )
+            self.assertEqual(bad_res["proposal_eval_status"], "patch_apply_failed")
+            self.assertIsNone(bad_res["proposal_visible_pass"])
+            self.assertIsNone(bad_res["proposal_hidden_pass"])
+
+            # Oracle infra error exit codes (124/126/127) -> oracle_infra_error with None hidden outcome
+            for code in (124, 126, 127):
+                infra_res = evaluate_archived_patch(
+                    buggy,
+                    patch,
+                    hidden,
+                    "python3 test_vis.py",
+                    f"exit {code}",
+                    dict(os.environ),
+                    30,
+                )
+                self.assertEqual(infra_res["proposal_eval_status"], "oracle_infra_error")
+                self.assertTrue(infra_res["proposal_visible_pass"])
+                self.assertIsNone(infra_res["proposal_hidden_pass"])
+                self.assertEqual(infra_res["proposal_hidden_exit"], code)
+
+            vis_infra = evaluate_archived_patch(
+                buggy,
+                patch,
+                hidden,
+                "exit 127",
+                "python3 test_hidden.py",
+                dict(os.environ),
+                30,
+            )
+            self.assertEqual(vis_infra["proposal_eval_status"], "oracle_infra_error")
+            self.assertIsNone(vis_infra["proposal_visible_pass"])
+            self.assertIsNone(vis_infra["proposal_hidden_pass"])
+
+    def test_scorecard_emits_stage1_calibration_metrics_and_rescore_ignores_binary_mismatch(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import Mock
+        import hashlib
+        from run_pilot import audit_metrics, write_scorecard
+        import rescore_pilot
+
+        # Audit metric extraction: structured fields + legacy log fallback
+        ev_trunc = [
+            {"event": "candidate_selected", "ms": 1000},
+            {"event": "winner_audit", "ms": 11000, "status": "unavailable", "audit_ms": 10000, "unavailable_reason": "truncated"},
+        ]
+        self.assertEqual(
+            audit_metrics(ev_trunc),
+            {"audit_unavailable_reason": "truncated", "audit_elapsed_s": 10.0, "audit_log_truncated_salvage": False},
+        )
+        ev_legacy_parse = [
+            {"event": "candidate_selected", "ms": 2000},
+            {"event": "winner_audit", "ms": 7000, "status": "unavailable"},
+        ]
+        legacy_log = (
+            "=== stdout ===\n"
+            "[swarm run-1-1-0] Auditor unavailable (Adversarial auditor did not return valid JSON: err), policy=gate\n"
+            "=== stderr ===\n"
+            "[mlx port=8080] finish=stop tokens=200/512 cached=0 reasoning_bytes=0 content=\"{\\\"approved\\\": false}\"\n"
+        )
+        self.assertEqual(
+            audit_metrics(ev_legacy_parse, legacy_log),
+            {"audit_unavailable_reason": "parse_error", "audit_elapsed_s": 5.0, "audit_log_truncated_salvage": False},
+        )
+        ev_legacy_salvage = [
+            {"event": "candidate_selected", "ms": 2000},
+            {"event": "winner_audit", "ms": 7000, "status": "vetoed"},
+        ]
+        legacy_salvage_log = (
+            "=== stdout ===\n"
+            "[swarm run-1-1-0] Stage 5: Adversarial Auditor reviewing worker 0 diff...\n"
+            "=== SWARM SUMMARY ===\n"
+            "=== stderr ===\n"
+            "[mlx port=8080] finish=length tokens=512/512 cached=0 reasoning_bytes=0 content=\"{\\\"approved\\\": false, \\\"findings\\\": [\\\"{}\\\""
+        )
+        self.assertEqual(
+            audit_metrics(ev_legacy_salvage, legacy_salvage_log),
+            {"audit_unavailable_reason": None, "audit_elapsed_s": 5.0, "audit_log_truncated_salvage": True},
+        )
+
+        # Scorecard renders all 4 Stage 1 metrics cleanly
+        rows = [
+            dict(
+                arm="gate", task_id="t1", experiment="e1", elapsed_s=12.0,
+                visible_pass=True, hidden_pass=True, verified_solve=True,
+                false_accept=False, unpinned_apply=False, applied=True,
+                winner_audit="approved", audit_elapsed_s=4.0,
+                audit_unavailable_reason=None,
+                proposal_visible_pass=True, proposal_hidden_pass=True, proposal_eval_status="evaluated",
+            ),
+            dict(
+                arm="gate", task_id="t2", experiment="e1", elapsed_s=20.0,
+                visible_pass=False, hidden_pass=False, verified_solve=False,
+                false_accept=False, unpinned_apply=False, applied=False,
+                winner_audit="vetoed", audit_elapsed_s=6.0,
+                audit_unavailable_reason=None,
+                proposal_visible_pass=True, proposal_hidden_pass=True, proposal_eval_status="evaluated",
+            ),
+            dict(
+                arm="gate", task_id="t3", experiment="e1", elapsed_s=30.0,
+                visible_pass=False, hidden_pass=False, verified_solve=False,
+                false_accept=False, unpinned_apply=False, applied=False,
+                winner_audit="unavailable", audit_elapsed_s=10.0,
+                audit_unavailable_reason="truncated",
+                proposal_visible_pass=None, proposal_hidden_pass=None, proposal_eval_status="patch_apply_failed",
+            ),
+        ]
+        out = Mock()
+        write_scorecard(rows, out, {}, None)
+        card = out.write_text.call_args.args[0]
+        self.assertIn("## Verification and audit calibration", card)
+        self.assertIn("1/1 (100.0%)", card)       # applied_precision
+        self.assertIn("1/1 (100.0%) (+1 unk)", card)  # wrong_blocks excludes patch_apply_failed
+        self.assertIn("1/3 (33.3%) [1/0/0]", card)    # unavailable_rate split [trunc/parse/other]
+        self.assertIn("10.00s (20.0s/2)", card)       # audit_s_per_verdict
+
+        # Re-score works on historical binary SHA mismatch without mutating source directory
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite = root / "suite"
+            tdir = suite / "tasks" / "t1"
+            (tdir / "buggy").mkdir(parents=True)
+            (tdir / "buggy" / "mod.py").write_text("def add(a, b):\n    return a - b\n")
+            (tdir / "buggy" / "test_vis.py").write_text("from mod import add\nassert add(2, 0) == 2\n")
+            (tdir / "test_hidden.py").write_text("from mod import add\nassert add(2, 3) == 5\n")
+            meta = dict(
+                task_id="t1", language="python", category="unit", holdout=False,
+                target_files=["mod.py"], prompt="fix add",
+                visible_oracle="python3 test_vis.py", hidden_oracle="python3 test_hidden.py",
+            )
+            (suite / "manifest.json").write_text(json.dumps([meta]))
+            inputs = {
+                "manifest.json": hashlib.sha256((suite / "manifest.json").read_bytes()).hexdigest(),
+                "tasks/t1/buggy/mod.py": hashlib.sha256((tdir / "buggy/mod.py").read_bytes()).hexdigest(),
+                "tasks/t1/buggy/test_vis.py": hashlib.sha256((tdir / "buggy/test_vis.py").read_bytes()).hexdigest(),
+                "tasks/t1/test_hidden.py": hashlib.sha256((tdir / "test_hidden.py").read_bytes()).hexdigest(),
+            }
+            exp_dir = root / "hist_exp"
+            (exp_dir / "logs" / "gate").mkdir(parents=True)
+            patch_text = (
+                "# mlx-swarm-base-tree: " + "1" * 40 + "\n"
+                "diff --git a/mod.py b/mod.py\n"
+                "--- a/mod.py\n"
+                "+++ b/mod.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def add(a, b):\n"
+                "-    return a - b\n"
+                "+    return a + b\n"
+            )
+            patch_sha = hashlib.sha256(patch_text.encode()).hexdigest()
+            (exp_dir / "logs" / "gate" / "t1.patch").write_text(patch_text)
+            (exp_dir / "logs" / "gate" / "t1.json").write_text(json.dumps({
+                "id": "run-1-1-0",
+                "events": [
+                    {"event": "settings", "audit": True, "audit_policy": "gate"},
+                    {"event": "candidate_selected", "ms": 100, "candidate_rev": "c1", "base_tree": "1" * 40, "patch_sha256": patch_sha},
+                    {"event": "winner_audit", "ms": 2100, "status": "vetoed", "candidate_rev": "c1", "base_tree": "1" * 40, "patch_sha256": patch_sha},
+                    {"event": "application", "ms": 2110, "outcome": "not_applied", "candidate_rev": "c1", "base_tree": "1" * 40, "patch_sha256": patch_sha},
+                ],
+                "applied": False,
+                "solved": False,
+                "audit": "vetoed",
+                "completion_tokens": 50,
+            }))
+            (exp_dir / "experiment.json").write_text(json.dumps({
+                "experiment": "hist123",
+                "binary_sha256": "0" * 64,  # deliberately nonexistent historical binary hash
+                "inputs": inputs,
+                "tasks": [meta],
+                "arms": ["gate:--strategy adaptive --audit-policy gate --apply"],
+            }))
+            (exp_dir / "pilot_runs.jsonl").write_text(json.dumps({
+                "experiment": "hist123", "arm": "gate", "task_id": "t1",
+                "files_changed": [], "exit_code": 1, "timed_out": False, "elapsed_s": 2.2,
+                "visible_pass": False, "hidden_pass": False, "verified_solve": False,
+                "false_accept": False, "unpinned_apply": False,
+                "audit_policy": "gate", "winner_audit": "vetoed", "patch_sha256": patch_sha,
+            }) + "\n")
+
+            before = {str(p.relative_to(exp_dir)): p.read_bytes() for p in sorted(exp_dir.rglob("*")) if p.is_file()}
+            derived = root / "derived"
+            manifest = rescore_pilot.rescore_experiment(
+                exp_dir, derived, suite=suite, skip_counterfield=True
+            )
+            after = {str(p.relative_to(exp_dir)): p.read_bytes() for p in sorted(exp_dir.rglob("*")) if p.is_file()}
+            self.assertEqual(before, after)
+            self.assertEqual(manifest["proposal_eval_status_counts"], {"evaluated": 1})
+            replay_row = json.loads((derived / "replay.jsonl").read_text())
+            self.assertTrue(replay_row["proposal_hidden_pass"])
+            self.assertIn("1/1 (100.0%)", (derived / "SCORECARD.md").read_text())
+            with self.assertRaises(ValueError):
+                rescore_pilot.rescore_experiment(exp_dir, exp_dir / "sub", suite=suite, skip_counterfield=True)
 

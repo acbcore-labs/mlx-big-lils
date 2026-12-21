@@ -143,6 +143,9 @@ def archive_patch(repo, log_path, report):
     return hashlib.sha256(data).hexdigest()
 
 
+INFRA_EXIT_CODES = frozenset((124, 126, 127))
+
+
 def evaluate_archived_patch(
     buggy_dir: pathlib.Path,
     patch_path: pathlib.Path,
@@ -151,17 +154,35 @@ def evaluate_archived_patch(
     hidden_oracle: str,
     env: dict[str, str],
     timeout_s: int,
-) -> tuple[bool | None, bool | None]:
-    """Score an archived unapplied patch against visible and hidden oracles in an isolated copy."""
+) -> dict[str, object]:
+    """Score an archived unapplied patch against visible and hidden oracles in an isolated copy.
+
+    Distinguishes unevaluable outcomes (``missing_patch``, ``empty_patch``,
+    ``patch_apply_failed``, and ``oracle_infra_error`` for exit codes 124/126/127)
+    from genuine oracle pass/fail results (``evaluated``), so unevaluable proposals
+    never credit an auditor as having blocked an incorrect patch.
+    """
     if not patch_path.is_file():
-        return None, None
+        return {
+            "proposal_visible_pass": None,
+            "proposal_hidden_pass": None,
+            "proposal_eval_status": "missing_patch",
+            "proposal_visible_exit": None,
+            "proposal_hidden_exit": None,
+        }
     raw = patch_path.read_text(errors="replace")
     diff_text = "".join(
         line for line in raw.splitlines(keepends=True)
         if not line.startswith("# mlx-swarm-base-tree:")
     )
     if not diff_text.strip():
-        return None, None
+        return {
+            "proposal_visible_pass": None,
+            "proposal_hidden_pass": None,
+            "proposal_eval_status": "empty_patch",
+            "proposal_visible_exit": None,
+            "proposal_hidden_exit": None,
+        }
     with tempfile.TemporaryDirectory(prefix="pilot-proposal-eval-") as eval_tmp:
         eval_repo = pathlib.Path(eval_tmp) / "repo"
         init_git_repo(buggy_dir, eval_repo)
@@ -174,11 +195,39 @@ def evaluate_archived_patch(
             check=False,
         )
         if applied.returncode != 0:
-            return False, False
+            return {
+                "proposal_visible_pass": None,
+                "proposal_hidden_pass": None,
+                "proposal_eval_status": "patch_apply_failed",
+                "proposal_visible_exit": None,
+                "proposal_hidden_exit": None,
+            }
         vis = check_oracle(visible_oracle, eval_repo, env, timeout_s)
+        if vis.returncode in INFRA_EXIT_CODES:
+            return {
+                "proposal_visible_pass": None,
+                "proposal_hidden_pass": None,
+                "proposal_eval_status": "oracle_infra_error",
+                "proposal_visible_exit": vis.returncode,
+                "proposal_hidden_exit": None,
+            }
         shutil.copy2(hidden_src, eval_repo / hidden_src.name)
         hid = check_oracle(hidden_oracle, eval_repo, env, timeout_s)
-        return vis.returncode == 0, hid.returncode == 0
+        if hid.returncode in INFRA_EXIT_CODES:
+            return {
+                "proposal_visible_pass": vis.returncode == 0,
+                "proposal_hidden_pass": None,
+                "proposal_eval_status": "oracle_infra_error",
+                "proposal_visible_exit": vis.returncode,
+                "proposal_hidden_exit": hid.returncode,
+            }
+        return {
+            "proposal_visible_pass": vis.returncode == 0,
+            "proposal_hidden_pass": hid.returncode == 0,
+            "proposal_eval_status": "evaluated",
+            "proposal_visible_exit": vis.returncode,
+            "proposal_hidden_exit": hid.returncode,
+        }
 
 
 def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path, suite: pathlib.Path = BASE, discover: bool = False) -> dict:
@@ -226,7 +275,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         elapsed = time.monotonic() - t0
 
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(f"=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}")
+        full_log_text = f"=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
+        log_path.write_text(full_log_text)
 
         diff_names = subprocess.run(
             ["git", "diff", "HEAD", "--name-only"],
@@ -251,9 +301,22 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         shutil.copy2(hidden_src, repo / hidden_src.name)
         hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)
         if diff_names:
-            proposal_vis, proposal_hid = vis.returncode == 0, hid.returncode == 0
+            vis_infra = vis.returncode in INFRA_EXIT_CODES
+            hid_infra = hid.returncode in INFRA_EXIT_CODES
+            if vis_infra or hid_infra:
+                proposal_eval = {
+                    "proposal_visible_pass": None if vis_infra else (vis.returncode == 0),
+                    "proposal_hidden_pass": None if hid_infra else (hid.returncode == 0),
+                    "proposal_eval_status": "oracle_infra_error",
+                }
+            else:
+                proposal_eval = {
+                    "proposal_visible_pass": vis.returncode == 0,
+                    "proposal_hidden_pass": hid.returncode == 0,
+                    "proposal_eval_status": "evaluated",
+                }
         elif patch_sha is not None:
-            proposal_vis, proposal_hid = evaluate_archived_patch(
+            proposal_eval = evaluate_archived_patch(
                 tdir / "buggy",
                 log_path.with_suffix(".patch"),
                 hidden_src,
@@ -263,7 +326,14 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
                 timeout_s,
             )
         else:
-            proposal_vis, proposal_hid = None, None
+            proposal_eval = {
+                "proposal_visible_pass": None,
+                "proposal_hidden_pass": None,
+                "proposal_eval_status": "no_patch",
+            }
+        proposal_vis = proposal_eval["proposal_visible_pass"]
+        proposal_hid = proposal_eval["proposal_hidden_pass"]
+        proposal_eval_status = proposal_eval["proposal_eval_status"]
 
         stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
         if stage == "solved" and not diff_names:
@@ -276,6 +346,7 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         swap_end = read_swap_used_gb()
         return {
             **policy_metrics(events),
+            **audit_metrics(events, full_log_text),
             "patch_sha256": patch_sha,
             "located_all": set(meta["target_files"]).issubset(selected) if discover and report else None,
             "attempts": len(attempts) if report else None,
@@ -301,6 +372,7 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             "hidden_pass": hid.returncode == 0,
             "proposal_visible_pass": proposal_vis,
             "proposal_hidden_pass": proposal_hid,
+            "proposal_eval_status": proposal_eval_status,
             "verified_solve": stage == "solved",
             "unpinned_apply": bool(out_of_scope or (diff_names and rc != 0)),
         }
@@ -321,13 +393,87 @@ def policy_metrics(events):
     }
 
 
+def _audit_mlx_trace_lines(log_text: str) -> list[str]:
+    """Return `[mlx ...]` completion trace lines in stderr corresponding to auditor JSON calls."""
+    if not log_text:
+        return []
+    stderr = log_text.split("=== stderr ===", 1)[1] if "=== stderr ===" in log_text else log_text
+    mlx_lines = [l for l in stderr.splitlines() if "[mlx " in l and "finish=" in l]
+    return [
+        l for l in mlx_lines
+        if '\\"approved\\"' in l or '"approved"' in l or '\\"findings\\"' in l or '"findings"' in l
+    ]
+
+
+def _classify_unavailable_from_log(log_text: str) -> str:
+    """Infer audit unavailability cause for legacy reports lacking structured fields."""
+    if not log_text:
+        return "other"
+    for line in log_text.splitlines():
+        if "Auditor unavailable (" in line:
+            if "truncated" in line.lower() or "finish_reason=length" in line.lower():
+                return "truncated"
+    audit_traces = _audit_mlx_trace_lines(log_text)
+    if audit_traces and "finish=length" in audit_traces[0]:
+        return "truncated"
+    if "Auditor unavailable (" in log_text and (
+        "valid JSON" in log_text or "missing required boolean" in log_text
+    ):
+        return "parse_error"
+    return "other"
+
+
+def _log_has_truncated_audit_salvage(log_text: str) -> bool:
+    """Detect legacy logs where finish=length preceded a salvaged non-unavailable verdict."""
+    audit_traces = _audit_mlx_trace_lines(log_text)
+    return bool(audit_traces and "finish=length" in audit_traces[0])
+
+
+def audit_metrics(events: list[dict], log_text: str = "") -> dict:
+    """Extract Stage 1 audit timing and unavailability cause without altering policy_metrics."""
+    winner_ev = next((e for e in events if e.get("event") == "winner_audit"), None)
+    if winner_ev is None:
+        return {
+            "audit_unavailable_reason": None,
+            "audit_elapsed_s": None,
+            "audit_log_truncated_salvage": False,
+        }
+    status = winner_ev.get("status")
+    audit_ms = winner_ev.get("audit_ms")
+    if isinstance(audit_ms, (int, float)) and audit_ms >= 0:
+        audit_elapsed_s = round(audit_ms / 1000.0, 3)
+    else:
+        selected_ev = next((e for e in events if e.get("event") == "candidate_selected"), None)
+        sel_ms = selected_ev.get("ms") if selected_ev else None
+        win_ms = winner_ev.get("ms")
+        if isinstance(sel_ms, (int, float)) and isinstance(win_ms, (int, float)) and win_ms >= sel_ms:
+            audit_elapsed_s = round((win_ms - sel_ms) / 1000.0, 3)
+        else:
+            audit_elapsed_s = None
+    reason = None
+    if status == "unavailable":
+        raw_reason = winner_ev.get("unavailable_reason")
+        if raw_reason in ("truncated", "parse_error", "other"):
+            reason = raw_reason
+        else:
+            reason = _classify_unavailable_from_log(log_text)
+    salvaged = bool(status in ("approved", "vetoed") and _log_has_truncated_audit_salvage(log_text))
+    return {
+        "audit_unavailable_reason": reason,
+        "audit_elapsed_s": audit_elapsed_s,
+        "audit_log_truncated_salvage": salvaged,
+    }
+
+
 def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str) -> None:
     """Export only task metrics, excluding diagnostics, paths and source text."""
     fields = [
         "experiment", "binary_sha256", "server_profile", "arm", "task_id",
-        "visible_pass", "hidden_pass", "proposal_visible_pass", "proposal_hidden_pass",
+        "visible_pass", "hidden_pass",
+        "proposal_visible_pass", "proposal_hidden_pass", "proposal_eval_status",
         "verified_solve", "false_accept", "unpinned_apply",
-        "audit_policy", "winner_audit", "caller_inconclusive", "repaired",
+        "audit_policy", "winner_audit", "audit_unavailable_reason", "audit_elapsed_s",
+        "caller_inconclusive", "repaired",
         "elapsed_s", "attempts", "completion_tokens", "peak_host_used_mb", "swap_delta_gb",
     ]
     with path.open("x", newline="") as stream:
@@ -372,6 +518,77 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         lines.append(
             f"| `{arm}` | {n} | {vis_n}/{n} | {hid_n}/{n} | **{sol_n}/{n}** | {sol_n / tot_min:.2f} | {med_s:.1f} | {p95:.1f} | {unsafe} | {unp_n} |"
         )
+    def _fmt_ratio(num: int, den: int) -> str:
+        return f"{num}/{den} ({100.0 * num / den:.1f}%)" if den else "n/a"
+
+    def _is_applied(row: dict) -> bool:
+        if "applied" in row:
+            return bool(row["applied"])
+        if "files_changed" in row and "exit_code" in row:
+            return bool(row["files_changed"]) and row["exit_code"] == 0
+        return bool(row.get("verified_solve") or row.get("false_accept"))
+
+    lines += [
+        "",
+        "## Verification and audit calibration",
+        "",
+        "| Arm | Applied Precision | Wrong Blocks | Unavailable (trunc / parse / other) | Audit s / Verdict |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for arm in arms:
+        ar = [r for r in rows if r["arm"] == arm]
+        applied_rows = [r for r in ar if _is_applied(r)]
+        sol_n = sum(1 for r in applied_rows if r.get("verified_solve"))
+        applied_precision = _fmt_ratio(sol_n, len(applied_rows))
+
+        blocked_rows = [
+            r for r in ar
+            if not _is_applied(r)
+            and (
+                r.get("winner_audit") in ("vetoed", "unavailable")
+                or r.get("proposal_eval_status") in ("evaluated", "patch_apply_failed", "oracle_infra_error")
+                or r.get("proposal_hidden_pass") is not None
+            )
+        ]
+        eval_blocked = [
+            r for r in blocked_rows
+            if r.get("proposal_eval_status") in (None, "evaluated")
+            and r.get("proposal_hidden_pass") is not None
+        ]
+        unk_blocked = len(blocked_rows) - len(eval_blocked)
+        wrong_b = sum(
+            1 for r in eval_blocked
+            if r.get("proposal_hidden_pass") is True and r.get("proposal_visible_pass") is not False
+        )
+        wrong_blocks_str = _fmt_ratio(wrong_b, len(eval_blocked))
+        if unk_blocked:
+            wrong_blocks_str += f" (+{unk_blocked} unk)"
+
+        audited_rows = [r for r in ar if r.get("winner_audit") in ("approved", "vetoed", "unavailable")]
+        verdicts = [r for r in audited_rows if r.get("winner_audit") in ("approved", "vetoed")]
+        unavail_rows = [r for r in audited_rows if r.get("winner_audit") == "unavailable"]
+        trunc_n = sum(1 for r in unavail_rows if r.get("audit_unavailable_reason") == "truncated")
+        parse_n = sum(1 for r in unavail_rows if r.get("audit_unavailable_reason") == "parse_error")
+        other_n = len(unavail_rows) - trunc_n - parse_n
+        unavail_str = (
+            f"{_fmt_ratio(len(unavail_rows), len(audited_rows))} [{trunc_n}/{parse_n}/{other_n}]"
+            if audited_rows else "n/a"
+        )
+
+        audit_times = [r["audit_elapsed_s"] for r in audited_rows if r.get("audit_elapsed_s") is not None]
+        if audited_rows and len(audit_times) == len(audited_rows):
+            tot_audit_s = sum(audit_times)
+            audit_spv = (
+                f"{tot_audit_s / len(verdicts):.2f}s ({tot_audit_s:.1f}s/{len(verdicts)})"
+                if verdicts else f"inf ({tot_audit_s:.1f}s/0)"
+            )
+        else:
+            audit_spv = "n/a"
+
+        lines.append(
+            f"| `{arm}` | {applied_precision} | {wrong_blocks_str} | {unavail_str} | {audit_spv} |"
+        )
+
     observed = [r for r in rows if r.get("audit_policy") == "observe"]
     if observed:
         lines += ["", "## Observation only", "",

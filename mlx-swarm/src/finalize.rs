@@ -331,9 +331,297 @@ fn parse_hunk_old_start(header: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
+/// Returns true if a trimmed Rust line starts with a test attribute
+/// (`#[cfg(test)]`, `#[test]`, `#[tokio::test]`, `#[async_std::test]`, etc.).
+fn is_rust_test_attr(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("#[") else {
+        return false;
+    };
+    let Some(inner) = rest.split(']').next() else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner == "cfg(test)" || inner == "test" {
+        return true;
+    }
+    let path = inner.split('(').next().unwrap_or(inner).trim();
+    path == "test" || path.ends_with("::test") || path == "test_case" || path.ends_with("::test_case")
+}
+
+/// Counts `#` characters starting at `pos` in `bytes`.
+fn count_hashes(bytes: &[u8], mut pos: usize) -> usize {
+    let start = pos;
+    while pos < bytes.len() && bytes[pos] == b'#' {
+        pos += 1;
+    }
+    pos - start
+}
+
+/// Attempts to consume a Rust string, raw string, char literal, or comment starting at `pos`.
+/// Returns `Some(new_pos)` if one was consumed (advancing `line` for any newlines inside),
+/// or `None` if `bytes[pos]` is normal code.
+fn skip_rust_non_code(bytes: &[u8], pos: usize, line: &mut usize) -> Option<usize> {
+    let b = bytes[pos];
+    // Line comment `// ...`
+    if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+        let mut i = pos + 2;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                *line += 1;
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+    // Nested block comment `/* ... */`
+    if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+        let mut i = pos + 2;
+        let mut depth = 1usize;
+        while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                depth += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    *line += 1;
+                }
+                i += 1;
+            }
+        }
+        return Some(i);
+    }
+    // Raw string literal: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`
+    let raw_start = if b == b'r' {
+        Some(pos + 1)
+    } else if matches!(b, b'b' | b'c') && bytes.get(pos + 1) == Some(&b'r') {
+        Some(pos + 2)
+    } else {
+        None
+    };
+    if let Some(after_r) = raw_start {
+        // Avoid matching identifier suffixes like `for"..."` or `bar"..."`.
+        let prev_is_ident = pos > 0 && {
+            let p = bytes[pos - 1];
+            p.is_ascii_alphanumeric() || p == b'_'
+        };
+        if !prev_is_ident {
+            let hashes = count_hashes(bytes, after_r);
+            if bytes.get(after_r + hashes) == Some(&b'"') {
+                let mut i = after_r + hashes + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        *line += 1;
+                    } else if bytes[i] == b'"' && count_hashes(bytes, i + 1) >= hashes {
+                        return Some(i + 1 + hashes);
+                    }
+                    i += 1;
+                }
+                return Some(bytes.len());
+            }
+        }
+    }
+    // Normal string literal `"..."` or byte/c string `b"..."` / `c"..."`
+    let str_start = if b == b'"' {
+        Some(pos + 1)
+    } else if matches!(b, b'b' | b'c') && bytes.get(pos + 1) == Some(&b'"') {
+        let prev_is_ident = pos > 0 && {
+            let p = bytes[pos - 1];
+            p.is_ascii_alphanumeric() || p == b'_'
+        };
+        if !prev_is_ident {
+            Some(pos + 2)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(mut i) = str_start {
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        *line += 1;
+                    }
+                    i += 2;
+                }
+                b'"' => return Some(i + 1),
+                b'\n' => {
+                    *line += 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        return Some(bytes.len());
+    }
+    // Char literal `'a'`, `'\n'`, `'\x41'`, `'\u{...}'` (must not swallow lifetimes like `'a`).
+    if b == b'\'' {
+        let mut i = pos + 1;
+        if bytes.get(i) == Some(&b'\\') {
+            i += 1;
+            if bytes.get(i) == Some(&b'u') && bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'}' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'}') && bytes.get(i + 1) == Some(&b'\'') {
+                    return Some(i + 2);
+                }
+            } else if bytes.get(i) == Some(&b'x')
+                && i + 3 < bytes.len()
+                && bytes[i + 3] == b'\''
+            {
+                return Some(i + 4);
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                return Some(i + 2);
+            }
+        } else if i < bytes.len() && bytes[i] != b'\n' {
+            // Handle single UTF-8 scalar char literal (e.g. `'🦀'`, `'{'`).
+            if let Ok(rest_str) = std::str::from_utf8(&bytes[i..]) {
+                if let Some(ch) = rest_str.chars().next() {
+                    let after_ch = i + ch.len_utf8();
+                    if bytes.get(after_ch) == Some(&b'\'') {
+                        return Some(after_ch + 1);
+                    }
+                }
+            }
+        }
+        // Lifetime (e.g. `&'a str`), not a char literal — leave as code.
+        return None;
+    }
+    None
+}
+
+/// Computes brace-balanced 1-indexed inclusive `(start_line, end_line)` spans for every
+/// Rust `#[cfg(test)]` item and standalone `#[test]` / `#[<path>::test]` item in `source`.
+/// Respects strings, raw strings, char literals (without breaking on lifetimes), line comments,
+/// and nested block comments.
+pub fn rust_test_spans(source: &str) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut at_line_start = true;
+
+    while i < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, i, &mut line) {
+            at_line_start = bytes[next.saturating_sub(1)] == b'\n';
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if at_line_start && matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        if at_line_start && b == b'#' {
+            let line_end = source[i..]
+                .find('\n')
+                .map(|off| i + off)
+                .unwrap_or(bytes.len());
+            let trimmed = source[i..line_end].trim_start();
+            if is_rust_test_attr(trimmed) {
+                let start_line = line;
+                // Advance past the attribute itself (handles `#[test] fn foo() { ... }` on one line
+                // as well as multi-line stacked attributes).
+                let mut j = i;
+                let mut bracket_depth = 0usize;
+                while j < bytes.len() {
+                    if let Some(next) = skip_rust_non_code(bytes, j, &mut line) {
+                        j = next;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'[' => bracket_depth += 1,
+                        b']' => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            if bracket_depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        b'\n' => line += 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                // Now scan forward skipping any stacked attributes/headers until the item's
+                // brace-balanced `{ ... }` block closes or a `;` terminates a decl item.
+                let mut brace_depth = 0usize;
+                let mut entered_brace = false;
+                let mut attr_bracket_depth = 0usize;
+                while j < bytes.len() {
+                    if let Some(next) = skip_rust_non_code(bytes, j, &mut line) {
+                        j = next;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'\n' => line += 1,
+                        b'#' if !entered_brace && attr_bracket_depth == 0 => {
+                            if bytes.get(j + 1) == Some(&b'[') {
+                                attr_bracket_depth = 1;
+                                j += 2;
+                                continue;
+                            }
+                        }
+                        b'[' if !entered_brace && attr_bracket_depth > 0 => {
+                            attr_bracket_depth += 1;
+                        }
+                        b']' if !entered_brace && attr_bracket_depth > 0 => {
+                            attr_bracket_depth -= 1;
+                        }
+                        b'{' if attr_bracket_depth == 0 => {
+                            brace_depth += 1;
+                            entered_brace = true;
+                        }
+                        b'}' if entered_brace => {
+                            brace_depth -= 1;
+                            if brace_depth == 0 {
+                                spans.push((start_line, line));
+                                j += 1;
+                                break;
+                            }
+                        }
+                        b';' if !entered_brace && attr_bracket_depth == 0 => {
+                            spans.push((start_line, line));
+                            j += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                // Unterminated test block extends through EOF so edits inside it stay blocked.
+                if entered_brace && brace_depth > 0 {
+                    spans.push((start_line, line));
+                }
+                at_line_start = j > 0 && bytes[j - 1] == b'\n';
+                i = j;
+                continue;
+            }
+        }
+        at_line_start = false;
+        i += 1;
+    }
+
+    spans
+}
+
 /// Rejects diffs that modify test files (`test_*`, `*_test.*`, `tests/`) or inline test regions
-/// (such as Rust `#[cfg(test)]` modules). Used to prevent post-audit repair from weakening
-/// or flipping existing test assertions to appease a faulty audit finding.
+/// (such as brace-balanced Rust `#[cfg(test)]` items and standalone `#[test]` / `#[tokio::test]`
+/// functions). Used to prevent post-audit repair from weakening or flipping existing test
+/// assertions to appease a faulty audit finding.
 pub fn check_no_test_edits(
     changed_paths: &[String],
     diff: &str,
@@ -349,24 +637,21 @@ pub fn check_no_test_edits(
         }
     }
 
-    // Map normalized path -> first 1-indexed line containing `#[cfg(test)]` in base snapshot.
-    let mut cfg_test_lines: std::collections::BTreeMap<&str, usize> =
+    // Map normalized path -> brace-balanced 1-indexed inclusive (start, end) test spans.
+    let mut test_spans_by_path: std::collections::BTreeMap<&str, Vec<(usize, usize)>> =
         std::collections::BTreeMap::new();
     for (path, body) in base_snapshots {
         let norm = path.trim_start_matches("./");
         if norm.ends_with(".rs") {
-            if let Some((idx, _)) = body
-                .lines()
-                .enumerate()
-                .find(|(_, line)| line.trim_start().starts_with("#[cfg(test)]"))
-            {
-                cfg_test_lines.insert(norm, idx + 1);
+            let spans = rust_test_spans(body);
+            if !spans.is_empty() {
+                test_spans_by_path.insert(norm, spans);
             }
         }
     }
 
     let mut current_path: Option<&str> = None;
-    let mut current_cfg_test_line: Option<usize> = None;
+    let mut current_spans: &[(usize, usize)] = &[];
     let mut old_line: usize = 0;
     let mut in_hunk = false;
 
@@ -380,7 +665,10 @@ pub fn check_no_test_edits(
                 });
             }
             current_path = Some(norm);
-            current_cfg_test_line = cfg_test_lines.get(norm).copied();
+            current_spans = test_spans_by_path
+                .get(norm)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
             in_hunk = false;
             continue;
         }
@@ -397,10 +685,10 @@ pub fn check_no_test_edits(
             continue;
         }
         if let Some(removed) = line.strip_prefix('-') {
-            if current_cfg_test_line.is_some_and(|start| old_line >= start)
-                || removed.trim_start().starts_with("#[cfg(test)]")
-                || removed.trim_start().starts_with("#[test]")
-            {
+            let in_span = current_spans
+                .iter()
+                .any(|&(start, end)| old_line >= start && old_line <= end);
+            if in_span || is_rust_test_attr(removed.trim_start()) {
                 let target = current_path.unwrap_or("<unknown>");
                 return Err(PinViolation {
                     pin: "no_test_edits",
@@ -411,10 +699,12 @@ pub fn check_no_test_edits(
             }
             old_line += 1;
         } else if let Some(added) = line.strip_prefix('+') {
-            if current_cfg_test_line.is_some_and(|start| old_line >= start)
-                || added.trim_start().starts_with("#[cfg(test)]")
-                || added.trim_start().starts_with("#[test]")
-            {
+            // An insertion at `old_line == start` lands immediately *before* the test attribute;
+            // insertions strictly inside `(start, end]` modify the test item itself.
+            let in_span = current_spans
+                .iter()
+                .any(|&(start, end)| old_line > start && old_line <= end);
+            if in_span || is_rust_test_attr(added.trim_start()) {
                 let target = current_path.unwrap_or("<unknown>");
                 return Err(PinViolation {
                     pin: "no_test_edits",
@@ -486,5 +776,147 @@ mod tests {
             &[("src/lib.rs".to_string(), base_rs.to_string())],
         )
         .is_ok());
+    }
+
+    #[test]
+    fn rust_test_spans_block_standalone_tests_and_allow_prod_after_closed_cfg_test() {
+        // Standalone #[test] and #[tokio::test] without #[cfg(test)]
+        let standalone = "\
+pub fn add(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+#[test]
+fn checks_add() {
+    assert_eq!(add(1, 2), 3);
+}
+
+#[tokio::test]
+#[should_panic]
+async fn checks_async() {
+    assert_eq!(add(2, 2), 5);
+}
+
+pub fn prod_after() -> i32 {
+    42
+}
+";
+        assert_eq!(rust_test_spans(standalone), vec![(5, 8), (10, 14)]);
+
+        // Editing assertion body inside standalone #[test] -> BLOCKED
+        let edit_standalone = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -5,4 +5,4 @@
+ #[test]
+ fn checks_add() {
+-    assert_eq!(add(1, 2), 3);
++    assert_eq!(add(1, 2), -1);
+ }
+";
+        let err = check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            edit_standalone,
+            &[("src/lib.rs".to_string(), standalone.to_string())],
+        )
+        .unwrap_err();
+        assert_eq!(err.pin, "no_test_edits");
+
+        // Editing assertion body inside standalone #[tokio::test] -> BLOCKED
+        let edit_tokio = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -11,4 +11,4 @@
+ #[should_panic]
+ async fn checks_async() {
+-    assert_eq!(add(2, 2), 5);
++    assert_eq!(add(2, 2), 0);
+ }
+";
+        assert!(check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            edit_tokio,
+            &[("src/lib.rs".to_string(), standalone.to_string())],
+        )
+        .is_err());
+
+        // Production edit AFTER a closed #[cfg(test)] mod with tricky strings/comments/lifetimes -> ALLOWED
+        let tricky = "\
+#[cfg(test)]
+mod tests {
+    fn helper<'a>(s: &'a str) -> &'a str {
+        let _brace_in_str = \"}\";
+        let _brace_in_raw = r#\"}\" \"#;
+        let _brace_in_char = '}';
+        // }
+        /* outer /* nested } */ still comment } */
+        s
+    }
+    #[test]
+    fn inside_mod() {
+        assert_eq!(helper(\"x\"), \"x\");
+    }
+}
+
+pub fn after_tests(x: i32) -> i32 {
+    x + 1
+}
+";
+        assert_eq!(rust_test_spans(tricky), vec![(1, 15)]);
+
+        let edit_after = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,4 +16,4 @@
+ 
+ pub fn after_tests(x: i32) -> i32 {
+-    x + 1
++    x + 2
+ }
+";
+        assert!(check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            edit_after,
+            &[("src/lib.rs".to_string(), tricky.to_string())],
+        )
+        .is_ok());
+
+        // Adding a production line immediately after the closing `}` (line 15 -> insert at 16) -> ALLOWED
+        let add_after = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -14,2 +14,3 @@
+     }
+ }
++pub fn newly_added() {}
+";
+        assert!(check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            add_after,
+            &[("src/lib.rs".to_string(), tricky.to_string())],
+        )
+        .is_ok());
+
+        // Editing line 13 inside tricky #[cfg(test)] (after bogus `}` in strings/comments) -> BLOCKED
+        let edit_inside = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,3 +12,3 @@
+     fn inside_mod() {
+-        assert_eq!(helper(\"x\"), \"x\");
++        assert_eq!(helper(\"x\"), \"y\");
+     }
+";
+        assert!(check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            edit_inside,
+            &[("src/lib.rs".to_string(), tricky.to_string())],
+        )
+        .is_err());
     }
 }

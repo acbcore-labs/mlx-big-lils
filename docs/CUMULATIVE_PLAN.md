@@ -28,12 +28,12 @@ No audit policy may be promoted to default unless it clears **all** gates below 
 | Incorrect candidates detected | Demonstrable improvement over baseline |
 | Independent evaluation | Required on unseen suite before changing production policy |
 
-**Current Verification Baseline (`60f7aff` / `31070b2`):**
+**Current Verification Baseline (Stage 1 offline pass complete):**
 - `cargo clippy --all-targets --offline -- -D warnings`: **PASS (0 warnings)**
-- `cargo test --lib --offline`: **35/35 passed**
-- `cargo test --test integration_tests --offline`: **28/28 passed**
-- `python3 -m unittest discover -s benchmarks/pilot-24`: **16/16 passed** (`11` `test_run_pilot.py` + `5` `test_counterfield.py`)
-- Independent replay of `solo-9b.zAJP06Vc` (32 archived patches): **32/32 agreement**; **11/16** blocked proposals pass hidden tests (**68.75% wrong-block rate**), **5/16** fail hidden tests, **1** replaced candidate unknown; frozen Counterfield recommendations identical.
+- `cargo test --lib --offline`: **37/37 passed**
+- `cargo test --test integration_tests --offline`: **29/29 passed** (includes deterministic R9 dedup/steer/prune test)
+- `python3 -m unittest discover -s benchmarks/pilot-24`: **18/18 passed** (`12` `test_run_pilot.py` + `6` `test_counterfield.py`)
+- Reproducible E1 re-score of `solo-9b.zAJP06Vc` via `benchmarks/pilot-24/rescore_pilot.py`: **16/16** applied agreement, **32** evaluated patches (`3` no-patch), **1** truncated-salvage flag (`adaptive_caller/cpp_06.log`), **11/16** blocked proposals passing hidden tests (**68.75% wrong-block rate**), **5/16** failing hidden tests.
 - Release binary (`mlx-swarm/target/release/mlx-swarm`): **built & current**
 
 ---
@@ -72,21 +72,20 @@ Initial implementation of `RECOMMENDATIONS.md` P0/P2 items (with remaining P0/P1
 ### Stage 1 — Establish a Trustworthy Pre-Merge Checkpoint *(Required before merging to `main`)*
 Close all four independently reproduced P0/P1 gaps, add essential calibration metrics, and lock in reproducible E1 + matched smoke verification:
 
-- [ ] **P0 — Close R2 nested JSON verdict recovery (`mlx-swarm/src/json.rs`, `mlx.rs`)**
-  - Require one complete, unambiguous top-level JSON object for auditor verdicts (strip optional outer markdown fence + whitespace, then `json::parse` the whole object; never scan inside a malformed outer `{` where a nested `{"approved": true}` in a finding could be recovered). Add regression test.
-- [ ] **P0 — Fix R4 Rust test-region boundaries (`mlx-swarm/src/finalize.rs`)**
-  - Compute brace-balanced `(start_line, end_line)` spans for every `#[cfg(test)]` item **and** standalone `#[test]` / `#[tokio::test]` function (respecting string/char literals and comments), instead of marking first `#[cfg(test)]` to EOF. Add regression tests proving standalone `#[test]` assertion edits are blocked and production edits after a closed `#[cfg(test)]` module are allowed.
-- [ ] **P1 — Harden R1 evaluation status & observed blocked metrics (`benchmarks/pilot-24/run_pilot.py`, `export_counterfield.py`)**
-  - Distinguish `patch_apply_failed` and oracle infrastructure errors (`124`/`126`/`127`) from genuine hidden-test failures in `evaluate_archived_patch()` so unevaluable proposals cannot credit an auditor.
-  - Emit explicit **observed blocked-outcome** aggregate metrics in `export_counterfield.py` / `crosstab.json` separate from `fail_closed_gate_sim` (which otherwise reads `0/0` for `single_gate`).
-- [ ] **P1 — Reconcile R3 user-facing config contract (`mlx-swarm/src/main.rs`, `config/*.example.json`, docs)**
-  - Update CLI help (`main.rs`), `config/swarm.example.json`, `config/adaptive.example.json` (and keep `docs/ADAPTIVE.md` / `docs/USAGE_GUIDE.md` in sync) so `off` is consistently documented as the default and `repair` is opt-in.
-- [ ] **Reproducible E1 offline re-score command (`benchmarks/pilot-24/`)**
-  - Add a dedicated offline re-score script/subcommand that scores historical experiment directories (such as `solo-9b.zAJP06Vc`) without mutating original receipts or failing on historical release-binary SHA-256 mismatches, writing derived replay + Counterfield evidence to a separate output directory.
-- [ ] **Deterministic R9 controller test (`mlx-swarm/tests/integration_tests.rs`)**
-  - Add a focused test covering duplicate-diff detection, oracle skip, temperature bump + steering message, and pruning on a second duplicate.
-- [ ] **Pull 4 essential calibration metrics into Stage 1 scorecard (`benchmarks/pilot-24/run_pilot.py`)**
-  - Add `wrong_blocks` (blocked `hidden_pass` ÷ blocked), `unavailable_rate` (split by `truncated` vs `parse_error`), `applied_precision` (`verified_solve` ÷ `applied`), and `audit_s_per_verdict`.
+- [x] **P0 — Close R2 nested JSON verdict recovery (`mlx-swarm/src/json.rs`, `mlx.rs`)**
+  - Added `json::parse_single_object()` and wired `parse_audit_completion()` to it with regression tests blocking nested `{"approved": true}` salvage, trailing tokens, and non-object JSON.
+- [x] **P0 — Fix R4 Rust test-region boundaries (`mlx-swarm/src/finalize.rs`)**
+  - Added brace-balanced `rust_test_spans()` handling comments, raw/byte/c strings, char literals, `#[cfg(test)]` items, and standalone `#[test]`/`#[<path>::test]` functions, with regression tests.
+- [x] **P1 — Harden R1 evaluation status & observed blocked metrics (`benchmarks/pilot-24/run_pilot.py`, `export_counterfield.py`)**
+  - Added structured `proposal_eval_status` (`evaluated`, `missing_patch`, `empty_patch`, `patch_apply_failed`, `oracle_infra_error`) and explicit `rates.observed_blocked` / `blocked_outcomes` / `blocked_eval_statuses` separate from `fail_closed_gate_sim`.
+- [x] **P1 — Reconcile R3 user-facing config contract (`mlx-swarm/src/main.rs`, `config/*.example.json`, `export_counterfield.py`, docs)**
+  - Reconciled CLI help, `swarm.example.json`, `adaptive.example.json`, `_infer_audit_policy_from_flags()`, `docs/ADAPTIVE.md`, and `docs/USAGE_GUIDE.md` to `off` default / `repair` opt-in.
+- [x] **Reproducible E1 offline re-score command (`benchmarks/pilot-24/rescore_pilot.py`)**
+  - Verified live offline against `solo-9b.zAJP06Vc` without mutating original receipts (`16/16` applied agreement, `11/16` wrong blocks = `68.75%`, `1` truncated-salvage flag).
+- [x] **Deterministic R9 controller test (`mlx-swarm/tests/integration_tests.rs`)**
+  - Added `controller_duplicate_diff_skips_oracle_bumps_temp_steers_and_prunes` verifying 3 calls, temp `0.15 -> 0.30`, steering prompt, 2 `duplicate_diff` events, 1 oracle run, and `pruned_reason`.
+- [x] **Pull 4 essential calibration metrics into Stage 1 scorecard (`benchmarks/pilot-24/run_pilot.py`, `swarm.rs`)**
+  - Added `audit_ms` + `unavailable_reason` on `winner_audit` events and the `## Verification and audit calibration` table (`Applied Precision`, `Wrong Blocks`, `Unavailable (trunc / parse / other)`, `Audit s / Verdict`).
 - [ ] **Matched 5-task smoke check + explicit default-off check (R8)**
   - Run `py_06,cpp_06,rs_04,rs_05,rs_07` with matched original budgets (`--strategy adaptive --no-auto-tier --budget-seconds 90 --budget-tokens 2048 --max-repairs 3`) for comparability and full duplicate-steering coverage, plus a separate run with **no** `--audit-policy` flag to confirm default-off behavior.
 - [ ] **Merge checkpoint**: Merge verified `feature/counterfield-shadow` → `main` once all Stage 1 items above are green.

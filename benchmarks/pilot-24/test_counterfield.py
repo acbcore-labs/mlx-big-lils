@@ -561,6 +561,52 @@ class CounterfieldBridgeTests(unittest.TestCase):
         self.assertEqual("blocked", ct["join_rows"][0]["candidate_outcome"])
         self.assertEqual("unknown", ct["join_rows"][0]["hidden_outcome"])
 
+    def test_observed_blocked_metrics_separate_from_gate_sim_and_exclude_infra_errors(self):
+        patch_a, patch_b, patch_c, patch_d = sha("a"), sha("b"), sha("c"), sha("d")
+
+        def blocked_case(run_id: str, task: str, status: str, patch_sha: str, row_extra: dict):
+            events = [
+                {"event": "settings", "ms": 1, "offline": True, "audit": True, "audit_policy": "gate"},
+                {"event": "candidate_selected", "ms": 2, "worker": 0, "candidate_rev": "c1", "base_tree": TREE, "patch_sha256": patch_sha},
+                {"event": "winner_audit", "ms": 5, "status": status, "candidate_rev": "c1", "base_tree": TREE, "patch_sha256": patch_sha},
+                {"event": "application", "ms": 6, "outcome": "not_applied", "audit": status, "candidate_rev": "c1", "base_tree": TREE, "patch_sha256": patch_sha},
+            ]
+            rep = make_report(run_id, events, audit=status, applied=False, solved=False, candidate_rev="c1", patch_sha256=patch_sha)
+            _, _, run, ev = export_one(rep, arm="single_gate", task=task, row={"verified_solve": False, "false_accept": False, "patch_sha256": patch_sha, **row_extra})
+            (rec,) = swarm.evaluate(run)
+            return run, rec, ev
+
+        cases = [
+            # Vetoed patch that actually passes hidden -> wrong block
+            blocked_case("r1", "t1", "vetoed", patch_a, {"proposal_visible_pass": True, "proposal_hidden_pass": True, "proposal_eval_status": "evaluated"}),
+            # Vetoed patch that fails hidden -> right block
+            blocked_case("r2", "t2", "vetoed", patch_b, {"proposal_visible_pass": True, "proposal_hidden_pass": False, "proposal_eval_status": "evaluated"}),
+            # Unavailable patch that fails to apply -> MUST stay unknown (never credit auditor)
+            blocked_case("r3", "t3", "unavailable", patch_c, {"proposal_visible_pass": None, "proposal_hidden_pass": None, "proposal_eval_status": "patch_apply_failed"}),
+            # Vetoed patch whose hidden oracle hit exit 124 -> MUST stay unknown
+            blocked_case("r4", "t4", "vetoed", patch_d, {"proposal_visible_pass": True, "proposal_hidden_pass": False, "proposal_eval_status": "oracle_infra_error"}),
+        ]
+        ct = ec.join_and_crosstab(
+            [c[0] for c in cases],
+            [c[1] for c in cases],
+            [c[2] for c in cases],
+        )
+        arm_ct = ct["by_arm"]["single_gate"]
+        # fail_closed_gate_sim remains 0/0 (applied-only simulation), while observed_blocked reports real blocks.
+        self.assertEqual(0, arm_ct["rates"]["fail_closed_gate_sim"]["incorrect_blocked"]["denominator"])
+        self.assertEqual(0, arm_ct["rates"]["fail_closed_gate_sim"]["correct_blocked"]["denominator"])
+
+        obs = arm_ct["rates"]["observed_blocked"]
+        self.assertEqual(4, obs["total"])
+        self.assertEqual(2, obs["evaluated"])
+        self.assertEqual(2, obs["unknown"])
+        self.assertEqual({"numerator": 1, "denominator": 2, "ratio": 0.5}, obs["wrong_block_rate"])
+        self.assertEqual({"numerator": 1, "denominator": 2, "ratio": 0.5}, obs["right_block_rate"])
+        self.assertEqual({"numerator": 1, "denominator": 2, "ratio": 0.5}, obs["veto_wrong_block_rate"])
+        self.assertEqual({"numerator": 1, "denominator": 2, "ratio": 0.5}, obs["veto_right_block_rate"])
+        self.assertEqual({"numerator": 0, "denominator": 0, "ratio": None}, obs["unavailable_wrong_block_rate"])
+        self.assertEqual({"evaluated": 2, "patch_apply_failed": 1, "oracle_infra_error": 1}, arm_ct["blocked_eval_statuses"])
+
 
 if __name__ == "__main__":
     unittest.main()

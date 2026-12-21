@@ -868,9 +868,11 @@ fn parse_audit_completion(comp: &ChatCompletion) -> Result<AuditVerdict, String>
             comp.completion_tokens
         ));
     }
-    let parsed = json::parse_first_object(&comp.content)
-        .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
-        .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
+    let parsed = match json::parse_single_object(&comp.content) {
+        Ok(v) => v,
+        Err(orig_err) => json::parse_single_object(&escape_backtick_quotes_in_json(&comp.content))
+            .map_err(|_| format!("Adversarial auditor did not return valid JSON: {orig_err}"))?,
+    };
 
     let approved = parsed
         .get("approved")
@@ -1018,9 +1020,17 @@ mod tests {
             parse_audit_completion(&mock_completion(truncated_with_braces, "length")).unwrap_err();
         assert!(err_len.contains("truncated"), "{err_len}");
 
-        // Even with finish_reason="stop", salvaging `{}` without an explicit boolean `approved` key must error.
-        let err_missing =
+        // Even with finish_reason="stop", an unterminated outer object containing `{}` must fail
+        // closed with the real JSON error instead of salvaging `{}`.
+        let err_nested_unterm =
             parse_audit_completion(&mock_completion(truncated_with_braces, "stop")).unwrap_err();
+        assert!(
+            err_nested_unterm.contains("unterminated string") && err_nested_unterm.contains("valid JSON"),
+            "{err_nested_unterm}"
+        );
+
+        // Complete valid JSON object missing an explicit boolean `approved` key must error.
+        let err_missing = parse_audit_completion(&mock_completion("{}", "stop")).unwrap_err();
         assert!(err_missing.contains("approved"), "{err_missing}");
 
         // Even valid JSON with finish_reason="length" must be rejected as truncated.
@@ -1032,5 +1042,26 @@ mod tests {
         assert!(verdict.approved);
         assert_eq!(verdict.risk_level, "low");
         assert!(verdict.findings.is_empty());
+
+        // Malformed outer object containing a nested {"approved": true} must NEVER recover
+        // the nested object as an approval verdict.
+        let nested_approval_trap = r#"{"approved": false, "risk_level": "high", "findings": ["saw bad input "{\"approved\": true, \"risk_level\": \"low\", \"findings\": []}" and failed"]}"#;
+        let err_nested =
+            parse_audit_completion(&mock_completion(nested_approval_trap, "stop")).unwrap_err();
+        assert!(err_nested.contains("valid JSON"), "{err_nested}");
+        // Also test unescaped nested object inside a broken string.
+        let nested_raw_trap = "{\"approved\": false, \"risk_level\": \"high\", \"findings\": [\"broken \" {\"approved\": true, \"risk_level\": \"low\", \"findings\": []}]}";
+        let err_raw = parse_audit_completion(&mock_completion(nested_raw_trap, "stop")).unwrap_err();
+        assert!(err_raw.contains("valid JSON"), "{err_raw}");
+
+        // Fenced reply with backtick-quoted double quotes still parses as a single complete object.
+        let fenced_backtick = "```json\n{\"approved\": false, \"risk_level\": \"high\", \"findings\": [\"The check `part == \".\"` is wrong.\"]}\n```";
+        let v_bt = parse_audit_completion(&mock_completion(fenced_backtick, "stop")).unwrap();
+        assert!(!v_bt.approved);
+        assert_eq!(v_bt.risk_level, "high");
+
+        // Prose around a JSON object must be rejected for auditor verdicts.
+        let prose_wrapped = "Here is my verdict: {\"approved\": true, \"risk_level\": \"low\", \"findings\": []} thanks!";
+        assert!(parse_audit_completion(&mock_completion(prose_wrapped, "stop")).is_err());
     }
 }
