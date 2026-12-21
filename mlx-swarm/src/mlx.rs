@@ -14,6 +14,38 @@ use crate::thinking;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Which pipeline role and stage a model call serves, recorded on its `inference`
+/// event so a run's calls are attributable without parsing prompts.
+#[derive(Debug, Clone)]
+pub struct CallContext {
+    pub role: &'static str,
+    pub stage: &'static str,
+    /// Opaque fingerprint of the target under repair (stable across retries and
+    /// repairs of the same target; empty when the call has no file target).
+    pub target_id: String,
+}
+
+impl CallContext {
+    pub fn new(role: &'static str, stage: &'static str) -> Self {
+        Self {
+            role,
+            stage,
+            target_id: String::new(),
+        }
+    }
+
+    pub fn with_target(mut self, target_id: String) -> Self {
+        self.target_id = target_id;
+        self
+    }
+}
+
+impl Default for CallContext {
+    fn default() -> Self {
+        Self::new("unspecified", "unspecified")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatCompletion {
     pub content: String,
@@ -23,6 +55,20 @@ pub struct ChatCompletion {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub elapsed_ms: u64,
+}
+
+/// Fixed transport-failure classes for the inference event; never free text.
+fn error_class(err: &str) -> &'static str {
+    let lower = err.to_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("budget") {
+        "budget"
+    } else if lower.contains("memory") {
+        "memory"
+    } else {
+        "transport"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +120,7 @@ impl MlxClient {
         temperature: f32,
         max_tokens: usize,
     ) -> Result<ChatCompletion, String> {
-        self.chat_with_thinking(system, user, temperature, max_tokens, None)
+        self.chat_with_thinking(system, user, temperature, max_tokens, None, &CallContext::default())
     }
 
     pub fn chat_with_thinking(
@@ -84,6 +130,7 @@ impl MlxClient {
         temperature: f32,
         max_tokens: usize,
         enable_thinking: Option<bool>,
+        ctx: &CallContext,
     ) -> Result<ChatCompletion, String> {
         let t0 = Instant::now();
         let url = format!("{}/v1/chat/completions", self.base_url);
@@ -121,21 +168,43 @@ impl MlxClient {
             let timeout = self.execution.timeout(self.timeout_s)?;
             max_tokens_reserved = self.execution.reserve(max_tokens)?;
             payload.insert("max_tokens", max_tokens_reserved.into());
+            let start_ms = self.execution.now_ms();
             let result = http::post_json(&url, &payload, None, timeout);
             let usage = result.as_ref().ok().and_then(|v| v.get("usage"));
-            self.execution.event(
-                "inference",
-                JsonValue::from_pairs([
-                    ("model", self.model.as_str().into()),
-                    ("reserved", max_tokens_reserved.into()),
-                    ("temperature", temperature.into()),
-                    ("system_id", crate::intelligence::fingerprint(system).into()),
-                    ("user_id", crate::intelligence::fingerprint(user).into()),
-                    ("ok", result.is_ok().into()),
-                    ("usage", usage.cloned().unwrap_or(JsonValue::Null)),
-                    ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
-                ]),
-            );
+            let finish_reason = result.as_ref().ok().and_then(|v| {
+                v.get("choices")
+                    .and_then(|c| c.get_index(0))
+                    .and_then(|c0| c0.get("finish_reason"))
+                    .and_then(|v| v.as_str())
+            });
+            // Unknown usage (failed or usage-less calls) retains the whole reservation.
+            let settled = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(max_tokens_reserved);
+            let mut event = JsonValue::from_pairs([
+                ("model", self.model.as_str().into()),
+                ("reserved", max_tokens_reserved.into()),
+                ("temperature", temperature.into()),
+                ("system_id", crate::intelligence::fingerprint(system).into()),
+                ("user_id", crate::intelligence::fingerprint(user).into()),
+                ("ok", result.is_ok().into()),
+                ("usage", usage.cloned().unwrap_or(JsonValue::Null)),
+                ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
+                ("role", ctx.role.into()),
+                ("stage", ctx.stage.into()),
+                ("target_id", ctx.target_id.as_str().into()),
+                ("start_ms", start_ms.into()),
+                ("settled", settled.into()),
+            ]);
+            if let Some(reason) = finish_reason {
+                event.insert("finish_reason", reason.into());
+            }
+            if let Err(e) = &result {
+                event.insert("error_class", error_class(e).into());
+            }
+            self.execution.event("inference", event);
             self.execution.settle(max_tokens_reserved, usage)?;
             result?
         };
@@ -246,7 +315,14 @@ impl MlxClient {
         }
         user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.1,
+            max_tokens,
+            Some(false),
+            &CallContext::new("decomposer", "decompose"),
+        )?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Meso decomposer did not return valid JSON: {e}"))?;
 
@@ -345,7 +421,14 @@ impl MlxClient {
         }
         user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.1,
+            max_tokens,
+            Some(false),
+            &CallContext::new("planner", "plan"),
+        )?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Architect planner did not return valid JSON: {e}"))?;
 
@@ -440,7 +523,20 @@ impl MlxClient {
         if let Some(detail) = feedback {
             user.push_str(&format!("Previous test and base result:\n{detail}\nCorrect the test so it runs and fails by assertion alone. Repeat the required answer format."));
         }
-        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens.min(384), Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.0,
+            max_tokens.min(384),
+            Some(false),
+            &CallContext::new("caller", "caller_check").with_target(crate::intelligence::fingerprint(
+                &snapshots
+                    .iter()
+                    .map(|(path, _)| path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )),
+        )?;
         if comp.finish_reason == "length" {
             return Err("caller check generation truncated".into());
         }
@@ -481,7 +577,14 @@ impl MlxClient {
             user.push_str(&format!("\n--- {path} ---\n```\n{body}\n```\n"));
         }
 
-        let comp = self.chat_with_thinking(sys, &user, 0.2, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.2,
+            max_tokens,
+            Some(false),
+            &CallContext::new("red_team", "tdd"),
+        )?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
         patch::parse_patches(&comp.content, default_file)
     }
@@ -620,8 +723,22 @@ impl MlxClient {
             &closing,
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp = self.chat_with_thinking(
+            &sys,
+            &user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+            &CallContext::new("implementer", "implement").with_target(
+                crate::intelligence::fingerprint(
+                    &file_snapshots
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ),
+        )?;
         if comp.finish_reason == "length" {
             return Err(
                 "truncated whole-file output: return complete files without commentary".into(),
@@ -701,8 +818,15 @@ impl MlxClient {
             "\nOutput ONLY the updated editable region inside a single fenced code block.",
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp = self.chat_with_thinking(
+            &sys,
+            &user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+            &CallContext::new("implementer", "implement")
+                .with_target(crate::intelligence::fingerprint(&reg.file_path)),
+        )?;
         if comp.finish_reason == "length" {
             return Err("truncated region".into());
         }
@@ -777,8 +901,22 @@ Repeat the full block for every change. Use only paths from the target files.",
             &closing,
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp = self.chat_with_thinking(
+            &sys,
+            &user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+            &CallContext::new("implementer", "implement").with_target(
+                crate::intelligence::fingerprint(
+                    &file_snapshots
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ),
+        )?;
         if comp.finish_reason == "length" {
             return Err("truncated patch: use fewer unchanged context lines".into());
         }
@@ -832,7 +970,14 @@ Repeat the full block for every change. Use only paths from the target files.",
         }
         user.push_str(&format!("\nUnified diff to audit:\n```diff\n{diff}\n```"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.0,
+            max_tokens,
+            Some(false),
+            &CallContext::new("auditor", "audit").with_target(crate::intelligence::fingerprint(diff)),
+        )?;
         parse_audit_completion(&comp)
     }
 
@@ -852,7 +997,14 @@ Repeat the full block for every change. Use only paths from the target files.",
         let user = format!(
             "Task: {task}\n\nPeer dead-ends/discoveries:\n{notes_clip}\n\nVerified winning diff:\n```diff\n{diff_clip}\n```"
         );
-        let comp = self.chat_with_thinking(sys, &user, 0.0, 128, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.0,
+            128,
+            Some(false),
+            &CallContext::new("lesson", "lesson"),
+        )?;
         let trimmed = comp.content.trim().trim_matches('"').to_string();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NONE") || trimmed.len() < 12 {
             return Ok(None);

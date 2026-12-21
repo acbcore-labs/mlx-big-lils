@@ -497,6 +497,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             println!("  - {v}");
         }
     }
+    if !outcome.stages.is_empty() {
+        println!("Stages (stage | ran | fell back | reason):");
+        for s in &outcome.stages {
+            println!(
+                "  {} | {} | {} | {}",
+                s.name,
+                if s.ran { "yes" } else { "no" },
+                if s.fell_back { "yes" } else { "no" },
+                s.reason
+            );
+        }
+    }
     if let Some(ref pf) = outcome.patch_file {
         println!("Saved patch: {}", pf.display());
     }

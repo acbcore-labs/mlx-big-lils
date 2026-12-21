@@ -63,11 +63,22 @@ struct Usage {
     events: Vec<J>,
 }
 
+/// One row of the run's stage report (`stage | ran | fell back | reason`). Reasons are
+/// fixed identifiers, never free text, so a run's degradation is machine-readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageRow {
+    pub name: &'static str,
+    pub ran: bool,
+    pub fell_back: bool,
+    pub reason: &'static str,
+}
+
 #[derive(Debug)]
 pub struct Execution {
     start: Instant,
     limits: Limits,
     usage: Mutex<Usage>,
+    stages: Mutex<Vec<StageRow>>,
 }
 
 impl Default for Execution {
@@ -82,7 +93,57 @@ impl Execution {
             start: Instant::now(),
             limits,
             usage: Default::default(),
+            stages: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Record how a pipeline stage went. One row per stage name: recording a stage
+    /// again replaces its row, keeping first-recorded order stable.
+    pub fn stage(&self, name: &'static str, ran: bool, fell_back: bool, reason: &'static str) {
+        let mut stages = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(row) = stages.iter_mut().find(|row| row.name == name) {
+            *row = StageRow {
+                name,
+                ran,
+                fell_back,
+                reason,
+            };
+            return;
+        }
+        stages.push(StageRow {
+            name,
+            ran,
+            fell_back,
+            reason,
+        });
+    }
+
+    pub fn stages(&self) -> Vec<StageRow> {
+        self.stages
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The stage report as a compact JSON array string, for the blackboard runs row.
+    pub fn stages_json(&self) -> String {
+        self.stages_field().to_json_string()
+    }
+
+    fn stages_field(&self) -> J {
+        J::array(
+            self.stages()
+                .iter()
+                .map(|row| {
+                    J::from_pairs([
+                        ("stage", row.name.into()),
+                        ("ran", row.ran.into()),
+                        ("fell_back", row.fell_back.into()),
+                        ("reason", row.reason.into()),
+                    ])
+                })
+                .collect(),
+        )
     }
 
     pub fn next_candidate_rev(&self) -> String {
@@ -95,6 +156,11 @@ impl Execution {
         fields.insert("event", kind.into());
         fields.insert("ms", (self.start.elapsed().as_millis() as u64).into());
         self.usage.lock().unwrap().events.push(fields);
+    }
+
+    /// The run-relative instant now, for recording when something actually started.
+    pub fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
     }
 
     // A scheduling boundary, not a machine-wide allocation limit. Recheck after waiting
@@ -195,6 +261,7 @@ impl Execution {
             ("solved", result.as_ref().is_ok_and(|o| o.solved).into()),
             ("applied", result.as_ref().is_ok_and(|o| o.applied).into()),
             ("events", J::array(u.events.clone())),
+            ("stages", self.stages_field()),
         ]);
         match result {
             Ok(out) => {
@@ -297,5 +364,30 @@ mod tests {
         .unwrap();
         assert_eq!(e.reserve(100), Ok(40));
         assert!(e.reserve(1).is_err());
+    }
+
+    #[test]
+    fn stage_rows_replace_by_name_and_keep_first_recorded_order() {
+        let e = Execution::default();
+        e.stage("auditor", true, false, "ok");
+        e.stage("planner", false, false, "disabled");
+        e.stage("auditor", true, true, "unavailable");
+        assert_eq!(
+            e.stages(),
+            vec![
+                StageRow {
+                    name: "auditor",
+                    ran: true,
+                    fell_back: true,
+                    reason: "unavailable"
+                },
+                StageRow {
+                    name: "planner",
+                    ran: false,
+                    fell_back: false,
+                    reason: "disabled"
+                },
+            ]
+        );
     }
 }

@@ -52,6 +52,8 @@ pub struct SwarmOutcome {
     pub applied: bool,
     pub elapsed_s: f64,
     pub jev_cost_usd: f64,
+    /// The run's stage report (`stage | ran | fell back | reason`), F16.
+    pub stages: Vec<crate::execution::StageRow>,
 }
 
 const WORKER_STRATEGIES: &[&str] = &[
@@ -237,6 +239,7 @@ fn deep_stages(
         cfg.max_tokens_plan,
     ) {
         Ok(ms) if ms.len() > 1 => {
+            cfg.execution.stage("decomposer", true, false, "ok");
             bb.log_audit(
                 &run_id,
                 &decomposer_id.canonical(),
@@ -255,6 +258,7 @@ fn deep_stages(
             return execute_single_stage(cfg, task, explicit_files, None, None);
         }
         Err(e) => {
+            cfg.execution.stage("decomposer", false, true, "failed");
             println!("[swarm {run_id}] Meso decomposer fallback ({e}) — running standard swarm.");
             bb.log_audit(
                 &run_id,
@@ -661,6 +665,7 @@ fn deep_stages(
         jev_cost_usd: total_jev_cost,
         applied,
         patch_file: Some(ppath.display().to_string()),
+        stages_json: cfg.execution.stages_json(),
     })?;
 
     Ok(final_out)
@@ -681,6 +686,7 @@ fn execute_single_stage(
         .unwrap_or_else(|_| cfg.repo_root.clone());
 
     let _ = finalize::ensure_git_info_exclude(&repo_root);
+    cfg.execution.stage("decomposer", false, false, "disabled");
     let base_snap = worktree::snapshot_working_tree(&repo_root)?;
 
     let db_path = resolve_under(&repo_root, &cfg.blackboard_db);
@@ -769,6 +775,8 @@ fn execute_single_stage(
                         cfg.repo_map_chars.min(650),
                     );
                 }
+                cfg.execution
+                    .stage("oracle", true, false, if b.passed { "ok" } else { "failing_baseline" });
                 b.test_count
             }
             Err(e) => return Err(format!("baseline oracle error: {e}")),
@@ -818,6 +826,16 @@ fn execute_single_stage(
         cfg.edit_mode,
         judge.name()
     );
+    cfg.execution.stage(
+        "implementer",
+        true,
+        false,
+        if use_fast_implementer {
+            "fast_tier"
+        } else {
+            "deep_tier"
+        },
+    );
 
     // Stage 1: Architect Planner (using task-relevance scored repo map + macro lessons)
     let initial_map = graph.render_map_for_task(task, explicit_files, cfg.repo_map_chars);
@@ -847,6 +865,7 @@ fn execute_single_stage(
                         p.invariants.len()
                     ),
                 );
+                cfg.execution.stage("planner", true, false, "ok");
                 bb.log_audit(
                     &run_id,
                     &arch_id.canonical(),
@@ -872,6 +891,7 @@ fn execute_single_stage(
                     "fallback",
                     &e,
                 );
+                cfg.execution.stage("planner", false, true, "failed");
                 TaskPlan {
                     target_files: explicit_files.to_vec(),
                     invariants: Vec::new(),
@@ -881,6 +901,7 @@ fn execute_single_stage(
             }
         }
     } else {
+        cfg.execution.stage("planner", false, false, "disabled");
         TaskPlan {
             target_files: explicit_files.to_vec(),
             invariants: Vec::new(),
@@ -941,14 +962,20 @@ fn execute_single_stage(
     let focused_map = Arc::new(context);
 
     let lsp_context = if cfg.enable_lsp {
-        gather_lsp_context(
+        let lsp = gather_lsp_context(
             &repo_root,
             &graph,
             &plan.target_files,
             cfg.lsp_bin.as_deref(),
             task,
-        )
+        );
+        match lsp {
+            Some(_) => cfg.execution.stage("lsp", true, false, "ok"),
+            None => cfg.execution.stage("lsp", true, true, "unavailable"),
+        }
+        lsp
     } else {
+        cfg.execution.stage("lsp", false, false, "disabled");
         None
     };
     let lsp_context = Arc::new(lsp_context);
@@ -967,6 +994,9 @@ fn execute_single_stage(
             "caller_skipped",
             J::from_pairs([("reason", "no_non_test_caller".into())]),
         );
+        cfg.execution
+            .stage("caller_check", false, false, "skipped_no_caller");
+        cfg.execution.stage("tdd", false, false, "skipped_no_caller");
         None
     } else if cfg.enable_tdd || cfg.caller_check {
         let tdd_id = AgentId::role(&run_id, "red-team");
@@ -989,14 +1019,63 @@ fn execute_single_stage(
                 verification::AssertionFrame::infer(&snapshots),
                 Some(verification::AssertionFrame::OptionalBool { .. })
             );
-            verification::prepare_caller(cfg, fixed_input, generate, validate)?
+            match verification::prepare_caller(cfg, fixed_input, generate, validate) {
+                Ok(ops) => {
+                    cfg.execution.stage(
+                        "caller_check",
+                        true,
+                        ops.is_none(),
+                        if ops.is_none() {
+                            "waived_inconclusive"
+                        } else {
+                            "ok"
+                        },
+                    );
+                    cfg.execution.stage(
+                        "tdd",
+                        false,
+                        false,
+                        if cfg.enable_tdd {
+                            "caller_mode"
+                        } else {
+                            "disabled"
+                        },
+                    );
+                    ops
+                }
+                Err(e) => {
+                    cfg.execution.stage("caller_check", true, true, "failed");
+                    return Err(e);
+                }
+            }
         } else {
-            let tests = router
+            cfg.execution.stage("caller_check", false, false, "disabled");
+            let tests = match router
                 .deep
                 .write_red_team_tests(task, &plan, &snapshots, cfg.max_tokens_patch)
-                .map_err(|e| format!("TDD generation failed: {e}"))?;
-            validate(&tests)?.require()?;
-            Some(tests)
+            {
+                Ok(tests) => tests,
+                Err(e) => {
+                    cfg.execution.stage("tdd", true, true, "failed");
+                    return Err(format!("TDD generation failed: {e}"));
+                }
+            };
+            match validate(&tests) {
+                Ok(evidence) => match evidence.require() {
+                    Ok(()) => {
+                        cfg.execution.stage("tdd", true, false, "ok");
+                        Some(tests)
+                    }
+                    Err(e) => {
+                        cfg.execution.stage("tdd", true, true, "inconclusive");
+                        return Err(e);
+                    }
+                },
+                Err(e) => {
+                    cfg.execution.stage("tdd", true, true, "failed");
+                    return Err(e);
+                }
+            }
         };
         let status = if ops.is_some() { "ok" } else { "inconclusive" };
         let detail = format!("ops={}", ops.as_ref().map_or(0, Vec::len));
@@ -1011,6 +1090,8 @@ fn execute_single_stage(
         );
         ops.map(Arc::new)
     } else {
+        cfg.execution.stage("caller_check", false, false, "disabled");
+        cfg.execution.stage("tdd", false, false, "disabled");
         None
     };
 
@@ -1142,7 +1223,18 @@ fn execute_single_stage(
     let judge_id = AgentId::role(&run_id, "judge");
     cfg.execution.timeout(cfg.http_timeout_s)?;
     let mut verdict = judge.pick_winner(task, &plan.invariants, &candidates)?;
+    let raw_winner = verdict.winner_id;
     verdict.winner_id = decision::validate_or_fallback_winner(verdict.winner_id, &candidates);
+    cfg.execution.stage(
+        "judge",
+        true,
+        verdict.winner_id != raw_winner,
+        match verdict.winner_id {
+            None => "no_candidate",
+            Some(w) if Some(w) != raw_winner => "invalid_winner_fallback",
+            Some(_) => "ok",
+        },
+    );
 
     bb.log_event(
         &run_id,
@@ -1331,6 +1423,27 @@ fn execute_single_stage(
             audit = AuditOutcome::Disabled;
         }
     }
+    if observing {
+        cfg.execution.stage("auditor", true, false, "observe");
+    } else {
+        match &audit {
+            AuditOutcome::Disabled => cfg.execution.stage(
+                "auditor",
+                false,
+                false,
+                if cfg.enable_auditor {
+                    "no_candidate"
+                } else {
+                    "disabled"
+                },
+            ),
+            AuditOutcome::Approved(_) => cfg.execution.stage("auditor", true, false, "ok"),
+            AuditOutcome::Vetoed(_) => cfg.execution.stage("auditor", true, false, "vetoed"),
+            AuditOutcome::Unavailable(_) => {
+                cfg.execution.stage("auditor", true, true, "unavailable")
+            }
+        }
+    }
 
     // Stage 5.5: Post-Audit / Post-Jev-Reject 1-Turn Deep Repair Loop (v0.5.0)
     // When a candidate passes the real oracle & all 4 mechanical pins but is vetoed by the
@@ -1480,6 +1593,8 @@ fn execute_single_stage(
                             ]);
                             repair_lineage.stamp(&mut repair_ev);
                             cfg.execution.event("post_audit_repair", repair_ev);
+                            cfg.execution
+                                .stage("post_audit_repair", true, false, "repaired");
                             winning_diff = Some(repaired_cand.diff.clone());
                             verified_patch = Some(repaired_vp);
                             audit = repaired_audit;
@@ -1513,6 +1628,8 @@ fn execute_single_stage(
                             ]);
                             repair_lineage.stamp(&mut repair_ev);
                             cfg.execution.event("post_audit_repair", repair_ev);
+                            cfg.execution
+                                .stage("post_audit_repair", true, true, "pin_rejected");
                             bb.log_audit(
                                 &run_id,
                                 &repair_id.canonical(),
@@ -1541,8 +1658,9 @@ fn execute_single_stage(
                         repair_ev.insert("parent_rev", parent_rev.as_str().into());
                         repair_ev.insert("base_tree", base_snap.tree_hash.as_str().into());
                     }
-                    cfg.execution.event("post_audit_repair", repair_ev);
-                    bb.log_event(&run_id, Some(cand.id), "audit_repair", "failed", &e);
+        cfg.execution.event("post_audit_repair", repair_ev);
+        cfg.execution.stage("post_audit_repair", true, true, "failed");
+        bb.log_event(&run_id, Some(cand.id), "audit_repair", "failed", &e);
                     bb.log_audit(
                         &run_id,
                         &repair_id.canonical(),
@@ -1554,6 +1672,10 @@ fn execute_single_stage(
                 }
             }
         }
+    }
+    if post_audit_repair_turns == 0 {
+        cfg.execution
+            .stage("post_audit_repair", false, false, "not_triggered");
     }
 
     // Stage 6: Atomic pinned patch export, fail-closed `--apply`, & Macro Lesson Reflection
@@ -1657,7 +1779,15 @@ fn execute_single_stage(
             && milestone_tag.is_none()
         {
             let reflector_id = AgentId::role(&run_id, "reflector");
-            let lesson = if router.fast_available && cfg.strategy != Strategy::Single {
+            let fallback = || {
+                format!(
+                    "Verified change to {} for task {}",
+                    plan.target_files.join(", "),
+                    task.chars().take(220).collect::<String>()
+                )
+            };
+            let used_model = router.fast_available && cfg.strategy != Strategy::Single;
+            let model_lesson = if used_model {
                 router
                     .fast
                     .distill_lesson(task, diff, &notes_summary)
@@ -1665,14 +1795,14 @@ fn execute_single_stage(
                     .flatten()
             } else {
                 None
-            }
-            .unwrap_or_else(|| {
-                format!(
-                    "Verified change to {} for task {}",
-                    plan.target_files.join(", "),
-                    task.chars().take(220).collect::<String>()
-                )
-            });
+            };
+            let (lesson, ran, reason) = match model_lesson {
+                Some(l) => (l, true, "ok"),
+                None if used_model => (fallback(), true, "model_failed"),
+                None => (fallback(), false, "deterministic"),
+            };
+            cfg.execution
+                .stage("lesson", ran, reason == "model_failed", reason);
             if repo_mem
                 .record_verified(
                     &reflector_id.canonical(),
@@ -1691,7 +1821,11 @@ fn execute_single_stage(
                     "saved",
                     &lesson,
                 );
+            } else {
+                cfg.execution.stage("lesson", true, true, "record_failed");
             }
+        } else {
+            cfg.execution.stage("lesson", false, false, "skipped");
         }
     }
 
@@ -1727,6 +1861,7 @@ fn execute_single_stage(
         jev_cost_usd,
         applied,
         patch_file: patch_file.as_ref().map(|p| p.display().to_string()),
+        stages_json: cfg.execution.stages_json(),
     })?;
 
     Ok(SwarmOutcome {
@@ -1748,6 +1883,7 @@ fn execute_single_stage(
         applied,
         elapsed_s,
         jev_cost_usd,
+        stages: cfg.execution.stages(),
     })
 }
 

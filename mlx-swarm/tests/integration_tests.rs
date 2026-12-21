@@ -178,6 +178,7 @@ fn end_to_end_worktree_oracle_patch_blackboard() {
         jev_cost_usd: 0.0,
         applied: true,
         patch_file: None,
+        stages_json: r#"[{"stage":"oracle","ran":true,"fell_back":false,"reason":"ok"}]"#.to_string(),
     })
     .unwrap();
     let hist = bb.recent_runs(5).unwrap();
@@ -295,6 +296,7 @@ fn auditor_error_and_veto_block_apply_and_solved_stats() {
         jev_cost_usd: 0.0,
         applied: false,
         patch_file: None,
+        stages_json: "[]".to_string(),
     })
     .unwrap();
     let stats = bb.model_stats().unwrap();
@@ -1612,6 +1614,94 @@ fn controller_gate_approval_veto_and_unavailable_lineage() {
         // Archived patch file SHA-256 matches the stamped candidate patch_sha256 even on veto/unavailable.
         let archived = fs::read(out.patch_file.as_ref().unwrap()).unwrap();
         assert_eq!(finalize::sha256_hex(&archived), sha);
+
+        // Stage report (F16): one row per considered stage, fixed reason identifiers.
+        let stages = report
+            .get("stages")
+            .and_then(|v| v.as_array())
+            .expect("stage report in run report");
+        let stage_row = |name: &str| {
+            stages
+                .iter()
+                .find(|s| s.get("stage").and_then(|v| v.as_str()) == Some(name))
+                .unwrap_or_else(|| panic!("stage {name} missing from {stages:?}"))
+        };
+        let expected_auditor_reason = match mode_label {
+            "approved" => "ok",
+            "vetoed" => "vetoed",
+            _ => "unavailable",
+        };
+        assert_eq!(
+            stage_row("auditor").get("reason").and_then(|v| v.as_str()),
+            Some(expected_auditor_reason),
+            "case {mode_label}"
+        );
+        assert_eq!(
+            stage_row("judge").get("reason").and_then(|v| v.as_str()),
+            Some("ok"),
+            "case {mode_label}"
+        );
+        for disabled in ["planner", "decomposer", "lsp"] {
+            let row = stage_row(disabled);
+            assert_eq!(row.get("ran").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(row.get("reason").and_then(|v| v.as_str()), Some("disabled"));
+        }
+
+        // Per-call facts on the inference events (role, stage, actual start, settled usage).
+        let inferences = events_by_name(&report, "inference");
+        assert!(inferences.len() >= 2, "worker + auditor calls expected");
+        let implementer = inferences
+            .iter()
+            .find(|e| e.get("role").and_then(|v| v.as_str()) == Some("implementer"))
+            .expect("implementer inference recorded");
+        for key in ["stage", "target_id", "start_ms", "settled"] {
+            assert!(
+                implementer.get(key).is_some(),
+                "implementer inference missing {key}"
+            );
+        }
+        assert_eq!(
+            implementer.get("stage").and_then(|v| v.as_str()),
+            Some("implement")
+        );
+        assert_eq!(
+            implementer.get("finish_reason").and_then(|v| v.as_str()),
+            Some("stop")
+        );
+        let start_ms = implementer.get("start_ms").and_then(|v| v.as_u64()).unwrap();
+        let emit_ms = implementer.get("ms").and_then(|v| v.as_u64()).unwrap();
+        assert!(start_ms <= emit_ms, "start must precede the emit offset");
+        let usage_completion = implementer
+            .get("usage")
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        assert_eq!(
+            implementer.get("settled").and_then(|v| v.as_u64()),
+            Some(usage_completion)
+        );
+        let auditor_call = inferences
+            .iter()
+            .find(|e| e.get("role").and_then(|v| v.as_str()) == Some("auditor"))
+            .expect("auditor inference recorded");
+        assert_eq!(
+            auditor_call.get("stage").and_then(|v| v.as_str()),
+            Some("audit")
+        );
+
+        // Verification events carry pass state and a stable command fingerprint.
+        let candidate_check = events_by_name(&report, "verification")
+            .into_iter()
+            .find(|e| e.get("phase").and_then(|v| v.as_str()) == Some("candidate"))
+            .expect("candidate verification recorded");
+        assert_eq!(
+            candidate_check.get("passed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(candidate_check
+            .get("cmd_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty()));
 
         let replays: Vec<_> = events_by_name(&report, "verification")
             .into_iter()

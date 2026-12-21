@@ -34,6 +34,8 @@ pub struct RunSummaryRecord {
     pub jev_cost_usd: f64,
     pub applied: bool,
     pub patch_file: Option<String>,
+    /// The run's stage report as a compact JSON array of {stage, ran, fell_back, reason}.
+    pub stages_json: String,
 }
 
 impl Blackboard {
@@ -77,7 +79,8 @@ CREATE TABLE IF NOT EXISTS runs (
     elapsed_s REAL NOT NULL DEFAULT 0,
     jev_cost_usd REAL NOT NULL DEFAULT 0,
     applied INTEGER NOT NULL DEFAULT 0,
-    patch_file TEXT
+    patch_file TEXT,
+    stages_json TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,6 +106,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
         // Forward-compatible migration for existing v0.3.0 DBs
         let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN auditor_status TEXT NOT NULL DEFAULT 'disabled';");
         let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN solved INTEGER NOT NULL DEFAULT 0;");
+        let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN stages_json TEXT;");
         Ok(())
     }
 
@@ -185,8 +189,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
             "INSERT OR REPLACE INTO runs (\
              run_id, created_at, task, deep_model, fast_model, judge_engine, winner_id, \
              confidence, auditor_approved, auditor_status, solved, passed_workers, total_workers, \
-             total_repair_turns, elapsed_s, jev_cost_usd, applied, patch_file\
-             ) VALUES ('{}', {}, '{}', '{}', '{}', '{}', {}, {:.4}, {}, '{}', {}, {}, {}, {}, {:.3}, {:.6}, {}, {});",
+             total_repair_turns, elapsed_s, jev_cost_usd, applied, patch_file, stages_json\
+             ) VALUES ('{}', {}, '{}', '{}', '{}', '{}', {}, {:.4}, {}, '{}', {}, {}, {}, {}, {:.3}, {:.6}, {}, {}, '{}');",
             sql_escape(&rec.run_id),
             ts,
             sql_escape(&rec.task),
@@ -205,6 +209,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
             rec.jev_cost_usd,
             if rec.applied { 1 } else { 0 },
             patch_sql,
+            sql_escape(&rec.stages_json),
         );
         self.exec_sql(&sql)?;
 
@@ -225,6 +230,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
             ("elapsed_s", JsonValue::from(rec.elapsed_s)),
             ("jev_cost_usd", JsonValue::from(rec.jev_cost_usd)),
             ("applied", JsonValue::from(rec.applied)),
+            ("stages_json", JsonValue::from(rec.stages_json.as_str())),
         ]);
         if let Some(w) = rec.winner_id {
             obj.insert("winner_id", JsonValue::from(w));

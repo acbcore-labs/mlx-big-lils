@@ -34,6 +34,8 @@ pub fn check_with_lineage(
         ("kind", format!("{:?}", result.oracle_kind).into()),
         ("tests", result.test_count.map(J::from).unwrap_or(J::Null)),
         ("duration_ms", result.duration_ms.into()),
+        ("passed", result.passed.into()),
+        ("cmd_id", crate::intelligence::fingerprint(cmd).into()),
         (
             "summary",
             result.summary.chars().take(512).collect::<String>().into(),
