@@ -1284,6 +1284,7 @@ class Config:
     allow_remote_endpoint: bool = False
     work_dir: pathlib.Path | None = None
     overwrite: bool = False
+    stop_eliminated: bool = False
 
 
 class _Run:
@@ -1553,6 +1554,19 @@ def _git(*args: str) -> str | None:
         return None
 
 
+def elimination_reason(metrics: dict, remaining: list[dict]) -> str | None:
+    """Optimistic final rates with perfect decisions on every remaining pair."""
+    total = metrics["audited"] + len(remaining)
+    if total and metrics["unavailable"] / total >= UNAVAILABLE_GATE:
+        return "unavailable"
+    possible = metrics["blocked_known"] + sum(
+        r["hidden_pass"] is False and r["visible_pass"] is not False for r in remaining
+    )
+    if possible and metrics["wrong_blocks"] / possible >= WRONG_BLOCK_GATE:
+        return "wrong_block"
+    return None
+
+
 def run_calibration(cfg: Config) -> dict:
     exp_dir, suite, out_dir = cfg.exp_dir.resolve(), cfg.suite.resolve(), cfg.out_dir.resolve()
     _refuse_unsafe_out_dir(out_dir, exp_dir, suite)
@@ -1595,6 +1609,7 @@ def run_calibration(cfg: Config) -> dict:
         if stale.exists():
             stale.unlink()
 
+    eliminated = {}
     with _work_dir(cfg.work_dir or out_dir / "work") as work:
         run = _Run(cfg, work, exp_dir, suite, meta, auditor)
         with results_path.open("x", encoding="utf-8") as sink:
@@ -1611,7 +1626,7 @@ def run_calibration(cfg: Config) -> dict:
                     log(f"[dry-run] dataset and plumbing validated for {len(auditable)}/{len(dataset_rows)} pairs; "
                         "no HTTP calls were made")
                 else:
-                    for row in auditable:
+                    for index, row in enumerate(auditable):
                         if cfg.mode in ("e3", "both"):
                             result = run_e3_pair(run, row)
                             emit(result)
@@ -1621,9 +1636,17 @@ def run_calibration(cfg: Config) -> dict:
                                 + f" ({(result['call'] or {}).get('elapsed_s', 0.0)}s)")
                         if cfg.mode in ("e2", "both"):
                             for contract in CONTRACTS:
+                                if contract in eliminated:
+                                    continue
                                 result = run_e2_pair(run, row, contract)
                                 emit(result)
                                 result_rows.append(result)
+                                if cfg.stop_eliminated and index + 1 < len(auditable):
+                                    measured = [r for r in result_rows if r["kind"] == "e2" and r["contract"] == contract]
+                                    reason = elimination_reason(score_contract(measured), auditable[index + 1:])
+                                    if reason:
+                                        eliminated[contract] = {"gate": reason, "skipped": len(auditable) - index - 1}
+                                        log(f"[e2 {contract}] eliminated: {eliminated[contract]}")
                                 call = result["call"] or {}
                                 log(f"[e2 {contract}] {row['key']} hidden={_outcome_label(row['hidden_pass'])} "
                                     f"{result['status']}"
@@ -1654,6 +1677,8 @@ def run_calibration(cfg: Config) -> dict:
         "model": cfg.model,
         "pairs": {**pair_stats, **selection},
         "contracts": {name: {**terms} for name, terms in CONTRACTS.items()} | {"E3": {"name": "R6 inputs only", "max_tokens": E3_MAX_TOKENS, "enable_thinking": False}},
+        "stop_eliminated": cfg.stop_eliminated,
+        "eliminated": eliminated,
         "e3_advisory_confirm": cfg.e3_confirm,
         "auditor_prompt": ({key: value for key, value in (auditor or {}).items() if key != "system"}
                            | {"sha256": _sha256(auditor["system"].encode("utf-8"))} if auditor else None),
@@ -2025,6 +2050,12 @@ def render_scorecard(manifest: dict, dataset_rows: list[dict], e3_rows: list[dic
                 )
             lines.append("")
 
+    if manifest.get("eliminated"):
+        lines += ["**Partial E2 counts.** These contracts cannot pass even with perfect remaining decisions. "
+                  "Do not compare prefix rates or costs across contracts.", ""]
+        for name, stop in manifest["eliminated"].items():
+            lines += [f"- {name} failed {stop['gate']}, skipped {stop['skipped']} calls."]
+        lines.append("")
     if e2_rows:
         lines += [
             "## E2 - three auditor contracts",
@@ -2133,6 +2164,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=HTTP_TIMEOUT_S, help="HTTP timeout per model call in seconds")
     ap.add_argument("--oracle-timeout", type=int, default=ORACLE_TIMEOUT_S, help="per-oracle timeout in seconds")
     ap.add_argument("--probe-timeout", type=int, default=PROBE_TIMEOUT_S, help="per-probe run timeout in seconds")
+    ap.add_argument("--stop-eliminated", action="store_true",
+                    help="Skip remaining E2 calls when a rate gate is mathematically unreachable")
     ap.add_argument("--no-e3-confirm", dest="e3_confirm", action="store_false",
                     help="skip the advisory 1-token confirmation calls")
     ap.add_argument("--mlx-rs", type=pathlib.Path, default=default_mlx,
@@ -2154,7 +2187,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode, dry_run=args.dry_run, pairs=args.pairs,
         tasks=[task.strip() for task in args.tasks.split(",") if task.strip()],
         model=args.model, http_timeout_s=args.timeout, oracle_timeout_s=args.oracle_timeout,
-        probe_timeout_s=args.probe_timeout, e3_confirm=args.e3_confirm, mlx_rs=args.mlx_rs,
+        probe_timeout_s=args.probe_timeout, e3_confirm=args.e3_confirm, stop_eliminated=args.stop_eliminated, mlx_rs=args.mlx_rs,
         auditor_system_prompt=args.auditor_system_prompt, allow_remote_endpoint=args.allow_remote_endpoint,
         work_dir=args.work_dir, overwrite=args.overwrite,
     )

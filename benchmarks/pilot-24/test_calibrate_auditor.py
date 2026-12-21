@@ -1137,6 +1137,59 @@ class RunLevelTests(unittest.TestCase):
         self.assertIn("| `A` strict R2 JSON, 512 tok, thinking off | 3 | 3 | 0/3 (0.0%) PASS [0/0/0] | 1/0 | 0/2 | 0/0/0 |", text)
         self.assert_sources_untouched()
 
+    def test_stop_eliminated_skips_only_the_eliminated_contracts(self):
+        """The 2026-12-21 live screen: A and B truncate on the first pair, are eliminated by the
+        unavailable gate with 2 calls skipped each, and C still runs every pair."""
+
+        def responder(payload, n):
+            contract = contract_of(payload)
+            if contract == "confirm":
+                return completion("Y", completion_tokens=1)
+            if contract == "E3":
+                return completion("probe(parse_env_line('A=b=c'))\nprobe(parse_env_line('# comment'))", completion_tokens=24)
+            if contract in ("A", "B"):
+                return completion(json_reply(True), finish_reason="length",
+                                  completion_tokens=512 if contract == "A" else 1536)
+            return completion("probe(parse_env_line(\"KEY='val=ue'\")) => ('KEY', 'val=ue')")
+
+        requests, post = scripted(responder)
+        with mock.patch.object(ca, "_http_post_json", post), \
+                mock.patch.object(ca, "_http_get_json", return_value={"data": []}):
+            manifest = ca.run_calibration(self.config(stop_eliminated=True))
+        order = self.variants_in_run_order(self.out_dir)
+        expected = []
+        for variant in order:  # A and B are dropped after the first pair; E3 and C never stop
+            expected += ["E3"] + ["confirm"] * PY_CONFIRMATIONS[variant]
+            expected += ["A", "B"] if variant == order[0] else []
+            expected.append("C")
+        self.assertEqual([contract_of(p) for p in requests], expected)
+        self.assertTrue(manifest["stop_eliminated"])
+        self.assertEqual(manifest["eliminated"],
+                         {"A": {"gate": "unavailable", "skipped": 2}, "B": {"gate": "unavailable", "skipped": 2}})
+        e2 = rows_of(self.out_dir, "e2")
+        self.assertEqual(len(e2), 5)  # one A, one B, three C
+        self.assertEqual(sorted(row["contract"] for row in e2), ["A", "B", "C", "C", "C"])
+        self.assertTrue(all(row["status"] == "unavailable" and row["unavailable_reason"] == "truncated"
+                            for row in e2 if row["contract"] in ("A", "B")))
+        self.assertEqual([row["status"] for row in e2 if row["contract"] == "C"], ["approved"] * 3)
+        text = (self.out_dir / ca.SCORECARD_NAME).read_text()
+        self.assertIn("**Partial E2 counts.**", text)
+        self.assertIn("- A failed unavailable, skipped 2 calls.", text)
+        self.assertIn("- B failed unavailable, skipped 2 calls.", text)
+        self.assert_sources_untouched()
+
+        # Without the flag the same screen runs every contract on every pair and eliminates nothing.
+        requests, post = scripted(responder)
+        with mock.patch.object(ca, "_http_post_json", post), \
+                mock.patch.object(ca, "_http_get_json", return_value={"data": []}):
+            manifest = ca.run_calibration(self.config(stop_eliminated=False, overwrite=True))
+        expected = []
+        for variant in order:
+            expected += ["E3"] + ["confirm"] * PY_CONFIRMATIONS[variant] + ["A", "B", "C"]
+        self.assertEqual([contract_of(p) for p in requests], expected)
+        self.assertFalse(manifest["stop_eliminated"])
+        self.assertEqual(manifest["eliminated"], {})
+
     def test_e3_unavailable_paths(self):
         replies = iter([completion("probe(f(1))\nprobe(f(2))", finish_reason="length"),
                         completion("1. probe(f(1))"), None])
@@ -1403,6 +1456,18 @@ class CppProbeTests(unittest.TestCase):
         self.assertEqual(categories(partial), [("accept", "task_required_change"), ("block", "contract_regression"),
                                                ("record", "no_behavior_change"), ("record", "unsupported_probe")])
         self.assertEqual([partial[1][side]["result"] for side in ("base", "reference", "candidate")], ["", "", "\t\t"])
+
+
+class EliminationTests(unittest.TestCase):
+    def test_strict_bounds(self):
+        metrics = dict(audited=5, unavailable=0, blocked_known=1, wrong_blocks=1)
+        bad = dict(hidden_pass=False, visible_pass=True)
+        good = dict(hidden_pass=True, visible_pass=True)
+        self.assertIsNone(ca.elimination_reason(metrics, [bad] * 5))
+        self.assertEqual(ca.elimination_reason(metrics, [bad] * 4 + [good]), "wrong_block")
+        metrics.update(unavailable=1, wrong_blocks=0, blocked_known=0)
+        self.assertEqual(ca.elimination_reason(metrics, [bad] * 5), "unavailable")
+        self.assertIsNone(ca.elimination_reason(metrics, [bad] * 6))
 
 
 if __name__ == "__main__":
