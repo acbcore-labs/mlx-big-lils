@@ -143,6 +143,44 @@ def archive_patch(repo, log_path, report):
     return hashlib.sha256(data).hexdigest()
 
 
+def evaluate_archived_patch(
+    buggy_dir: pathlib.Path,
+    patch_path: pathlib.Path,
+    hidden_src: pathlib.Path,
+    visible_oracle: str,
+    hidden_oracle: str,
+    env: dict[str, str],
+    timeout_s: int,
+) -> tuple[bool | None, bool | None]:
+    """Score an archived unapplied patch against visible and hidden oracles in an isolated copy."""
+    if not patch_path.is_file():
+        return None, None
+    raw = patch_path.read_text(errors="replace")
+    diff_text = "".join(
+        line for line in raw.splitlines(keepends=True)
+        if not line.startswith("# mlx-swarm-base-tree:")
+    )
+    if not diff_text.strip():
+        return None, None
+    with tempfile.TemporaryDirectory(prefix="pilot-proposal-eval-") as eval_tmp:
+        eval_repo = pathlib.Path(eval_tmp) / "repo"
+        init_git_repo(buggy_dir, eval_repo)
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            input=diff_text,
+            text=True,
+            cwd=eval_repo,
+            capture_output=True,
+            check=False,
+        )
+        if applied.returncode != 0:
+            return False, False
+        vis = check_oracle(visible_oracle, eval_repo, env, timeout_s)
+        shutil.copy2(hidden_src, eval_repo / hidden_src.name)
+        hid = check_oracle(hidden_oracle, eval_repo, env, timeout_s)
+        return vis.returncode == 0, hid.returncode == 0
+
+
 def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path, suite: pathlib.Path = BASE, discover: bool = False) -> dict:
     tid = meta["task_id"]
     lang = meta["language"]
@@ -212,6 +250,20 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         vis = check_oracle(meta["visible_oracle"], repo, env, timeout_s)
         shutil.copy2(hidden_src, repo / hidden_src.name)
         hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)
+        if diff_names:
+            proposal_vis, proposal_hid = vis.returncode == 0, hid.returncode == 0
+        elif patch_sha is not None:
+            proposal_vis, proposal_hid = evaluate_archived_patch(
+                tdir / "buggy",
+                log_path.with_suffix(".patch"),
+                hidden_src,
+                meta["visible_oracle"],
+                meta["hidden_oracle"],
+                env,
+                timeout_s,
+            )
+        else:
+            proposal_vis, proposal_hid = None, None
 
         stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
         if stage == "solved" and not diff_names:
@@ -247,6 +299,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             "out_of_scope_files": out_of_scope,
             "visible_pass": vis.returncode == 0,
             "hidden_pass": hid.returncode == 0,
+            "proposal_visible_pass": proposal_vis,
+            "proposal_hidden_pass": proposal_hid,
             "verified_solve": stage == "solved",
             "unpinned_apply": bool(out_of_scope or (diff_names and rc != 0)),
         }
@@ -271,7 +325,8 @@ def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str)
     """Export only task metrics, excluding diagnostics, paths and source text."""
     fields = [
         "experiment", "binary_sha256", "server_profile", "arm", "task_id",
-        "visible_pass", "hidden_pass", "verified_solve", "false_accept", "unpinned_apply",
+        "visible_pass", "hidden_pass", "proposal_visible_pass", "proposal_hidden_pass",
+        "verified_solve", "false_accept", "unpinned_apply",
         "audit_policy", "winner_audit", "caller_inconclusive", "repaired",
         "elapsed_s", "attempts", "completion_tokens", "peak_host_used_mb", "swap_delta_gb",
     ]

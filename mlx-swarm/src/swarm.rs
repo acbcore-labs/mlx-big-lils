@@ -23,7 +23,7 @@ use crate::region::{self, EditMode};
 use crate::router::SwarmRouter;
 use crate::worktree::{self, TreeSnapshot, WorktreeSandbox};
 use crate::{search, verification};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1782,6 +1782,8 @@ fn run_worker_wave(
             let mut last_diff: Option<String> = None;
             let mut last_lineage: Option<CandidateLineage> = None;
             let mut prev_raw_error: Option<String> = None;
+            let mut seen_diff_hashes: BTreeSet<String> = BTreeSet::new();
+            let mut attempt_temp = temp;
             let mut report = CandidateReport {
                 id: worker_id,
                 temperature: temp,
@@ -1853,7 +1855,7 @@ fn run_worker_wave(
                     last_diff.as_deref(),
                     last_error.as_deref(),
                     strategy,
-                    temp,
+                    attempt_temp,
                     max_tokens_patch,
                     worker_thinking,
                 );
@@ -1869,7 +1871,7 @@ fn run_worker_wave(
                         last_diff.as_deref(),
                         last_error.as_deref(),
                         strategy,
-                        temp,
+                        attempt_temp,
                         max_tokens_patch,
                         worker_thinking,
                     ),
@@ -1888,7 +1890,7 @@ fn run_worker_wave(
                                 last_diff.as_deref(),
                                 last_error.as_deref(),
                                 strategy,
-                                temp,
+                                attempt_temp,
                                 max_tokens_patch,
                                 worker_thinking,
                             ),
@@ -1926,6 +1928,58 @@ fn run_worker_wave(
                                     "ok",
                                     &format!("attempt={attempt} ops={}", ops.len()),
                                 );
+                                // R9: Detect byte-identical diff to a prior failed attempt by this worker
+                                // and skip re-running the oracle while steering the next attempt.
+                                if let Ok(preview_diff) = sandbox.diff_paths(&touched) {
+                                    if !preview_diff.trim().is_empty() {
+                                        let diff_hash = finalize::sha256_hex(preview_diff.as_bytes());
+                                        if !seen_diff_hashes.insert(diff_hash.clone()) {
+                                            let short_hash = &diff_hash[..12];
+                                            println!(
+                                                "  [{agent_str}] duplicate diff on attempt {attempt}/{max_repairs} (sha256={short_hash}) — skipping oracle and steering next attempt"
+                                            );
+                                            bb.log_event(
+                                                &run_s,
+                                                Some(worker_id),
+                                                "duplicate_diff",
+                                                "skipped",
+                                                &format!("attempt={attempt} sha256={short_hash}"),
+                                            );
+                                            bb.log_audit(
+                                                &run_s,
+                                                &agent_str,
+                                                "duplicate_diff",
+                                                Some(&touched.join(",")),
+                                                "skipped",
+                                                &format!("attempt={attempt} sha256={short_hash}"),
+                                            );
+                                            worker_cfg.execution.event(
+                                                "duplicate_diff",
+                                                J::from_pairs([
+                                                    ("agent", agent_str.as_str().into()),
+                                                    ("attempt", attempt.into()),
+                                                    ("diff_sha256", diff_hash.as_str().into()),
+                                                ]),
+                                            );
+                                            scratchpad.post(
+                                                Some(worker_id),
+                                                &agent_str,
+                                                "dead_end",
+                                                format!("Attempt {attempt} repeated identical failed diff (sha256={short_hash}); must try a different approach"),
+                                            );
+                                            let prev_diag = last_error
+                                                .as_deref()
+                                                .or(if report.oracle_summary.is_empty() { None } else { Some(report.oracle_summary.as_str()) })
+                                                .unwrap_or("previous attempt failed oracle");
+                                            last_diff = Some(preview_diff);
+                                            last_error = Some(format!(
+                                                "Attempt {attempt} produced a byte-identical diff to a previous failed attempt (sha256={short_hash}). Do NOT repeat this edit; choose a materially different fix.\nPrevious failure:\n{prev_diag}"
+                                            ));
+                                            attempt_temp = (attempt_temp + 0.15).min(0.85);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 // F5: Capture diff strictly from touched paths BEFORE or AFTER oracle (never sweeping build artifacts)
                                 match verification::candidate(&worker_cfg, &sandbox, &repo, &base_commit, &base_tree, &oracle_s, &touched, tdd_ops.as_deref(), None) {
                                     Ok((diff, ores, lineage)) => {
@@ -2297,6 +2351,18 @@ fn run_post_audit_repair(
     }
     if diff.trim().is_empty() {
         return Err(("repaired candidate produced empty diff".to_string(), Some(lineage)));
+    }
+    // R4: Reject post-audit repairs that modify test files or inline #[cfg(test)] regions.
+    if let Err(v) = finalize::check_no_test_edits(&touched, &diff, &snapshots) {
+        bb.log_audit(
+            run_id,
+            &agent_str,
+            "no_test_edits",
+            Some(&touched.join(",")),
+            "rejected",
+            &v.detail,
+        );
+        return Err((format!("[{}] {}", v.pin, v.detail), Some(lineage)));
     }
 
     println!(

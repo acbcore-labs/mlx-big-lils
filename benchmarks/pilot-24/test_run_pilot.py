@@ -202,3 +202,39 @@ class OfflineReceipts(unittest.TestCase):
                 self.assertEqual(log.with_suffix(".patch").read_bytes(), data)
                 with self.assertRaises(ValueError):
                     archive_patch(root, log, dict(report, base_tree="wrong"))
+
+    def test_evaluate_archived_patch_scores_blocked_proposal_against_hidden_oracle(self):
+        import os
+        from pathlib import Path
+        import tempfile
+        from run_pilot import evaluate_archived_patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            buggy = root / "buggy"
+            buggy.mkdir()
+            (buggy / "mod.py").write_text("def add(a, b):\n    return a - b\n")
+            (buggy / "test_vis.py").write_text("from mod import add\nassert add(2, 0) == 2\n")
+            hidden = root / "test_hidden.py"
+            hidden.write_text("from mod import add\nassert add(2, 3) == 5\n")
+            patch = root / "task.patch"
+            patch.write_text(
+                "# mlx-swarm-base-tree: deadbeef\n"
+                "diff --git a/mod.py b/mod.py\n"
+                "--- a/mod.py\n"
+                "+++ b/mod.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def add(a, b):\n"
+                "-    return a - b\n"
+                "+    return a + b\n"
+            )
+            vis_ok, hid_ok = evaluate_archived_patch(
+                buggy,
+                patch,
+                hidden,
+                "python3 test_vis.py",
+                "python3 test_hidden.py",
+                dict(os.environ),
+                30,
+            )
+            self.assertEqual((vis_ok, hid_ok), (True, True))
+

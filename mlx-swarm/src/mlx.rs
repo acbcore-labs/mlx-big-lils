@@ -833,34 +833,7 @@ Repeat the full block for every change. Use only paths from the target files.",
         user.push_str(&format!("\nUnified diff to audit:\n```diff\n{diff}\n```"));
 
         let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens, Some(false))?;
-        let parsed = json::parse_first_object(&comp.content)
-            .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
-            .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
-
-        let approved = parsed
-            .get("approved")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let risk_level = parsed
-            .get("risk_level")
-            .and_then(|v| v.as_str())
-            .unwrap_or("medium")
-            .to_string();
-        let findings = parsed
-            .get("findings")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(AuditVerdict {
-            approved,
-            risk_level,
-            findings,
-        })
+        parse_audit_completion(&comp)
     }
 
     /// Macro Reflection: distills a concise 1-sentence institutional lesson from a solved run
@@ -886,6 +859,45 @@ Repeat the full block for every change. Use only paths from the target files.",
         }
         Ok(Some(trimmed.chars().take(240).collect()))
     }
+}
+
+fn parse_audit_completion(comp: &ChatCompletion) -> Result<AuditVerdict, String> {
+    if comp.finish_reason == "length" {
+        return Err(format!(
+            "Adversarial auditor output truncated (finish_reason=length, completion_tokens={})",
+            comp.completion_tokens
+        ));
+    }
+    let parsed = json::parse_first_object(&comp.content)
+        .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
+        .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
+
+    let approved = parsed
+        .get("approved")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| {
+            "Adversarial auditor JSON missing required boolean `approved` key".to_string()
+        })?;
+    let risk_level = parsed
+        .get("risk_level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("medium")
+        .to_string();
+    let findings = parsed
+        .get("findings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(AuditVerdict {
+        approved,
+        risk_level,
+        findings,
+    })
 }
 
 /// Escapes unescaped double quotes inside single-backtick inline code spans (e.g. `` `part == "."` ``)
@@ -957,6 +969,18 @@ pub fn order_milestones(mut pending: Vec<Milestone>) -> Result<Vec<Milestone>, S
 mod tests {
     use super::*;
 
+    fn mock_completion(content: &str, finish_reason: &str) -> ChatCompletion {
+        ChatCompletion {
+            content: content.to_string(),
+            reasoning: String::new(),
+            finish_reason: finish_reason.to_string(),
+            prompt_tokens: 100,
+            cached_tokens: 0,
+            completion_tokens: 512,
+            elapsed_ms: 10,
+        }
+    }
+
     #[test]
     fn auditor_json_sanitizer_fixes_backticked_quotes_and_preserves_fail_closed() {
         let malformed_from_gemma = r#"```json
@@ -983,5 +1007,30 @@ mod tests {
         // Genuinely broken / truncated JSON must still fail closed
         let broken = r#"{"approved": true, "risk_level": "low", "findings": ["unterminated"#;
         assert!(json::parse_first_object(&escape_backtick_quotes_in_json(broken)).is_err());
+    }
+
+    #[test]
+    fn auditor_rejects_truncated_and_missing_approved_salvage() {
+        // Truncated reply containing `{}` inside a finding must become Err (Unavailable),
+        // never silently salvaged as VETOED or APPROVED.
+        let truncated_with_braces = r#"{"approved": false, "risk_level": "high", "findings": ["empty dict `{}` is mishandled"#;
+        let err_len =
+            parse_audit_completion(&mock_completion(truncated_with_braces, "length")).unwrap_err();
+        assert!(err_len.contains("truncated"), "{err_len}");
+
+        // Even with finish_reason="stop", salvaging `{}` without an explicit boolean `approved` key must error.
+        let err_missing =
+            parse_audit_completion(&mock_completion(truncated_with_braces, "stop")).unwrap_err();
+        assert!(err_missing.contains("approved"), "{err_missing}");
+
+        // Even valid JSON with finish_reason="length" must be rejected as truncated.
+        let valid_but_length = r#"{"approved": true, "risk_level": "low", "findings": []}"#;
+        assert!(parse_audit_completion(&mock_completion(valid_but_length, "length")).is_err());
+
+        // Complete valid reply parses cleanly.
+        let verdict = parse_audit_completion(&mock_completion(valid_but_length, "stop")).unwrap();
+        assert!(verdict.approved);
+        assert_eq!(verdict.risk_level, "low");
+        assert!(verdict.findings.is_empty());
     }
 }

@@ -593,7 +593,8 @@ mod policy_tests {
     #[test]
     fn audit_settings_preserve_default_and_reject_unknown_modes() {
         let mut cfg = SwarmConfig::default();
-        assert_eq!(cfg.audit_policy(), "repair");
+        assert_eq!(cfg.audit_policy(), "off");
+        assert!(!cfg.enable_auditor);
         for mode in ["off", "observe", "gate", "repair"] {
             cfg.set_audit_policy(mode).unwrap();
             assert_eq!(cfg.audit_policy(), mode);

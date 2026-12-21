@@ -299,12 +299,14 @@ pub fn parse(input: &str) -> Result<JsonValue, JsonError> {
 pub fn parse_first_object(input: &str) -> Result<JsonValue, JsonError> {
     let bytes = input.as_bytes();
     let mut i = 0;
+    let mut first_err: Option<JsonError> = None;
     while i < bytes.len() {
         if bytes[i] == b'{' {
             let mut depth = 0usize;
             let mut in_str = false;
             let mut escape = false;
             let mut j = i;
+            let mut closed = false;
             while j < bytes.len() {
                 let b = bytes[j];
                 if in_str {
@@ -322,8 +324,17 @@ pub fn parse_first_object(input: &str) -> Result<JsonValue, JsonError> {
                         b'}' => {
                             depth -= 1;
                             if depth == 0 {
-                                if let Ok(v) = parse(&input[i..=j]) {
-                                    return Ok(v);
+                                closed = true;
+                                match parse(&input[i..=j]) {
+                                    Ok(v) => return Ok(v),
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(JsonError {
+                                                message: e.message,
+                                                offset: i + e.offset,
+                                            });
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -333,13 +344,19 @@ pub fn parse_first_object(input: &str) -> Result<JsonValue, JsonError> {
                 }
                 j += 1;
             }
+            if !closed && first_err.is_none() {
+                first_err = Some(JsonError {
+                    message: "unterminated JSON object".to_string(),
+                    offset: i,
+                });
+            }
         }
         i += 1;
     }
-    Err(JsonError {
+    Err(first_err.unwrap_or_else(|| JsonError {
         message: "no valid JSON object found in text".to_string(),
         offset: 0,
-    })
+    }))
 }
 
 struct Parser<'a> {
@@ -607,5 +624,18 @@ mod tests {
                 .as_str(),
             Some("src/main.rs")
         );
+    }
+
+    #[test]
+    fn parse_first_object_preserves_real_error_and_offset() {
+        let malformed = "prefix {\"a\": 1, \"b\": tru}";
+        let err = parse_first_object(malformed).unwrap_err();
+        assert_ne!(err.message, "no valid JSON object found in text");
+        assert!(err.offset >= 7, "expected real byte offset, got {}", err.offset);
+
+        let unterminated = "prefix {\"a\": [1, 2";
+        let err2 = parse_first_object(unterminated).unwrap_err();
+        assert_eq!(err2.message, "unterminated JSON object");
+        assert_eq!(err2.offset, 7);
     }
 }

@@ -307,6 +307,130 @@ pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true if `rel_path` is a dedicated test file or lives under a `tests/` directory.
+pub fn is_test_path(rel_path: &str) -> bool {
+    let norm = rel_path.trim_start_matches("./");
+    if norm.starts_with("tests/") || norm.contains("/tests/") {
+        return true;
+    }
+    let name = Path::new(norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    name.starts_with("test_")
+        || name.contains("_test.")
+        || name.contains(".test.")
+        || name == "tests.rs"
+        || name == "tests.py"
+}
+
+/// Parses the 1-indexed `old_start` line number from a unified diff hunk header (`@@ -old[,len] +new[,len] @@`).
+fn parse_hunk_old_start(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@ -")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+/// Rejects diffs that modify test files (`test_*`, `*_test.*`, `tests/`) or inline test regions
+/// (such as Rust `#[cfg(test)]` modules). Used to prevent post-audit repair from weakening
+/// or flipping existing test assertions to appease a faulty audit finding.
+pub fn check_no_test_edits(
+    changed_paths: &[String],
+    diff: &str,
+    base_snapshots: &[(String, String)],
+) -> Result<(), PinViolation> {
+    for path in changed_paths {
+        let norm = path.trim_start_matches("./");
+        if is_test_path(norm) {
+            return Err(PinViolation {
+                pin: "no_test_edits",
+                detail: format!("post-audit repair modified test file `{norm}`"),
+            });
+        }
+    }
+
+    // Map normalized path -> first 1-indexed line containing `#[cfg(test)]` in base snapshot.
+    let mut cfg_test_lines: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for (path, body) in base_snapshots {
+        let norm = path.trim_start_matches("./");
+        if norm.ends_with(".rs") {
+            if let Some((idx, _)) = body
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.trim_start().starts_with("#[cfg(test)]"))
+            {
+                cfg_test_lines.insert(norm, idx + 1);
+            }
+        }
+    }
+
+    let mut current_path: Option<&str> = None;
+    let mut current_cfg_test_line: Option<usize> = None;
+    let mut old_line: usize = 0;
+    let mut in_hunk = false;
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let norm = rest.trim().trim_start_matches("./");
+            if is_test_path(norm) {
+                return Err(PinViolation {
+                    pin: "no_test_edits",
+                    detail: format!("post-audit repair diff modifies test file `{norm}`"),
+                });
+            }
+            current_path = Some(norm);
+            current_cfg_test_line = cfg_test_lines.get(norm).copied();
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("--- ") || line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@ -") {
+            old_line = parse_hunk_old_start(line).unwrap_or(0);
+            in_hunk = old_line > 0;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if let Some(removed) = line.strip_prefix('-') {
+            if current_cfg_test_line.is_some_and(|start| old_line >= start)
+                || removed.trim_start().starts_with("#[cfg(test)]")
+                || removed.trim_start().starts_with("#[test]")
+            {
+                let target = current_path.unwrap_or("<unknown>");
+                return Err(PinViolation {
+                    pin: "no_test_edits",
+                    detail: format!(
+                        "post-audit repair modified test region in `{target}` at line {old_line}"
+                    ),
+                });
+            }
+            old_line += 1;
+        } else if let Some(added) = line.strip_prefix('+') {
+            if current_cfg_test_line.is_some_and(|start| old_line >= start)
+                || added.trim_start().starts_with("#[cfg(test)]")
+                || added.trim_start().starts_with("#[test]")
+            {
+                let target = current_path.unwrap_or("<unknown>");
+                return Err(PinViolation {
+                    pin: "no_test_edits",
+                    detail: format!(
+                        "post-audit repair modified test region in `{target}` at line {old_line}"
+                    ),
+                });
+            }
+        } else if line.starts_with(' ') {
+            old_line += 1;
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +454,37 @@ mod tests {
             pinned_patch_sha256("0123456789abcdef0123456789abcdef01234567", "+x = 1\n"),
             sha256_hex(pinned.as_bytes())
         );
+    }
+
+    #[test]
+    fn check_no_test_edits_blocks_test_files_and_cfg_test_mutations() {
+        // 1. Dedicated test file path rejected
+        let err = check_no_test_edits(
+            &["tests/integration.rs".to_string()],
+            "+++ b/tests/integration.rs\n@@ -1,1 +1,1 @@\n-assert!(false);\n+assert!(true);\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.pin, "no_test_edits");
+
+        // 2. Inline #[cfg(test)] assertion flip (like rs_05 .is_err() -> .is_ok()) rejected
+        let base_rs = "pub fn safe_join(p: &str) -> Result<String, ()> {\n    Ok(p.to_string())\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn rejects_traversal() {\n        assert!(safe_join(\"src/../etc/passwd\").is_err());\n    }\n}\n";
+        let bad_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -8,5 +8,5 @@ mod tests {\n     #[test]\n     fn rejects_traversal() {\n-        assert!(safe_join(\"src/../etc/passwd\").is_err());\n+        assert!(safe_join(\"src/../etc/passwd\").is_ok());\n     }\n }\n";
+        let err2 = check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            bad_diff,
+            &[("src/lib.rs".to_string(), base_rs.to_string())],
+        )
+        .unwrap_err();
+        assert_eq!(err2.pin, "no_test_edits");
+
+        // 3. Production code edit above #[cfg(test)] allowed
+        let good_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,4 @@\n pub fn safe_join(p: &str) -> Result<String, ()> {\n+    if p.contains(\"..\") { return Err(()); }\n     Ok(p.to_string())\n }\n";
+        assert!(check_no_test_edits(
+            &["src/lib.rs".to_string()],
+            good_diff,
+            &[("src/lib.rs".to_string(), base_rs.to_string())],
+        )
+        .is_ok());
     }
 }

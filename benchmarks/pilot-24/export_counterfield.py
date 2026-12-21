@@ -317,6 +317,12 @@ def _build_evaluator_row(
         "verified_solve": bool(r.get("verified_solve")) if "verified_solve" in r else None,
         "false_accept": bool(r.get("false_accept")) if "false_accept" in r else None,
         "unpinned_apply": bool(r.get("unpinned_apply")) if "unpinned_apply" in r else None,
+        "proposal_visible_pass": (
+            bool(r["proposal_visible_pass"]) if r.get("proposal_visible_pass") is not None else None
+        ),
+        "proposal_hidden_pass": (
+            bool(r["proposal_hidden_pass"]) if r.get("proposal_hidden_pass") is not None else None
+        ),
         "timed_out": bool(r.get("timed_out")) if "timed_out" in r else None,
         "completion_tokens": (
             report.get("completion_tokens")
@@ -487,6 +493,12 @@ def join_and_crosstab(
                 hidden = "incorrect"
             else:
                 hidden = "unknown"
+        elif cand_outcome == "blocked" and ev_row.get("proposal_hidden_pass") is not None:
+            prop_vis = ev_row.get("proposal_visible_pass")
+            if ev_row.get("proposal_hidden_pass") is True and prop_vis is not False:
+                hidden = "correct"
+            else:
+                hidden = "incorrect"
         else:
             hidden = "unknown"
 
