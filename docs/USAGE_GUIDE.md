@@ -59,7 +59,7 @@ When an edit spans 2–4 files (e.g., library + caller + header), pass `--file` 
 ```
 
 ### Recipe C: Maximum-Safety Autonomous Mode (Hard Edge-Case Bugs)
-Uses **Gemma-4-12B (`wifi-12b`)** + **4 parallel workers** + **Jev 1.16 safety judge** + **Adversarial Auditor** + **Stage 5.5 1-Turn Post-Veto Deep Repair**:
+Uses **Gemma-4-12B (`wifi-12b`)** + **4 parallel workers** + **Jev 1.16 safety judge** + opt-in **Adversarial Auditor** (`--audit-policy repair`) + **Stage 5.5 1-Turn Post-Veto Deep Repair**:
 ```bash
 ./mlx-swarm/target/release/mlx-swarm run \
   --repo /path/to/repo \
@@ -69,6 +69,7 @@ Uses **Gemma-4-12B (`wifi-12b`)** + **4 parallel workers** + **Jev 1.16 safety j
   --workers 4 \
   --quorum 1 \
   --max-repairs 3 \
+  --audit-policy repair \
   --apply
 ```
 If a worker passes visible tests with a subtle 3/4-byte bug and the Auditor or Jev catches it, Stage 5.5 automatically runs 1 targeted Deep repair turn with the exact findings, then re-verifies Oracle + 4 Mechanical Pins + Auditor + Jev before applying.
@@ -176,7 +177,8 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | `--tdd` | `false` | Require generated tests to fail on base and pass on candidate |
 | `--lsp` | `false` | Enable Headless LSP type-hover context injection |
 | `--no-planner` | `false` | Skip Stage 1 Architect Planner (requires `--file`) |
-| `--no-auditor` | `false` | Skip Stage 5 Adversarial Auditor gate |
+| `--audit-policy <MODE>` | `off` | `off` \| `observe` (nonblocking) \| `gate` \| `repair` (opt-in Stage 5/5.5) |
+| `--no-auditor` | `false` | Explicit alias for `--audit-policy off` (conflicts with `--audit-policy`) |
 | `--offline` | `false` | Force offline deterministic judge (ignore Jev key) |
 | `--apply` | `false` | Apply winning diff to repo under OS `flock` if approved |
 
