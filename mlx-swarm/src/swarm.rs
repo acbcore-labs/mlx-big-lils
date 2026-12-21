@@ -1783,6 +1783,7 @@ fn run_worker_wave(
             let mut last_lineage: Option<CandidateLineage> = None;
             let mut prev_raw_error: Option<String> = None;
             let mut seen_diff_hashes: BTreeSet<String> = BTreeSet::new();
+            let mut duplicate_diff_count: usize = 0;
             let mut attempt_temp = temp;
             let mut report = CandidateReport {
                 id: worker_id,
@@ -1934,6 +1935,7 @@ fn run_worker_wave(
                                     if !preview_diff.trim().is_empty() {
                                         let diff_hash = finalize::sha256_hex(preview_diff.as_bytes());
                                         if !seen_diff_hashes.insert(diff_hash.clone()) {
+                                            duplicate_diff_count += 1;
                                             let short_hash = &diff_hash[..12];
                                             println!(
                                                 "  [{agent_str}] duplicate diff on attempt {attempt}/{max_repairs} (sha256={short_hash}) — skipping oracle and steering next attempt"
@@ -1967,6 +1969,27 @@ fn run_worker_wave(
                                                 "dead_end",
                                                 format!("Attempt {attempt} repeated identical failed diff (sha256={short_hash}); must try a different approach"),
                                             );
+                                            if !fast && (duplicate_diff_count >= 2 || attempt >= max_repairs) {
+                                                let reason = format!("repeated identical diff (sha256={short_hash})");
+                                                println!("  [{agent_str}] PRUNED: {reason}");
+                                                bb.log_event(
+                                                    &run_s,
+                                                    Some(worker_id),
+                                                    "convergence",
+                                                    "pruned",
+                                                    &reason,
+                                                );
+                                                bb.log_audit(
+                                                    &run_s,
+                                                    &agent_str,
+                                                    "convergence_prune",
+                                                    None,
+                                                    "pruned",
+                                                    &reason,
+                                                );
+                                                report.pruned_reason = Some(reason);
+                                                break;
+                                            }
                                             let prev_diag = last_error
                                                 .as_deref()
                                                 .or(if report.oracle_summary.is_empty() { None } else { Some(report.oracle_summary.as_str()) })
