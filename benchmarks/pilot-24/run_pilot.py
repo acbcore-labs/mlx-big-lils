@@ -258,7 +258,12 @@ def policy_metrics(events):
         "audit_policy": settings.get("audit_policy"),
         "winner_audit": next((e["status"] for e in events if e["event"] == "winner_audit"), None),
         "caller_inconclusive": any(e["event"] == "caller_inconclusive" for e in events),
-        "repaired": any(e["event"] == "post_audit_repair" for e in events),
+        "repaired": any(
+            e["event"] == "post_audit_repair"
+            and e.get("passed", True)
+            and e.get("status") != "failed"
+            for e in events
+        ),
     }
 
 

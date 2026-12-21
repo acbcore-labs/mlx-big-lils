@@ -12,7 +12,7 @@ use crate::cartographer::RepoGraph;
 use crate::config::SwarmConfig;
 use crate::custody::{self, AgentId, LeaseManager, LeaseMode};
 use crate::decision::{self, CandidateReport, DecisionEngine, MergeDecision};
-use crate::execution::{Execution, Strategy};
+use crate::execution::{CandidateLineage, Execution, Strategy};
 use crate::finalize::{self, AuditOutcome, OracleKind, ProposedPatch};
 use crate::json::JsonValue as J;
 use crate::lsp::HeadlessLsp;
@@ -23,6 +23,7 @@ use crate::region::{self, EditMode};
 use crate::router::SwarmRouter;
 use crate::worktree::{self, TreeSnapshot, WorktreeSandbox};
 use crate::{search, verification};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,6 +46,8 @@ pub struct SwarmOutcome {
     pub pin_violations: Vec<String>,
     pub solved: bool,
     pub base_tree_hash: String,
+    pub candidate_rev: Option<String>,
+    pub patch_sha256: Option<String>,
     pub patch_file: Option<PathBuf>,
     pub applied: bool,
     pub elapsed_s: f64,
@@ -400,12 +403,23 @@ fn deep_stages(
     final_out.plan.invariants = contracts;
     final_out.plan.target_files = all_changed_paths.clone();
     final_out.candidates = all_candidates;
+    let deep_lineage = CandidateLineage {
+        candidate_rev: cfg.execution.next_candidate_rev(),
+        parent_rev: None,
+        base_tree: base_snap.tree_hash.clone(),
+        patch_sha256: finalize::pinned_patch_sha256(&base_snap.tree_hash, &cumulative_diff),
+    };
+    let mut sel_ev = J::from_pairs([("deep", true.into())]);
+    deep_lineage.stamp(&mut sel_ev);
+    cfg.execution.event("candidate_selected", sel_ev);
+
     let replay = verification::replay(
         cfg,
         &repo_root,
         &base_snap.commit_hash,
         &cumulative_diff,
         &cmd,
+        Some(&deep_lineage),
     )?;
     for stage_cmd in cfg.milestone_oracles.values() {
         verification::replay(
@@ -414,6 +428,7 @@ fn deep_stages(
             &base_snap.commit_hash,
             &cumulative_diff,
             stage_cmd,
+            Some(&deep_lineage),
         )?;
     }
     if let Some(failed) = verification::challenge(
@@ -423,6 +438,7 @@ fn deep_stages(
         &cumulative_diff,
         &cmd,
         None,
+        Some(&deep_lineage),
     )? {
         return Err(format!("integration challenge failed: {}", failed.summary));
     }
@@ -487,6 +503,18 @@ fn deep_stages(
     } else {
         AuditOutcome::Disabled
     };
+    if !matches!(audit, AuditOutcome::Disabled) {
+        let mut event = J::from_pairs([("status", audit.label().into())]);
+        deep_lineage.stamp(&mut event);
+        if let AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) = &audit {
+            event.insert("risk", v.risk_level.as_str().into());
+            event.insert(
+                "findings",
+                J::array(v.findings.iter().cloned().map(J::from).collect()),
+            );
+        }
+        cfg.execution.event("winner_audit", event);
+    }
 
     let out_dir = resolve_under(&repo_root, &cfg.patch_out_dir);
     let ppath = out_dir.join(format!("{run_id}-deep.patch"));
@@ -527,6 +555,15 @@ fn deep_stages(
             }
         }
     }
+    let mut app_ev = J::from_pairs([
+        (
+            "outcome",
+            (if applied { "applied" } else { "not_applied" }).into(),
+        ),
+        ("audit", audit.label().into()),
+    ]);
+    deep_lineage.stamp(&mut app_ev);
+    cfg.execution.event("application", app_ev);
 
     if applied {
         let _ = repo_mem.record_verified(
@@ -543,6 +580,8 @@ fn deep_stages(
             &cmd,
         );
     }
+    final_out.candidate_rev = Some(deep_lineage.candidate_rev);
+    final_out.patch_sha256 = Some(deep_lineage.patch_sha256);
     final_out.audit = audit.clone();
     final_out.pin_violations = pin_violations;
     final_out.solved = solved;
@@ -928,6 +967,7 @@ fn execute_single_stage(
     };
     let passing_counter = Arc::new(AtomicUsize::new(0));
     let mut candidates = Vec::new();
+    let mut worker_lineages: BTreeMap<usize, CandidateLineage> = BTreeMap::new();
     while candidates.len() < limit {
         let first = candidates.len();
         let pressure = cfg.execution.under_pressure();
@@ -997,34 +1037,36 @@ fn execute_single_stage(
             &passing_counter,
             feedback,
         )?;
-        for c in &wave {
-            cfg.execution.event(
-                "candidate",
-                J::from_pairs([
-                    ("stage", run_id.as_str().into()),
-                    ("worker", c.id.into()),
-                    ("attempts", c.attempts.into()),
-                    ("passed", c.passed_oracle.into()),
-                    (
-                        "files",
-                        J::array(c.changed_paths.iter().cloned().map(J::from).collect()),
-                    ),
-                    (
-                        "diagnostic",
-                        c.oracle_summary
-                            .chars()
-                            .take(600)
-                            .collect::<String>()
-                            .into(),
-                    ),
-                    (
-                        "pruned",
-                        c.pruned_reason.clone().map(J::from).unwrap_or(J::Null),
-                    ),
-                ]),
-            );
+        for (c, lin) in wave {
+            let mut ev = J::from_pairs([
+                ("stage", run_id.as_str().into()),
+                ("worker", c.id.into()),
+                ("attempts", c.attempts.into()),
+                ("passed", c.passed_oracle.into()),
+                (
+                    "files",
+                    J::array(c.changed_paths.iter().cloned().map(J::from).collect()),
+                ),
+                (
+                    "diagnostic",
+                    c.oracle_summary
+                        .chars()
+                        .take(600)
+                        .collect::<String>()
+                        .into(),
+                ),
+                (
+                    "pruned",
+                    c.pruned_reason.clone().map(J::from).unwrap_or(J::Null),
+                ),
+            ]);
+            if let Some(ref lineage) = lin {
+                lineage.stamp(&mut ev);
+                worker_lineages.insert(c.id, lineage.clone());
+            }
+            cfg.execution.event("candidate", ev);
+            candidates.push(c);
         }
-        candidates.extend(wave);
         let passed = passing_counter.load(Ordering::Relaxed);
         if (passed > 0 && (adaptive || ladder || (cfg.quorum > 0 && passed >= cfg.quorum)))
             || (adaptive
@@ -1078,6 +1120,23 @@ fn execute_single_stage(
         .and_then(|wid| candidates.iter().find(|c| c.id == wid))
         .cloned();
     let mut winning_diff = winning_cand.as_ref().map(|c| c.diff.clone());
+    let mut active_lineage: Option<CandidateLineage> = winning_cand.as_ref().map(|cand| {
+        worker_lineages
+            .get(&cand.id)
+            .filter(|lin| lin.base_tree == base_snap.tree_hash)
+            .cloned()
+            .unwrap_or_else(|| CandidateLineage {
+                candidate_rev: cfg.execution.next_candidate_rev(),
+                parent_rev: None,
+                base_tree: base_snap.tree_hash.clone(),
+                patch_sha256: finalize::pinned_patch_sha256(&base_snap.tree_hash, &cand.diff),
+            })
+    });
+    if let (Some(ref cand), Some(ref lin)) = (&winning_cand, &active_lineage) {
+        let mut ev = J::from_pairs([("worker", cand.id.into())]);
+        lin.stamp(&mut ev);
+        cfg.execution.event("candidate_selected", ev);
+    }
 
     // Stage 4.5: Mechanical Pins Verification (`ProposedPatch` -> `VerifiedPatch`)
     let allowed_scope: Vec<String> = if !explicit_files.is_empty() {
@@ -1181,6 +1240,9 @@ fn execute_single_stage(
     let observing = cfg.audit_policy() == "observe";
     if !matches!(audit, AuditOutcome::Disabled) {
         let mut event = J::from_pairs([("status", audit.label().into())]);
+        if let Some(ref lin) = active_lineage {
+            lin.stamp(&mut event);
+        }
         if let AuditOutcome::Approved(v) | AuditOutcome::Vetoed(v) = &audit {
             event.insert("risk", v.risk_level.as_str().into());
             event.insert(
@@ -1209,6 +1271,11 @@ fn execute_single_stage(
                 .filter(|_| !matches!(cfg.audit_policy(), "gate" | "observe"))
         {
             post_audit_repair_turns = 1;
+            let repair_rev = cfg.execution.next_candidate_rev();
+            let parent_rev = active_lineage
+                .as_ref()
+                .map(|lin| lin.candidate_rev.clone())
+                .unwrap_or_else(|| cfg.execution.next_candidate_rev());
             let repair_id = AgentId::role(&run_id, "audit-repair");
             println!(
                 "[swarm {run_id}] Stage 5.5: Post-gate Deep repair ({repair_id}) addressing veto/reject findings..."
@@ -1238,8 +1305,10 @@ fn execute_single_stage(
                 cand,
                 &feedback,
                 &tdd_ops,
+                &repair_rev,
+                &parent_rev,
             ) {
-                Ok(repaired_cand) => {
+                Ok((repaired_cand, repair_lineage)) => {
                     let repaired_proposed = ProposedPatch {
                         base_tree_hash: base_snap.tree_hash.clone(),
                         diff: repaired_cand.diff.clone(),
@@ -1331,17 +1400,18 @@ fn execute_single_stage(
                                 );
                             }
 
-                            cfg.execution.event(
-                                "post_audit_repair",
-                                J::from_pairs([
-                                    ("worker", repaired_cand.id.into()),
-                                    ("audit", repaired_audit.label().into()),
-                                    ("passed", repaired_cand.passed_oracle.into()),
-                                ]),
-                            );
+                            let mut repair_ev = J::from_pairs([
+                                ("worker", repaired_cand.id.into()),
+                                ("status", "repaired".into()),
+                                ("audit", repaired_audit.label().into()),
+                                ("passed", repaired_cand.passed_oracle.into()),
+                            ]);
+                            repair_lineage.stamp(&mut repair_ev);
+                            cfg.execution.event("post_audit_repair", repair_ev);
                             winning_diff = Some(repaired_cand.diff.clone());
                             verified_patch = Some(repaired_vp);
                             audit = repaired_audit;
+                            active_lineage = Some(repair_lineage);
                             bb.log_audit(
                                 &run_id,
                                 &repair_id.canonical(),
@@ -1363,6 +1433,14 @@ fn execute_single_stage(
                                 "[swarm {run_id}] Stage 5.5: Repaired patch violated mechanical pins ({:?}) — keeping fail-closed state.",
                                 msgs
                             );
+                            let mut repair_ev = J::from_pairs([
+                                ("worker", repaired_cand.id.into()),
+                                ("status", "failed".into()),
+                                ("audit", "none".into()),
+                                ("passed", false.into()),
+                            ]);
+                            repair_lineage.stamp(&mut repair_ev);
+                            cfg.execution.event("post_audit_repair", repair_ev);
                             bb.log_audit(
                                 &run_id,
                                 &repair_id.canonical(),
@@ -1374,10 +1452,24 @@ fn execute_single_stage(
                         }
                     }
                 }
-                Err(e) => {
+                Err((e, opt_lineage)) => {
                     println!(
                         "[swarm {run_id}] Stage 5.5: Post-gate repair unsuccessful ({e}) — keeping fail-closed state."
                     );
+                    let mut repair_ev = J::from_pairs([
+                        ("worker", cand.id.into()),
+                        ("status", "failed".into()),
+                        ("audit", "none".into()),
+                        ("passed", false.into()),
+                    ]);
+                    if let Some(lin) = opt_lineage {
+                        lin.stamp(&mut repair_ev);
+                    } else {
+                        repair_ev.insert("candidate_rev", repair_rev.as_str().into());
+                        repair_ev.insert("parent_rev", parent_rev.as_str().into());
+                        repair_ev.insert("base_tree", base_snap.tree_hash.as_str().into());
+                    }
+                    cfg.execution.event("post_audit_repair", repair_ev);
                     bb.log_event(&run_id, Some(cand.id), "audit_repair", "failed", &e);
                     bb.log_audit(
                         &run_id,
@@ -1418,6 +1510,7 @@ fn execute_single_stage(
                     &base_snap.commit_hash,
                     diff,
                     &oracle_cmd,
+                    active_lineage.as_ref(),
                 )?;
                 if baseline_tests
                     .zip(replay.test_count)
@@ -1470,6 +1563,18 @@ fn execute_single_stage(
                 pin_violations
             );
         }
+
+        let mut app_ev = J::from_pairs([
+            (
+                "outcome",
+                (if applied { "applied" } else { "not_applied" }).into(),
+            ),
+            ("audit", audit.label().into()),
+        ]);
+        if let Some(ref lin) = active_lineage {
+            lin.stamp(&mut app_ev);
+        }
+        cfg.execution.event("application", app_ev);
 
         // Macro Reflection: ONLY capture lessons from verified + audit-approved solves (F1/F16)
         let notes_summary = scratchpad.render_all(1200);
@@ -1565,6 +1670,8 @@ fn execute_single_stage(
         pin_violations,
         solved,
         base_tree_hash: base_snap.tree_hash,
+        candidate_rev: active_lineage.as_ref().map(|l| l.candidate_rev.clone()),
+        patch_sha256: active_lineage.map(|l| l.patch_sha256),
         patch_file,
         applied,
         elapsed_s,
@@ -1595,12 +1702,13 @@ fn run_worker_wave(
     tdd_ops: &Option<Arc<Vec<crate::patch::PatchOp>>>,
     passing_counter: &Arc<AtomicUsize>,
     feedback: Option<String>,
-) -> Result<Vec<CandidateReport>, String> {
+) -> Result<Vec<(CandidateReport, Option<CandidateLineage>)>, String> {
     let plan_arc = Arc::new(plan.clone());
     let task_arc = Arc::new(task.to_string());
     let oracle_arc = Arc::new(oracle_cmd.to_string());
     let run_id_arc = Arc::new(run_id.to_string());
     let base_commit_arc = Arc::new(base_snap.commit_hash.clone());
+    let base_tree_arc = Arc::new(base_snap.tree_hash.clone());
     let quorum = cfg.quorum;
     let milestone_owned = milestone_tag.map(|s| s.to_string());
 
@@ -1608,6 +1716,7 @@ fn run_worker_wave(
     for worker_id in worker_ids {
         let repo = repo_root.to_path_buf();
         let base_commit = Arc::clone(&base_commit_arc);
+        let base_tree = Arc::clone(&base_tree_arc);
         let router = Arc::clone(router);
         let judge = Arc::clone(judge);
         let bb = Arc::clone(bb);
@@ -1634,7 +1743,7 @@ fn run_worker_wave(
         let feedback = feedback.clone();
         let initial = WORKER_STRATEGIES[worker_id % WORKER_STRATEGIES.len()];
 
-        handles.push(thread::spawn(move || -> CandidateReport {
+        handles.push(thread::spawn(move || -> (CandidateReport, Option<CandidateLineage>) {
             let agent_id = AgentId::worker(run_s.as_str(), worker_id, m_tag.as_deref());
             let agent_str = agent_id.canonical();
 
@@ -1642,20 +1751,23 @@ fn run_worker_wave(
                 Ok(sb) => sb,
                 Err(e) => {
                     bb.log_audit(&run_s, &agent_str, "worktree_create", None, "error", &e);
-                    return CandidateReport {
-                        id: worker_id,
-                        temperature: temp,
-                        attempts: 0,
-                        passed_oracle: false,
-                        oracle_kind: OracleKind::Unchecked,
-                        test_count: None,
-                        warning_count: 0,
-                        error_count: 1,
-                        changed_paths: Vec::new(),
-                        diff: String::new(),
-                        oracle_summary: format!("worktree create failed: {e}"),
-                        pruned_reason: Some("worktree_error".to_string()),
-                    };
+                    return (
+                        CandidateReport {
+                            id: worker_id,
+                            temperature: temp,
+                            attempts: 0,
+                            passed_oracle: false,
+                            oracle_kind: OracleKind::Unchecked,
+                            test_count: None,
+                            warning_count: 0,
+                            error_count: 1,
+                            changed_paths: Vec::new(),
+                            diff: String::new(),
+                            oracle_summary: format!("worktree create failed: {e}"),
+                            pruned_reason: Some("worktree_error".to_string()),
+                        },
+                        None,
+                    );
                 }
             };
 
@@ -1668,6 +1780,7 @@ fn run_worker_wave(
             let mut last_error: Option<String> = if adaptive { feedback } else { None };
             let mut progress = search::Progress::default();
             let mut last_diff: Option<String> = None;
+            let mut last_lineage: Option<CandidateLineage> = None;
             let mut prev_raw_error: Option<String> = None;
             let mut report = CandidateReport {
                 id: worker_id,
@@ -1814,8 +1927,9 @@ fn run_worker_wave(
                                     &format!("attempt={attempt} ops={}", ops.len()),
                                 );
                                 // F5: Capture diff strictly from touched paths BEFORE or AFTER oracle (never sweeping build artifacts)
-                                match verification::candidate(&worker_cfg, &sandbox, &repo, &base_commit, &oracle_s, &touched, tdd_ops.as_deref()) {
-                                    Ok((diff, ores)) => {
+                                match verification::candidate(&worker_cfg, &sandbox, &repo, &base_commit, &base_tree, &oracle_s, &touched, tdd_ops.as_deref(), None) {
+                                    Ok((diff, ores, lineage)) => {
+                                        last_lineage = Some(lineage);
                                         report.passed_oracle = ores.passed;
                                         report.oracle_kind = ores.oracle_kind.clone();
                                         report.test_count = ores.test_count;
@@ -1961,7 +2075,7 @@ fn run_worker_wave(
             }
 
             sandbox.cleanup();
-            report
+            (report, last_lineage)
         }));
     }
 
@@ -2034,18 +2148,22 @@ fn run_post_audit_repair(
     original_cand: &CandidateReport,
     feedback: &str,
     tdd_ops: &Option<Arc<Vec<crate::patch::PatchOp>>>,
-) -> Result<CandidateReport, String> {
+    repair_rev: &str,
+    parent_rev: &str,
+) -> Result<(CandidateReport, CandidateLineage), (String, Option<CandidateLineage>)> {
     let agent_id = AgentId::role(run_id, "audit-repair");
     let agent_str = agent_id.canonical();
-    let sandbox =
-        WorktreeSandbox::create_at_ref(repo_root, "audit-repair", &base_snap.commit_hash)?;
-    let _wt_lease = leases.acquire(
-        format!("worktree:{}", sandbox.dir().display()),
-        &agent_id,
-        LeaseMode::Write,
-    )?;
+    let sandbox = WorktreeSandbox::create_at_ref(repo_root, "audit-repair", &base_snap.commit_hash)
+        .map_err(|e| (e, None))?;
+    let _wt_lease = leases
+        .acquire(
+            format!("worktree:{}", sandbox.dir().display()),
+            &agent_id,
+            LeaseMode::Write,
+        )
+        .map_err(|e| (e, None))?;
 
-    let snapshots = read_snapshots(sandbox.dir(), &plan.target_files)?;
+    let snapshots = read_snapshots(sandbox.dir(), &plan.target_files).map_err(|e| (e, None))?;
     let strategy = "Fix every adversarial audit finding and edge-case invariant while keeping all tests passing; always fail closed on missing or invalid state.";
     let temp = 0.15;
     let resolved = cfg.edit_mode.for_targets(&snapshots, cfg.max_tokens_patch);
@@ -2072,25 +2190,28 @@ fn run_post_audit_repair(
         )
     };
     let (ops, comp) = match resolved {
-        EditMode::WholeFile => router.deep.generate_whole_file(
-            task,
-            plan,
-            &snapshots,
-            focused_map,
-            if repo_lessons.is_empty() {
-                None
-            } else {
-                Some(repo_lessons.as_str())
-            },
-            lsp_context.as_deref(),
-            None,
-            Some(&original_cand.diff),
-            Some(feedback),
-            strategy,
-            temp,
-            cfg.max_tokens_patch,
-            cfg.worker_thinking,
-        )?,
+        EditMode::WholeFile => router
+            .deep
+            .generate_whole_file(
+                task,
+                plan,
+                &snapshots,
+                focused_map,
+                if repo_lessons.is_empty() {
+                    None
+                } else {
+                    Some(repo_lessons.as_str())
+                },
+                lsp_context.as_deref(),
+                None,
+                Some(&original_cand.diff),
+                Some(feedback),
+                strategy,
+                temp,
+                cfg.max_tokens_patch,
+                cfg.worker_thinking,
+            )
+            .map_err(|e| (e, None))?,
         EditMode::Region => {
             let (target_path, base_body) = &snapshots[0];
             match region::task_region(
@@ -2100,30 +2221,33 @@ fn run_post_audit_repair(
                 Some(feedback),
                 cfg.max_tokens_patch,
             ) {
-                Ok(reg) => router.deep.generate_region_edit(
-                    base_body,
-                    &reg,
-                    task,
-                    plan,
-                    focused_map,
-                    if repo_lessons.is_empty() {
-                        None
-                    } else {
-                        Some(repo_lessons.as_str())
-                    },
-                    lsp_context.as_deref(),
-                    None,
-                    Some(&original_cand.diff),
-                    Some(feedback),
-                    strategy,
-                    temp,
-                    cfg.max_tokens_patch,
-                    cfg.worker_thinking,
-                )?,
-                Err(_) => patch()?,
+                Ok(reg) => router
+                    .deep
+                    .generate_region_edit(
+                        base_body,
+                        &reg,
+                        task,
+                        plan,
+                        focused_map,
+                        if repo_lessons.is_empty() {
+                            None
+                        } else {
+                            Some(repo_lessons.as_str())
+                        },
+                        lsp_context.as_deref(),
+                        None,
+                        Some(&original_cand.diff),
+                        Some(feedback),
+                        strategy,
+                        temp,
+                        cfg.max_tokens_patch,
+                        cfg.worker_thinking,
+                    )
+                    .map_err(|e| (e, None))?,
+                Err(_) => patch().map_err(|e| (e, None))?,
             }
         }
-        EditMode::SearchReplace | EditMode::Auto => patch()?,
+        EditMode::SearchReplace | EditMode::Auto => patch().map_err(|e| (e, None))?,
     };
 
     bb.log_event(
@@ -2141,16 +2265,19 @@ fn run_post_audit_repair(
         ),
     );
 
-    let touched = sandbox.apply_ops(&ops)?;
-    let (diff, ores) = verification::candidate(
+    let touched = sandbox.apply_ops(&ops).map_err(|e| (e, None))?;
+    let (diff, ores, lineage) = verification::candidate(
         cfg,
         &sandbox,
         repo_root,
         &base_snap.commit_hash,
+        &base_snap.tree_hash,
         oracle_cmd,
         &touched,
         tdd_ops.as_deref(),
-    )?;
+        Some((repair_rev, Some(parent_rev))),
+    )
+    .map_err(|e| (e, None))?;
     sandbox.cleanup();
 
     bb.log_audit(
@@ -2163,13 +2290,13 @@ fn run_post_audit_repair(
     );
 
     if !ores.passed {
-        return Err(format!(
-            "repaired candidate failed oracle: {}",
-            ores.summary
+        return Err((
+            format!("repaired candidate failed oracle: {}", ores.summary),
+            Some(lineage),
         ));
     }
     if diff.trim().is_empty() {
-        return Err("repaired candidate produced empty diff".to_string());
+        return Err(("repaired candidate produced empty diff".to_string(), Some(lineage)));
     }
 
     println!(
@@ -2177,20 +2304,23 @@ fn run_post_audit_repair(
         ores.warning_count, comp.cached_tokens, ores.duration_ms
     );
 
-    Ok(CandidateReport {
-        id: original_cand.id,
-        temperature: temp,
-        attempts: original_cand.attempts + 1,
-        passed_oracle: true,
-        oracle_kind: ores.oracle_kind,
-        test_count: ores.test_count,
-        warning_count: ores.warning_count,
-        error_count: ores.error_count,
-        changed_paths: touched,
-        diff,
-        oracle_summary: ores.summary,
-        pruned_reason: None,
-    })
+    Ok((
+        CandidateReport {
+            id: original_cand.id,
+            temperature: temp,
+            attempts: original_cand.attempts + 1,
+            passed_oracle: true,
+            oracle_kind: ores.oracle_kind,
+            test_count: ores.test_count,
+            warning_count: ores.warning_count,
+            error_count: ores.error_count,
+            changed_paths: touched,
+            diff,
+            oracle_summary: ores.summary,
+            pruned_reason: None,
+        },
+        lineage,
+    ))
 }
 
 fn read_snapshots(root: &Path, rel_files: &[String]) -> Result<Vec<(String, String)>, String> {

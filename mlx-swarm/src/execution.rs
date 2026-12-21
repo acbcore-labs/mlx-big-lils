@@ -33,6 +33,25 @@ pub struct Limits {
     pub memory_mb: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CandidateLineage {
+    pub candidate_rev: String,
+    pub parent_rev: Option<String>,
+    pub base_tree: String,
+    pub patch_sha256: String,
+}
+
+impl CandidateLineage {
+    pub fn stamp(&self, fields: &mut J) {
+        fields.insert("candidate_rev", self.candidate_rev.as_str().into());
+        if let Some(ref parent) = self.parent_rev {
+            fields.insert("parent_rev", parent.as_str().into());
+        }
+        fields.insert("base_tree", self.base_tree.as_str().into());
+        fields.insert("patch_sha256", self.patch_sha256.as_str().into());
+    }
+}
+
 #[derive(Debug, Default)]
 struct Usage {
     charged: usize,
@@ -40,6 +59,7 @@ struct Usage {
     prompt: u64,
     cached: u64,
     peak_mb: Option<u64>,
+    next_rev: usize,
     events: Vec<J>,
 }
 
@@ -63,6 +83,12 @@ impl Execution {
             limits,
             usage: Default::default(),
         }
+    }
+
+    pub fn next_candidate_rev(&self) -> String {
+        let mut u = self.usage.lock().unwrap();
+        u.next_rev += 1;
+        format!("c{}", u.next_rev)
     }
 
     pub fn event(&self, kind: &str, mut fields: J) {
@@ -173,6 +199,12 @@ impl Execution {
         match result {
             Ok(out) => {
                 obj.insert("base_tree", out.base_tree_hash.clone().into());
+                if let Some(ref rev) = out.candidate_rev {
+                    obj.insert("candidate_rev", rev.as_str().into());
+                }
+                if let Some(ref sha) = out.patch_sha256 {
+                    obj.insert("patch_sha256", sha.as_str().into());
+                }
                 obj.insert("audit", out.audit.label().into());
                 obj.insert("winner", out.winner_id.map(J::from).unwrap_or(J::Null));
                 obj.insert("merge", format!("{:?}", out.merge_decision).into());

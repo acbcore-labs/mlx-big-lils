@@ -1355,3 +1355,598 @@ fn standalone_check_runs_without_discovery_and_blocks_bad_patches_and_invalid_te
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+fn start_scripted_mlx_server<F>(
+    handler: F,
+) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)>
+where
+    F: Fn(&str, &str) -> Result<(String, u64), (u16, String)> + Send + Sync + 'static,
+{
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            eprintln!("skipping scripted HTTP mock test inside socket-restricted sandbox");
+            return None;
+        }
+        Err(e) => panic!("unexpected bind error: {e}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handler = Arc::new(handler);
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let h = Arc::clone(&handler);
+                    thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        while let Ok(n) = stream.read(&mut chunk) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if expected_total.is_none() {
+                                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                                    let mut cl = 0usize;
+                                    for line in hdrs.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                cl = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    expected_total = Some(hdr_end + 4 + cl);
+                                }
+                            }
+                            if let Some(tot) = expected_total {
+                                if buf.len() >= tot {
+                                    break;
+                                }
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&buf);
+                        let (status, resp_body) = if req_str.starts_with("GET /v1/models") {
+                            (
+                                200u16,
+                                r#"{"object":"list","data":[{"id":"scripted-model"}]}"#.to_string(),
+                            )
+                        } else if let Some(body_idx) = req_str.find("\r\n\r\n") {
+                            let parsed =
+                                json::parse(&req_str[body_idx + 4..]).unwrap_or(JsonValue::Null);
+                            let sys = parsed
+                                .get("messages")
+                                .and_then(|m| m.get_index(0))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("");
+                            let user = parsed
+                                .get("messages")
+                                .and_then(|m| m.get_index(1))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("");
+                            match h(sys, user) {
+                                Ok((content, comp_tok)) => (
+                                    200u16,
+                                    JsonValue::from_pairs([
+                                        (
+                                            "choices",
+                                            JsonValue::array(vec![JsonValue::from_pairs([
+                                                ("finish_reason", JsonValue::from("stop")),
+                                                (
+                                                    "message",
+                                                    JsonValue::from_pairs([(
+                                                        "content",
+                                                        JsonValue::from(content),
+                                                    )]),
+                                                ),
+                                            ])]),
+                                        ),
+                                        (
+                                            "usage",
+                                            JsonValue::from_pairs([
+                                                ("prompt_tokens", JsonValue::from(60u64)),
+                                                ("completion_tokens", JsonValue::from(comp_tok)),
+                                            ]),
+                                        ),
+                                    ])
+                                    .to_json_string(),
+                                ),
+                                Err((code, body)) => (code, body),
+                            }
+                        } else {
+                            (400u16, r#"{"error":"bad request"}"#.to_string())
+                        };
+                        let reason = if status == 200 { "OK" } else { "ERROR" };
+                        let http_resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(http_resp.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Some((format!("http://{addr}"), stop, handle))
+}
+
+fn read_run_report(repo: &std::path::Path, run_id: &str) -> JsonValue {
+    let raw = fs::read_to_string(repo.join(format!(".mlx-swarm/reports/{run_id}.json"))).unwrap();
+    json::parse(&raw).unwrap()
+}
+
+fn events_by_name<'a>(report: &'a JsonValue, name: &str) -> Vec<&'a JsonValue> {
+    report
+        .get("events")
+        .and_then(|e| e.as_array())
+        .unwrap()
+        .iter()
+        .filter(|e| e.get("event").and_then(|v| v.as_str()) == Some(name))
+        .collect()
+}
+
+#[test]
+fn controller_gate_approval_veto_and_unavailable_lineage() {
+    for (mode_label, audit_resp, expect_applied, expect_status) in [
+        (
+            "approved",
+            Ok((r#"{"approved":true,"risk_level":"low","findings":[]}"#.to_string(), 20u64)),
+            true,
+            "approved",
+        ),
+        (
+            "vetoed",
+            Ok((
+                r#"{"approved":false,"risk_level":"high","findings":["missing edge guard"]}"#
+                    .to_string(),
+                20u64,
+            )),
+            false,
+            "vetoed",
+        ),
+        (
+            "unavailable",
+            Err((503u16, r#"{"error":"auditor backend down"}"#.to_string())),
+            false,
+            "unavailable",
+        ),
+    ] {
+        let resp = audit_resp.clone();
+        let repair_called = Arc::new(AtomicBool::new(false));
+        let repair_called_srv = Arc::clone(&repair_called);
+        let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, user| {
+            if sys.contains("adversarial code auditor") {
+                resp.clone()
+            } else {
+                if user.contains("ADVERSARIAL AUDITOR VETO") {
+                    repair_called_srv.store(true, Ordering::Relaxed);
+                }
+                Ok(("```python\ndef value(): return 1\n```".to_string(), 25))
+            }
+        }) else {
+            return;
+        };
+
+        let mut cfg = python_run_config(&format!("ctrl-gate-{mode_label}"), url);
+        cfg.set_audit_policy("gate").unwrap();
+        cfg.workers = 1;
+        let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert!(!repair_called.load(Ordering::Relaxed), "gate must never repair");
+        assert_eq!(out.applied, expect_applied, "case {mode_label}");
+        assert_eq!(out.solved, expect_applied, "case {mode_label}");
+        assert_eq!(out.audit.label(), expect_status, "case {mode_label}");
+
+        let report = read_run_report(&cfg.repo_root, &out.run_id);
+        assert_eq!(
+            report.get("audit").and_then(|v| v.as_str()),
+            Some(expect_status)
+        );
+        assert!(events_by_name(&report, "post_audit_repair").is_empty());
+
+        let selected = events_by_name(&report, "candidate_selected");
+        let audits = events_by_name(&report, "winner_audit");
+        let apps = events_by_name(&report, "application");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(audits.len(), 1);
+        assert_eq!(apps.len(), 1);
+
+        let rev = selected[0]
+            .get("candidate_rev")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let sha = selected[0]
+            .get("patch_sha256")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let tree = selected[0]
+            .get("base_tree")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(sha.len(), 64);
+        assert_eq!(tree, out.base_tree_hash);
+        assert_eq!(audits[0].get("status").and_then(|v| v.as_str()), Some(expect_status));
+        assert_eq!(audits[0].get("candidate_rev").and_then(|v| v.as_str()), Some(rev));
+        assert_eq!(audits[0].get("patch_sha256").and_then(|v| v.as_str()), Some(sha));
+        assert_eq!(audits[0].get("base_tree").and_then(|v| v.as_str()), Some(tree));
+        assert_eq!(
+            apps[0].get("outcome").and_then(|v| v.as_str()),
+            Some(if expect_applied { "applied" } else { "not_applied" })
+        );
+        assert_eq!(apps[0].get("candidate_rev").and_then(|v| v.as_str()), Some(rev));
+        assert_eq!(apps[0].get("patch_sha256").and_then(|v| v.as_str()), Some(sha));
+
+        // Archived patch file SHA-256 matches the stamped candidate patch_sha256 even on veto/unavailable.
+        let archived = fs::read(out.patch_file.as_ref().unwrap()).unwrap();
+        assert_eq!(finalize::sha256_hex(&archived), sha);
+
+        let replays: Vec<_> = events_by_name(&report, "verification")
+            .into_iter()
+            .filter(|e| e.get("phase").and_then(|v| v.as_str()) == Some("final_replay"))
+            .collect();
+        if expect_applied {
+            assert_eq!(replays.len(), 1);
+            assert_eq!(replays[0].get("candidate_rev").and_then(|v| v.as_str()), Some(rev));
+            assert_eq!(replays[0].get("patch_sha256").and_then(|v| v.as_str()), Some(sha));
+            assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+                .unwrap()
+                .contains("return 1"));
+        } else {
+            assert!(replays.is_empty(), "blocked patch must not run final_replay");
+            assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+                .unwrap()
+                .contains("return 0"));
+            assert!(!cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists());
+        }
+
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn controller_observe_records_veto_never_repairs_or_captures_lessons_and_reports_disabled() {
+    let audit_calls = Arc::new(AtomicUsize::new(0));
+    let audit_calls_srv = Arc::clone(&audit_calls);
+    let repair_called = Arc::new(AtomicBool::new(false));
+    let repair_called_srv = Arc::clone(&repair_called);
+    let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, user| {
+        if sys.contains("adversarial code auditor") {
+            audit_calls_srv.fetch_add(1, Ordering::Relaxed);
+            Ok((
+                r#"{"approved":false,"risk_level":"high","findings":["hidden regression"]}"#
+                    .to_string(),
+                20,
+            ))
+        } else {
+            if user.contains("ADVERSARIAL AUDITOR VETO") {
+                repair_called_srv.store(true, Ordering::Relaxed);
+            }
+            Ok(("```python\ndef value(): return 1\n```".to_string(), 25))
+        }
+    }) else {
+        return;
+    };
+
+    let mut cfg = python_run_config("ctrl-observe", url);
+    cfg.set_audit_policy("observe").unwrap();
+    cfg.workers = 1;
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    assert_eq!(audit_calls.load(Ordering::Relaxed), 1);
+    assert!(!repair_called.load(Ordering::Relaxed));
+    assert!(out.solved && out.applied);
+    assert_eq!(out.audit.label(), "disabled");
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 1"));
+    assert!(
+        !cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists(),
+        "observe mode must never capture lessons"
+    );
+
+    let report = read_run_report(&cfg.repo_root, &out.run_id);
+    assert_eq!(report.get("audit").and_then(|v| v.as_str()), Some("disabled"));
+    assert!(events_by_name(&report, "post_audit_repair").is_empty());
+    let audits = events_by_name(&report, "winner_audit");
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].get("status").and_then(|v| v.as_str()), Some("vetoed"));
+    assert!(audits[0].get("candidate_rev").and_then(|v| v.as_str()).is_some());
+    assert!(audits[0].get("patch_sha256").and_then(|v| v.as_str()).is_some());
+    let apps = events_by_name(&report, "application");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].get("outcome").and_then(|v| v.as_str()), Some("applied"));
+
+    // Also verify observe rejects --deep
+    cfg.deep_decompose = true;
+    assert!(swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()])
+        .unwrap_err()
+        .contains("observe requires a single stage"));
+
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn controller_repair_lineage_rechecks_caller_and_blocks_on_failed_or_unavailable_reaudit() {
+    // Subcase 1: veto on c1 -> Stage 5.5 creates c2 (parent c1) -> runs candidate + regression_green
+    //            -> re-audit approved -> final_replay on c2 -> applied.
+    {
+        let audit_n = Arc::new(AtomicUsize::new(0));
+        let audit_n_srv = Arc::clone(&audit_n);
+        let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, user| {
+            if sys.contains("red-team test engineer") {
+                Ok(("```python\nimport a\nassert a.value() >= 1\n```".to_string(), 20))
+            } else if sys.contains("adversarial code auditor") {
+                if audit_n_srv.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Ok((
+                        r#"{"approved":false,"risk_level":"high","findings":["return 2 instead of 1"]}"#
+                            .to_string(),
+                        20,
+                    ))
+                } else {
+                    Ok((r#"{"approved":true,"risk_level":"low","findings":[]}"#.to_string(), 20))
+                }
+            } else if user.contains("ADVERSARIAL AUDITOR VETO") {
+                Ok(("```python\ndef value(): return 2\n```".to_string(), 25))
+            } else {
+                Ok(("```python\ndef value(): return 1\n```".to_string(), 25))
+            }
+        }) else {
+            return;
+        };
+
+        let mut cfg = python_run_config("ctrl-repair-ok", url);
+        cfg.set_audit_policy("repair").unwrap();
+        cfg.set_caller_mode("required").unwrap();
+        cfg.workers = 1;
+        let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert!(out.solved && out.applied);
+        assert_eq!(out.audit.label(), "approved");
+        assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+            .unwrap()
+            .contains("return 2"));
+
+        let report = read_run_report(&cfg.repo_root, &out.run_id);
+        let audits = events_by_name(&report, "winner_audit");
+        let repairs = events_by_name(&report, "post_audit_repair");
+        let apps = events_by_name(&report, "application");
+        assert_eq!(audits.len(), 1, "check_results.py expects exactly 1 raw winner_audit");
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(apps.len(), 1);
+
+        let rev_a = audits[0].get("candidate_rev").and_then(|v| v.as_str()).unwrap();
+        let sha_a = audits[0].get("patch_sha256").and_then(|v| v.as_str()).unwrap();
+        let rev_b = repairs[0].get("candidate_rev").and_then(|v| v.as_str()).unwrap();
+        let parent_b = repairs[0].get("parent_rev").and_then(|v| v.as_str()).unwrap();
+        let sha_b = repairs[0].get("patch_sha256").and_then(|v| v.as_str()).unwrap();
+        assert_ne!(rev_a, rev_b);
+        assert_eq!(parent_b, rev_a);
+        assert_ne!(sha_a, sha_b);
+        assert_eq!(repairs[0].get("status").and_then(|v| v.as_str()), Some("repaired"));
+        assert_eq!(repairs[0].get("audit").and_then(|v| v.as_str()), Some("approved"));
+        assert_eq!(apps[0].get("candidate_rev").and_then(|v| v.as_str()), Some(rev_b));
+        assert_eq!(apps[0].get("patch_sha256").and_then(|v| v.as_str()), Some(sha_b));
+        assert_eq!(apps[0].get("outcome").and_then(|v| v.as_str()), Some("applied"));
+
+        // Verify repair candidate B ran both candidate + regression_green + final_replay checks.
+        let b_phases: Vec<_> = events_by_name(&report, "verification")
+            .into_iter()
+            .filter(|e| e.get("candidate_rev").and_then(|v| v.as_str()) == Some(rev_b))
+            .filter_map(|e| e.get("phase").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(b_phases, vec!["candidate", "regression_green", "final_replay"]);
+
+        let archived = fs::read(out.patch_file.as_ref().unwrap()).unwrap();
+        assert_eq!(finalize::sha256_hex(&archived), sha_b);
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+
+    // Subcase 2 & 3: re-audit vetoes OR is unavailable -> blocks apply;
+    // Subcase 4: repair fails oracle -> emits failed post_audit_repair and keeps fail-closed state.
+    for case in ["reaudit_veto", "reaudit_unavailable", "repair_oracle_fail"] {
+        let audit_n = Arc::new(AtomicUsize::new(0));
+        let audit_n_srv = Arc::clone(&audit_n);
+        let case_s = case.to_string();
+        let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, user| {
+            if sys.contains("adversarial code auditor") {
+                let n = audit_n_srv.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    Ok((
+                        r#"{"approved":false,"risk_level":"high","findings":["fix it"]}"#
+                            .to_string(),
+                        20,
+                    ))
+                } else if case_s == "reaudit_unavailable" {
+                    Err((503, r#"{"error":"auditor unavailable"}"#.to_string()))
+                } else {
+                    Ok((
+                        r#"{"approved":false,"risk_level":"high","findings":["still broken"]}"#
+                            .to_string(),
+                        20,
+                    ))
+                }
+            } else if user.contains("ADVERSARIAL AUDITOR VETO") {
+                if case_s == "repair_oracle_fail" {
+                    Ok(("```python\ndef value(): return 'not-an-int'\n```".to_string(), 25))
+                } else {
+                    Ok(("```python\ndef value(): return 2\n```".to_string(), 25))
+                }
+            } else {
+                Ok(("```python\ndef value(): return 1\n```".to_string(), 25))
+            }
+        }) else {
+            return;
+        };
+
+        let mut cfg = python_run_config(&format!("ctrl-{case}"), url);
+        cfg.set_audit_policy("repair").unwrap();
+        cfg.workers = 1;
+        let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert!(!out.solved && !out.applied, "case {case} must block");
+        assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+            .unwrap()
+            .contains("return 0"));
+        let report = read_run_report(&cfg.repo_root, &out.run_id);
+        let repairs = events_by_name(&report, "post_audit_repair");
+        assert_eq!(repairs.len(), 1, "case {case}");
+        let expected_status = if case == "repair_oracle_fail" {
+            "failed"
+        } else {
+            "repaired"
+        };
+        let expected_audit = match case {
+            "reaudit_veto" => "vetoed",
+            "reaudit_unavailable" => "unavailable",
+            _ => "none",
+        };
+        assert_eq!(
+            repairs[0].get("status").and_then(|v| v.as_str()),
+            Some(expected_status),
+            "case {case}"
+        );
+        assert_eq!(
+            repairs[0].get("audit").and_then(|v| v.as_str()),
+            Some(expected_audit),
+            "case {case}"
+        );
+        let replays: Vec<_> = events_by_name(&report, "verification")
+            .into_iter()
+            .filter(|e| e.get("phase").and_then(|v| v.as_str()) == Some("final_replay"))
+            .collect();
+        assert!(replays.is_empty(), "blocked case {case} must not replay");
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn controller_budget_exhaustion_blocks_application_fail_closed() {
+    let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, _user| {
+        if sys.contains("adversarial code auditor") {
+            Ok((r#"{"approved":true,"risk_level":"low","findings":[]}"#.to_string(), 20))
+        } else {
+            Ok(("```python\ndef value(): return 1\n```".to_string(), 40))
+        }
+    }) else {
+        return;
+    };
+
+    // Token limit of 40 allows worker generation (40 tokens) then exhausts before auditor ->
+    // auditor becomes unavailable and gate fails closed.
+    let mut cfg = python_run_config("ctrl-budget-audit", url);
+    cfg.set_audit_policy("gate").unwrap();
+    cfg.workers = 1;
+    cfg.limits.tokens = 40;
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    assert!(!out.solved && !out.applied);
+    assert_eq!(out.audit.label(), "unavailable");
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    let report = read_run_report(&cfg.repo_root, &out.run_id);
+    assert!(report.get("charged_tokens").and_then(|v| v.as_u64()).unwrap() <= 40);
+    let audits = events_by_name(&report, "winner_audit");
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].get("status").and_then(|v| v.as_str()), Some("unavailable"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn controller_advisory_caller_waiver_still_blocks_on_failing_trusted_challenge_and_malformed_gen() {
+    let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, user| {
+        if sys.contains("red-team test engineer") {
+            if user.contains("malformed caller") {
+                Ok(("not a fenced code block at all".to_string(), 15))
+            } else {
+                // Passes on buggy base (a.value() == 0) -> inconclusive even after retry.
+                Ok(("```python\nimport a\nassert a.value() == 0\n```".to_string(), 15))
+            }
+        } else {
+            Ok(("```python\ndef value(): return 1\n```".to_string(), 25))
+        }
+    }) else {
+        return;
+    };
+
+    // 1. Advisory waives inconclusive base caller check, then failing trusted challenge MUST block.
+    let mut cfg = python_run_config("ctrl-advisory-challenge-fail", url.clone());
+    cfg.set_caller_mode("advisory").unwrap();
+    cfg.workers = 1;
+    cfg.challenge_cmd = Some("python3 -c 'import a; assert a.value() == 9'".into());
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    assert!(!out.solved && !out.applied);
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    let report = read_run_report(&cfg.repo_root, &out.run_id);
+    assert_eq!(events_by_name(&report, "caller_inconclusive").len(), 1);
+    let phases: Vec<_> = events_by_name(&report, "verification")
+        .into_iter()
+        .map(|e| {
+            (
+                e.get("phase").and_then(|v| v.as_str()).unwrap_or(""),
+                e.get("exit").and_then(|v| v.as_f64()).map(|n| n as i64).unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert!(phases.iter().any(|(p, c)| *p == "challenge" && *c != 0));
+    assert!(!phases.iter().any(|(p, _)| *p == "regression_green"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+
+    // 2. Advisory waives inconclusive base caller check, passing trusted challenge allows apply.
+    let mut cfg = python_run_config("ctrl-advisory-challenge-pass", url.clone());
+    cfg.set_caller_mode("advisory").unwrap();
+    cfg.workers = 1;
+    cfg.challenge_cmd = Some("python3 -c 'import a; assert a.value() == 1'".into());
+    let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+    assert!(out.solved && out.applied);
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 1"));
+    let report = read_run_report(&cfg.repo_root, &out.run_id);
+    assert_eq!(events_by_name(&report, "caller_inconclusive").len(), 1);
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+
+    // 3. Malformed caller generation MUST STILL block even in advisory mode (never waived).
+    let mut cfg = python_run_config("ctrl-advisory-malformed", url);
+    cfg.set_caller_mode("advisory").unwrap();
+    cfg.workers = 1;
+    let err = swarm::execute_swarm(&cfg, "malformed caller", &["a.py".into()]).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}

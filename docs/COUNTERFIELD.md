@@ -1,6 +1,6 @@
 # Counterfield integration plan
 
-**Status — proposed.** Start from the verification policies in `3134ef7`. No runtime changes or model runs are part of this plan.
+**Status — implemented (offline bridge verified).** Built on the verification policies in `3134ef7`, pinned against Counterfield (`~/Projects/Counterfield`) commit `e08baf76569ccbda8c496ce3db616edf4fce5ab8` (`counterfield.swarm`, schema `mlx-swarm-export/1`, rule `winner-review-v1`). Offline Rust tests, strict Clippy, Python bridge tests, and `scripts/pilot_wall_power.sh --dry-run` pass with zero external Rust crates; live wall-power MLX runs remain manual.
 
 **First question.** When visible tests pass, can a shadow reviewer flag incorrect applications without blocking too many correct ones? Start with the Auditor's recorded verdict on the exact patch that was applied. Count the tradeoff before attempting to predict which worker will win.
 
@@ -27,13 +27,26 @@ The swarm owns execution, budgets, verification, repair and application. Counter
 | Patch | Bind review, repair and application to a candidate revision and base tree. Keep the archived patch SHA-256 as an integrity check. A final archive alone cannot identify an earlier rejected proposal. |
 | Privacy | Exclude prompts, source, diffs, paths, findings text and raw errors. Keep hidden results and scoring fields in a separate evaluator input. |
 
-Before the large run, test whether the available reports establish these links. In particular, `winner_audit` currently records a verdict without a patch ID. If needed, add an opaque revision ID at selection, carry it through audit, replay and application, and issue a new ID on repair with a link to its predecessor. Test that a veto on A never becomes a veto on repaired B. Mark ambiguous historical rows unscorable for patch-level claims.
+Before the large run, opaque candidate revision lineage (`candidate_rev`, `base_tree`, `patch_sha256`, and `parent_rev` on Stage 5.5 repairs) is stamped across selection (`candidate_selected`), verification, `winner_audit`, `post_audit_repair`, `final_replay`, and `application` while keeping raw report events backward-compatible with [check_results.py](../benchmarks/pilot-24/check_results.py). When bridging a Stage 5.5 `post_audit_repair` event, [export_counterfield.py](../benchmarks/pilot-24/export_counterfield.py) emits the repair event plus a contiguous `winner_audit` record for the replacement revision so `counterfield.swarm.evaluate()` scores parent and child independently. Ambiguous pre-instrumentation reports remain marked `ambiguous_patch_identity`.
 
 Counterfield's current repeat, progress and cost rules vote at starts. A review verdict needs its own trigger. Defer loop and cost analysis until actual starts, normalized signatures, distinct verified milestones and per-call settled usage are recorded. Run totals cannot reconstruct those events.
 
 ## Evaluate on the planned pilot
 
-Use the [existing wall-power schedule](VERIFICATION_ROADMAP.md#next-wall-power-session) once its checks pass. Keep the same 443 planned executions and manual launch. Freeze the exporter, policy version and instrumented binary before collecting comparable arms. Run replay after inference to avoid competing for memory on the 16 GB host.
+Use the [existing wall-power schedule](VERIFICATION_ROADMAP.md#next-wall-power-session) once its checks pass. Keep the same 443 planned executions and manual launch. Freeze the exporter, policy version and instrumented binary before collecting comparable arms. Run replay after inference to avoid competing for memory on the 16 GB host:
+
+```sh
+python3 benchmarks/pilot-24/export_counterfield.py \
+  .mlx-swarm/experiments/<experiment-dir>/results \
+  --suite benchmarks/pilot-24 \
+  --binary mlx-swarm/target/release/mlx-swarm \
+  --out .mlx-swarm/experiments/<experiment-dir>/counterfield/export.jsonl \
+  --evaluator-out .mlx-swarm/experiments/<experiment-dir>/counterfield/evaluator.jsonl \
+  --recommendations-out .mlx-swarm/experiments/<experiment-dir>/counterfield/recommendations.json \
+  --crosstab-out .mlx-swarm/experiments/<experiment-dir>/counterfield/crosstab.json \
+  --counterfield-root ~/Projects/Counterfield \
+  --replay
+```
 
 | Phase | Use |
 |---|---|
