@@ -273,6 +273,7 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             timed_out = True
             rc = 124
         elapsed = time.monotonic() - t0
+        swap_end = read_swap_used_gb()
 
         log_path.parent.mkdir(parents=True, exist_ok=True)
         full_log_text = f"=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
@@ -343,9 +344,11 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         events = report.get("events", [])
         selected = {f for e in events if e["event"] == "targets" for f in e["files"]}
         attempts = [e for e in events if e["event"] == "attempt"]
-        swap_end = read_swap_used_gb()
         return {
             **policy_metrics(events),
+            **inference_metrics(events),
+            "swap_start_gb": swap_start,
+            "swap_end_gb": swap_end,
             **audit_metrics(events, full_log_text),
             "patch_sha256": patch_sha,
             "located_all": set(meta["target_files"]).issubset(selected) if discover and report else None,
@@ -376,6 +379,37 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             "verified_solve": stage == "solved",
             "unpinned_apply": bool(out_of_scope or (diff_names and rc != 0)),
         }
+
+
+def inference_metrics(events):
+    """Effective completion rate includes request overhead and any queue wait."""
+    samples = []
+    for event in events:
+        if event.get("event") != "inference" or not event.get("ok", True):
+            continue
+        usage = event.get("usage")
+        tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        ms = event.get("elapsed_ms")
+        if type(tokens) is int and tokens >= 0 and type(ms) in (int, float) and math.isfinite(ms) and ms > 0:
+            samples.append([tokens, ms / 1000])
+    rates = [tokens / seconds for tokens, seconds in samples if tokens > 0]
+    return {"inference_samples": samples,
+            "decode_tok_per_s": round(statistics.median(rates), 3) if rates else None}
+
+
+def per_call_overhead_s(rows):
+    """Fit seconds = intercept + slope * completion tokens, pooling individual calls."""
+    samples = [pair for row in rows for pair in row.get("inference_samples", [])]
+    # For legacy summaries without traces, estimate from runs separately.
+    if not any("inference_samples" in row for row in rows):
+        samples = [(r["completion_tokens"], r["elapsed_s"]) for r in rows
+                   if r.get("completion_tokens") is not None and r.get("elapsed_s") is not None]
+    if len(samples) < 3:
+        return "n/a"
+    tokens, seconds = zip(*samples)
+    if min(tokens) == max(tokens):
+        return "n/a"
+    return f"{statistics.linear_regression(tokens, seconds).intercept:.3f}"
 
 
 def policy_metrics(events):
@@ -475,6 +509,7 @@ def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str)
         "audit_policy", "winner_audit", "audit_unavailable_reason", "audit_elapsed_s",
         "caller_inconclusive", "repaired",
         "elapsed_s", "attempts", "completion_tokens", "peak_host_used_mb", "swap_delta_gb",
+        "swap_start_gb", "swap_end_gb", "decode_tok_per_s",
     ]
     with path.open("x", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
@@ -622,7 +657,10 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
                 names = ", ".join(f"`{t}`" for t in changed)
                 lines.append(f"- {label} ({len(changed)}) {names}".rstrip())
             lines.append("")
-    lines += ["", "## Efficiency and localization", ""]
+    basis = "inference calls" if any("inference_samples" in r for r in rows) else "run totals (legacy estimate)"
+    lines += ["", "## Efficiency and localization", "",
+              f"Overall per_call_overhead_s = {per_call_overhead_s(rows)} (OLS intercept across {basis}).",
+              "decode_tok_per_s uses median completion tokens per elapsed call second, including request overhead.", ""]
     for arm in arms:
         ar = [r for r in rows if r["arm"] == arm]
         solves = sum(r["verified_solve"] for r in ar)
@@ -630,7 +668,8 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         locations = [r["located_all"] for r in ar if r.get("located_all") is not None]
         tokens = [r["completion_tokens"] for r in ar if r.get("completion_tokens") is not None]
         cost = f"{sum(tokens)/solves:.1f}" if len(tokens)==len(ar) and solves else "unknown"
-        details = [f"`{arm}`", f"{cost} completion tokens per solve"]
+        details = [f"`{arm}`", f"{cost} completion tokens per solve",
+                   f"per_call_overhead_s = {per_call_overhead_s(ar)}"]
         if first:
             details.append(f"{sum(first)}/{len(first)} reported first-attempt solves")
         if locations:

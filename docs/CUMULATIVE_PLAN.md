@@ -28,11 +28,11 @@ No audit policy may be promoted to default unless it clears **all** gates below 
 | Incorrect candidates detected | Demonstrable improvement over baseline |
 | Independent evaluation | Required on unseen suite before changing production policy |
 
-**Current Verification Baseline (Stage 1 offline pass complete):**
+**Current Verification Baseline (Stage 1 + Stage 3 offline passes complete):**
 - `cargo clippy --all-targets --offline -- -D warnings`: **PASS (0 warnings)**
-- `cargo test --lib --offline`: **37/37 passed**
-- `cargo test --test integration_tests --offline`: **29/29 passed** (includes deterministic R9 dedup/steer/prune test)
-- `python3 -m unittest discover -s benchmarks/pilot-24`: **18/18 passed** (`12` `test_run_pilot.py` + `6` `test_counterfield.py`)
+- `cargo test --lib --offline`: **38/38 passed**
+- `cargo test --test integration_tests --offline`: **30/30 passed** (includes deterministic R9 dedup/steer/prune + advisory caller-skip tests)
+- `python3 -m unittest discover -s benchmarks/pilot-24`: **21/21 passed**
 - Reproducible E1 re-score of `solo-9b.zAJP06Vc` via `benchmarks/pilot-24/rescore_pilot.py`: **16/16** applied agreement, **32** evaluated patches (`3` no-patch), **1** truncated-salvage flag (`adaptive_caller/cpp_06.log`), **11/16** blocked proposals passing hidden tests (**68.75% wrong-block rate**), **5/16** failing hidden tests.
 - Release binary (`mlx-swarm/target/release/mlx-swarm`): **built & current**
 
@@ -111,10 +111,11 @@ Close all four independently reproduced P0/P1 gaps, add essential calibration me
 - [ ] **R5 + R7 — Wire Auditor v2 & Escalation Policy**
   - Always run cheap mechanical pins + base/candidate probes; treat an auditor alarm as escalation (trigger R6 or second independent candidate), never treat prose `approved` as authorization. Feed failing probe triples (not prose) into repair.
 
-### Stage 3 — P2 Efficiency & Protocol Discipline *(Deferred until verification quality is established)*
-- [ ] **Scorecard**: Add `per_call_overhead_s` (elapsed-vs-tokens intercept).
-- [ ] **R9 (remaining)**: Skip caller-check generation when no non-test caller exists in the index; clarify/enforce `--workers N` under `--strategy single`.
-- [ ] **R10 — Inference & memory levers**: Log decode `tok/s` against host swap at launch; run a 60-second probe of MLX speculative decoding (`--draft-model Qwen3.5-2B-MLX-4bit --num-draft-tokens`) while watching RSS/swap on 16 GB; benchmark `--kv-bits` and `--prompt-cache-bytes` in `scripts/start_servers.sh`.
+### Stage 3 — P2 Efficiency & Protocol Discipline *(Inference tuning deferred until verification quality is established)*
+- [x] **Scorecard (`per_call_overhead_s`)**: Added overall and per-arm OLS elapsed-vs-tokens intercept in `run_pilot.py` (with `n/a` fallback for insufficient data or zero token variance).
+- [x] **R9 (remaining)**: Advisory `--caller-check` skips generation and logs `caller_skipped` (`no_non_test_caller`) when no non-test caller is indexed (required mode retains fail-closed enforcement); explicit `--workers N > 1` under `--strategy single` emits a warning.
+- [x] **R10 (telemetry prep)**: Added median `decode_tok_per_s`, `swap_start_gb`, and `swap_end_gb` to `pilot_runs.jsonl`, `measurements.csv`, `check_results.py`, and `rescore_pilot.py`.
+- [ ] **R10 (live inference probes — deferred until E2/E3)**: Run 60-second probe of MLX speculative decoding (`--draft-model Qwen3.5-2B-MLX-4bit --num-draft-tokens`) while watching RSS/swap on 16 GB; benchmark `--kv-bits` and `--prompt-cache-bytes` in `scripts/start_servers.sh`.
 - [ ] **Protocol discipline (`R8`)**: Defer the full 144-cell matrix until a policy survives E2/E3 calibration; keep `n >= 2` per cell to control T=0.15 sampling variance.
 
 ### Stage 4 — Independent Qualification & P3 Carryover

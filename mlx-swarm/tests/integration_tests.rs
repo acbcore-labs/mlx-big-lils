@@ -1893,6 +1893,70 @@ fn controller_budget_exhaustion_blocks_application_fail_closed() {
     fs::remove_dir_all(cfg.repo_root).unwrap();
 }
 
+fn python_with_caller(name: &str, url: String) -> SwarmConfig {
+    let cfg = python_run_config(name, url);
+    fs::write(
+        cfg.repo_root.join("client.py"),
+        "import a\nresult = a.value()\n",
+    )
+    .unwrap();
+    run_git(&cfg.repo_root, &["add", "client.py"]);
+    run_git(&cfg.repo_root, &["commit", "-m", "add caller"]);
+    cfg
+}
+
+#[test]
+fn advisory_skips_test_only_callers_but_required_still_enforces_regression() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let (url, stop, handle) = start_scripted_mlx_server(move |sys, _| {
+        if sys.contains("red-team test engineer") {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(("```python\nimport a\nassert a.value() == 1\n```".into(), 15))
+        } else {
+            Ok(("```python\ndef value(): return 1\n```".into(), 25))
+        }
+    })
+    .unwrap();
+    for (mode, real, expected) in [
+        ("advisory", false, 0),
+        ("advisory", true, 1),
+        ("required", false, 1),
+    ] {
+        let mut cfg = if real {
+            python_with_caller("client", url.clone())
+        } else {
+            python_run_config("tests-only", url.clone())
+        };
+        cfg.set_caller_mode(mode).unwrap();
+        let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+        assert!(out.solved && out.applied);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), expected);
+        let report = read_run_report(&cfg.repo_root, &out.run_id);
+        let skipped = events_by_name(&report, "caller_skipped");
+        if expected == 0 {
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(
+                skipped[0].get("reason").and_then(JsonValue::as_str),
+                Some("no_non_test_caller")
+            );
+        } else {
+            assert!(skipped.is_empty());
+        }
+        for phase in ["regression_red", "regression_green"] {
+            assert_eq!(
+                events_by_name(&report, "verification")
+                    .iter()
+                    .any(|e| { e.get("phase").and_then(JsonValue::as_str) == Some(phase) }),
+                expected == 1
+            );
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
 #[test]
 fn controller_advisory_caller_waiver_still_blocks_on_failing_trusted_challenge_and_malformed_gen() {
     let Some((url, stop, handle)) = start_scripted_mlx_server(move |sys, user| {
@@ -1911,7 +1975,7 @@ fn controller_advisory_caller_waiver_still_blocks_on_failing_trusted_challenge_a
     };
 
     // 1. Advisory waives inconclusive base caller check, then failing trusted challenge MUST block.
-    let mut cfg = python_run_config("ctrl-advisory-challenge-fail", url.clone());
+    let mut cfg = python_with_caller("ctrl-advisory-challenge-fail", url.clone());
     cfg.set_caller_mode("advisory").unwrap();
     cfg.workers = 1;
     cfg.challenge_cmd = Some("python3 -c 'import a; assert a.value() == 9'".into());
@@ -1936,7 +2000,7 @@ fn controller_advisory_caller_waiver_still_blocks_on_failing_trusted_challenge_a
     fs::remove_dir_all(cfg.repo_root).unwrap();
 
     // 2. Advisory waives inconclusive base caller check, passing trusted challenge allows apply.
-    let mut cfg = python_run_config("ctrl-advisory-challenge-pass", url.clone());
+    let mut cfg = python_with_caller("ctrl-advisory-challenge-pass", url.clone());
     cfg.set_caller_mode("advisory").unwrap();
     cfg.workers = 1;
     cfg.challenge_cmd = Some("python3 -c 'import a; assert a.value() == 1'".into());
@@ -1950,7 +2014,7 @@ fn controller_advisory_caller_waiver_still_blocks_on_failing_trusted_challenge_a
     fs::remove_dir_all(cfg.repo_root).unwrap();
 
     // 3. Malformed caller generation MUST STILL block even in advisory mode (never waived).
-    let mut cfg = python_run_config("ctrl-advisory-malformed", url);
+    let mut cfg = python_with_caller("ctrl-advisory-malformed", url);
     cfg.set_caller_mode("advisory").unwrap();
     cfg.workers = 1;
     let err = swarm::execute_swarm(&cfg, "malformed caller", &["a.py".into()]).unwrap_err();

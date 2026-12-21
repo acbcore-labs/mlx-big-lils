@@ -33,6 +33,34 @@ class PilotFailures(unittest.TestCase):
 
 
 class ScorecardTests(unittest.TestCase):
+    def test_overhead_pools_calls_and_handles_insufficient_data(self):
+        from unittest.mock import Mock
+        from run_pilot import per_call_overhead_s, write_scorecard
+        rows = [dict(arm="single", task_id=str(i), experiment="trial", elapsed_s=50,
+                     visible_pass=True, hidden_pass=True, verified_solve=True,
+                     unpinned_apply=False, false_accept=False, inference_samples=samples)
+                for i, samples in enumerate(([[10, 3], [20, 4]], [[40, 6]]))]
+        out = Mock()
+        write_scorecard(rows, out, {}, None)
+        self.assertIn("per_call_overhead_s = 2.000", out.write_text.call_args.args[0])
+        self.assertEqual(per_call_overhead_s(rows[:1]), "n/a")
+        self.assertEqual(per_call_overhead_s([dict(inference_samples=[[1, 3], [1, 4], [1, 5]])]), "n/a")
+        self.assertEqual(per_call_overhead_s([{}] * 3), "n/a")
+        legacy = [dict(completion_tokens=n, elapsed_s=2 + n / 10) for n in (10, 20, 40)]
+        self.assertEqual(per_call_overhead_s(legacy), "2.000")
+
+    def test_decode_median_excludes_missing_or_failed_calls(self):
+        from run_pilot import inference_metrics
+        def call(tokens, ms):
+            return dict(event="inference", elapsed_ms=ms, usage=dict(completion_tokens=tokens))
+        missing = [call(None, 1000), call(20, 0), call(10, None), dict(call(40, 1000), ok=False),
+                   dict(event="inference", usage=None), dict(event="verification", elapsed_ms=10)]
+        self.assertIsNone(inference_metrics(missing)["decode_tok_per_s"])
+        metrics = inference_metrics(missing + [call(10, 500), call(30, 3000), call(50, 1000)])
+        self.assertEqual(metrics["decode_tok_per_s"], 20)
+        self.assertEqual(metrics["inference_samples"], [[10, .5], [30, 3], [50, 1]])
+
+
     def test_equal_totals_show_paired_changes_even_with_reordered_tasks(self):
         from unittest.mock import Mock
         from run_pilot import write_scorecard
@@ -89,11 +117,23 @@ class FrozenEvaluation(unittest.TestCase):
             (suite / "manifest.json").write_text(json.dumps([meta]))
             fake = root / "fake"
             fake.write_text("""#!/usr/bin/env python3
-import sys,pathlib
+import sys,pathlib,json
 root = pathlib.Path(sys.argv[sys.argv.index("--repo")+1])
 assert "--file" not in sys.argv and "--offline" in sys.argv
 assert not (root / "test_hidden.py").exists()
 (root / "module.py").write_text("value = 1\\n")
+reports = root / ".mlx-swarm/reports"
+reports.mkdir(parents=True)
+patches = root / ".mlx-swarm/patches"
+patches.mkdir()
+(patches / "run-1-2-3.patch").write_bytes(b"# mlx-swarm-base-tree: abc\\n")
+events = [dict(event="settings", offline=True, caller_check=True, caller_check_mode="advisory"),
+          dict(event="caller_skipped", reason="no_non_test_caller"),
+          dict(event="inference", elapsed_ms=2000, usage=dict(completion_tokens=40)),
+          dict(event="verification", phase="candidate", exit=0),
+          dict(event="verification", phase="final_replay", exit=0)]
+(reports / "run.json").write_text(json.dumps(dict(id="run-1-2-3", base_tree="abc",
+    events=events, solved=True, applied=True, completion_tokens=40, limits=dict(tokens=0))))
 """)
             fake.chmod(0o700)
             common = [sys.executable, str(BASE / "run_pilot.py"), "--suite", str(suite),
@@ -110,6 +150,11 @@ assert not (root / "test_hidden.py").exists()
             self.assertEqual(metrics["task_id"], row["task_id"])
             self.assertEqual(metrics["verified_solve"], "True")
             self.assertEqual(len(metrics["binary_sha256"]), 64)
+            self.assertEqual(row["decode_tok_per_s"], 20)
+            for field in ("decode_tok_per_s", "swap_start_gb", "swap_end_gb"):
+                self.assertEqual(metrics[field], "" if row[field] is None else str(row[field]))
+            from check_results import check_results
+            self.assertEqual(check_results(root / "results", suite, fake), (1, 0))
             self.assertNotIn("last_error", metrics)
             self.assertNotIn("files_changed", metrics)
             (base / "module.py").write_text("value = 3\n")
@@ -182,6 +227,26 @@ class OfflineReceipts(unittest.TestCase):
         settings["caller_check_mode"] = "required"
         with self.assertRaises(ValueError):
             check_report(row, report, [])
+
+    def test_caller_skip_is_only_valid_before_advisory_candidates(self):
+        from check_results import check_report
+        settings = dict(event="settings", offline=True, caller_check=True, caller_check_mode="advisory")
+        skip = dict(event="caller_skipped", reason="no_non_test_caller")
+        candidate = dict(event="verification", phase="candidate", exit=0)
+        replay = dict(event="verification", phase="final_replay", exit=0)
+        row = dict(arm="trial", task_id="t", files_changed=["a.py"], completion_tokens=1)
+        report = dict(applied=True, solved=True, completion_tokens=1, limits=dict(tokens=0))
+        valid = dict(report, events=[settings, skip, candidate, replay])
+        check_report(row, valid, ["--caller-check-mode", "advisory"])
+        with self.assertRaises(ValueError):
+            check_report(row, valid, ["--caller-check"])
+        for events in ([settings, candidate, skip, replay],
+                       [settings, skip, skip, candidate, replay], [settings, skip, replay],
+                       [settings, dict(skip, reason="timeout"), candidate, replay],
+                       [settings, dict(candidate, phase="regression_red"), skip, candidate, replay],
+                       [dict(settings, caller_check_mode="required"), skip, candidate, replay]):
+            with self.assertRaises(ValueError):
+                check_report(row, dict(report, events=events), [])
 
     def test_selected_patch_is_pinned_to_report_and_archived_even_on_veto(self):
         import hashlib

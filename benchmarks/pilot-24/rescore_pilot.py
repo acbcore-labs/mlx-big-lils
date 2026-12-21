@@ -161,6 +161,7 @@ def rescore_experiment(
 
         rescored = dict(row)
         rescored.update(am)
+        rescored.update(rp.inference_metrics(events))
         rescored["proposal_visible_pass"] = eval_res["proposal_visible_pass"]
         rescored["proposal_hidden_pass"] = eval_res["proposal_hidden_pass"]
         rescored["proposal_eval_status"] = eval_res["proposal_eval_status"]

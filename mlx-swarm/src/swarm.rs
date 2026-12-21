@@ -61,12 +61,45 @@ const WORKER_STRATEGIES: &[&str] = &[
     "Alternative algorithmic decomposition avoiding brittle coupling.",
 ];
 
+fn worker_warning(cfg: &SwarmConfig) -> Option<String> {
+    (cfg.strategy == Strategy::Single && cfg.workers_explicit && cfg.workers > 1).then(|| {
+        format!(
+            "--strategy single forces 1 worker; ignoring --workers {}",
+            cfg.workers
+        )
+    })
+}
+
+#[test]
+fn warns_only_for_explicit_excess_single_workers() {
+    let mut cfg = SwarmConfig {
+        strategy: Strategy::Single,
+        workers: 3,
+        workers_explicit: false,
+        ..Default::default()
+    };
+    assert!(worker_warning(&cfg).is_none());
+    cfg.workers_explicit = true;
+    assert_eq!(
+        worker_warning(&cfg).as_deref(),
+        Some("--strategy single forces 1 worker; ignoring --workers 3")
+    );
+    cfg.strategy = Strategy::Fixed;
+    assert!(worker_warning(&cfg).is_none());
+    cfg.strategy = Strategy::Single;
+    cfg.workers = 1;
+    assert!(worker_warning(&cfg).is_none());
+}
+
 /// Entry point: dispatches to Meso multi-milestone mode (`--deep`) or standard single-stage swarm.
 pub fn execute_swarm(
     cfg: &SwarmConfig,
     task: &str,
     explicit_files: &[String],
 ) -> Result<SwarmOutcome, String> {
+    if let Some(warning) = worker_warning(cfg) {
+        eprintln!("Warning: {warning}");
+    }
     let mut run = cfg.clone();
     run.execution = Arc::new(Execution::new(cfg.limits));
     run.execution.event(
@@ -921,15 +954,28 @@ fn execute_single_stage(
     let lsp_context = Arc::new(lsp_context);
 
     // Stage 2: Optional Red-Team TDD pre-patch
-    let tdd_ops = if cfg.enable_tdd || cfg.caller_check {
+    // Required checks still generate and must pass red/green even without
+    // indexed callers. Only advisory mode can omit generation altogether.
+    let caller_probe = cfg
+        .caller_check
+        .then(|| verification::caller_probe(&plan.target_files))
+        .transpose()?;
+    let tdd_ops = if cfg.caller_mode() == "advisory"
+        && !verification::has_non_test_caller(&graph, &plan.target_files)
+    {
+        cfg.execution.event(
+            "caller_skipped",
+            J::from_pairs([("reason", "no_non_test_caller".into())]),
+        );
+        None
+    } else if cfg.enable_tdd || cfg.caller_check {
         let tdd_id = AgentId::role(&run_id, "red-team");
         println!("[swarm {run_id}] Stage 2: Red-Team ({tdd_id}) generating tests...");
         let snapshots = read_snapshots(&repo_root, &plan.target_files)?;
         let validate = |ops: &[crate::patch::PatchOp]| {
             verification::validate_red(cfg, &repo_root, &base_snap.commit_hash, &oracle_cmd, ops)
         };
-        let ops = if cfg.caller_check {
-            let probe = verification::caller_probe(&plan.target_files)?;
+        let ops = if let Some(probe) = caller_probe {
             let generate = |feedback: Option<&str>| {
                 router.deep.write_caller_check(
                     task,

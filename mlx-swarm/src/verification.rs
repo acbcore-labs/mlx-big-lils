@@ -1,5 +1,6 @@
 //! Keep generated test evidence separate from production edits and the trusted oracle.
 use crate::{
+    cartographer::RepoGraph,
     config::SwarmConfig,
     execution::CandidateLineage,
     finalize,
@@ -265,6 +266,32 @@ pub fn replay(
         return Err(format!("clean replay failed: {}", result.summary));
     }
     Ok(result)
+}
+
+/// Match indexed reverse imports or calls, including a sibling target calling
+/// another target. A file's own inline tests must never count as its caller.
+pub fn has_non_test_caller(graph: &RepoGraph, targets: &[String]) -> bool {
+    targets.iter().any(|target| {
+        let Some(file) = graph.files.get(target) else {
+            return false;
+        };
+        let stem = Path::new(target).file_stem().and_then(|s| s.to_str());
+        let names: Vec<_> = file
+            .symbols
+            .iter()
+            .filter_map(crate::intelligence::symbol_name)
+            .collect();
+        graph.files.iter().any(|(path, other)| {
+            path != target
+                && other.language == file.language
+                && !finalize::is_test_path(path)
+                && (other
+                    .imports
+                    .iter()
+                    .any(|i| Some(i.as_str()) == stem || i == target)
+                    || names.iter().any(|name| other.calls.contains_key(*name)))
+        })
+    })
 }
 
 // A file importing a sibling that no other target imports is a likely entry point.
