@@ -32,7 +32,7 @@ No audit policy may be promoted to default unless it clears **all** gates below 
 - `cargo clippy --all-targets --offline -- -D warnings`: **PASS (0 warnings)**
 - `cargo test --lib --offline`: **38/38 passed**
 - `cargo test --test integration_tests --offline`: **30/30 passed** (includes deterministic R9 dedup/steer/prune + advisory caller-skip tests)
-- `python3 -m unittest discover -s benchmarks/pilot-24`: **21/21 passed**
+- `python3 -m unittest discover -s benchmarks/pilot-24`: **69/69 passed** (includes 48 Stage 2 `test_calibrate_auditor.py` tests across Python, Rust, and C++ probe runners, mock HTTP server, prompt extraction, and gate scoring)
 - Reproducible E1 re-score of `solo-9b.zAJP06Vc` via `benchmarks/pilot-24/rescore_pilot.py`: **16/16** applied agreement, **32** evaluated patches (`3` no-patch), **1** truncated-salvage flag (`adaptive_caller/cpp_06.log`), **11/16** blocked proposals passing hidden tests (**68.75% wrong-block rate**), **5/16** failing hidden tests.
 - Release binary (`mlx-swarm/target/release/mlx-swarm`): **built & current**
 
@@ -94,6 +94,7 @@ Close all four independently reproduced P0/P1 gaps, add essential calibration me
 *Keep the auditor off by default, Counterfield offline and observational, and invest first in checkable executable evidence. Run **E3 before or alongside E2**.*
 
 - [ ] **E3 / R6 — Base-supplied boundary probes (highest-leverage research step)**
+  - **Harness implemented & dry-run verified (`benchmarks/pilot-24/calibrate_auditor.py`, `scripts/pilot_calibrate.sh`)**: Offline dry-run validated 14/14 audited pairs (17/17 total distinct archived patches) from `solo-9b.zAJP06Vc` with verified reference solutions and base/reference/candidate execution plumbing across Python, Rust, and C++. Live model run pending.
   - Model proposes **inputs only**; harness executes each input against **both** base snapshot and candidate to build an *input → base result → candidate result* table.
   - Because the base snapshot contains the bug being repaired (e.g., `rs_07` requires changing `decide_apply(None)` from `true` to `false`), classify every probe result into four explicit categories:
 
@@ -106,6 +107,7 @@ Close all four independently reproduced P0/P1 gaps, add essential calibration me
 
   - Keep any 1-token model confirmation (*"does the task require this change?"*) strictly **advisory** until independently qualified.
 - [ ] **E2 — Auditor contract calibration on the 14 distinct `(task, diff)` pairs (~15–40 min model time)**
+  - **Harness implemented & unit-tested (`benchmarks/pilot-24/calibrate_auditor.py`, `benchmarks/pilot-24/test_calibrate_auditor.py`)**: Extracts live auditor prompt from `mlx-swarm/src/mlx.rs`; live model run pending (`scripts/pilot_calibrate.sh solo-9b both`).
   - Score 3 contracts against `replay.jsonl` truth labels: (1) strict R2 JSON, (2) thinking-on + `1536` token cap, (3) R5 bounded plain-text probe list.
   - Only carry forward contracts clearing `< 10%` `unavailable` and `< 20%` wrong-block rate.
 - [ ] **R5 + R7 — Wire Auditor v2 & Escalation Policy**
@@ -142,4 +144,8 @@ python3 benchmarks/pilot-24/run_pilot.py \
   --out-dir benchmarks/pilot-24/results/v050-stage1-smoke \
   --arm default_off:"--strategy adaptive --no-auto-tier --budget-seconds 90 --budget-tokens 2048 --max-repairs 3 --no-planner --edit-mode auto --apply" \
   --arm adaptive_observe:"--strategy adaptive --no-auto-tier --budget-seconds 90 --budget-tokens 2048 --max-repairs 3 --no-planner --audit-policy observe --edit-mode auto --apply"
+
+# Stage 2 E3 + E2 auditor calibration (dry-run offline validation, then live solo-9B run)
+./scripts/pilot_calibrate.sh solo-9b both --dry-run
+./scripts/pilot_calibrate.sh solo-9b both
 ```
