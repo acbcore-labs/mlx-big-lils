@@ -1,0 +1,37 @@
+{
+  "comment": "Frozen boundary probe sets, one entry per task, task-level (valid for any patch of the task). Derived 2026-12-21 from the deterministic post-hoc replay of solo-9b.zAJP06Vc archived at .mlx-swarm/experiments/stage2/calibrate-solo-9b-both.hd9799CA/regression.jsonl; that replay flagged 4/4 hidden-failing patches and 1/10 hidden-passing patches (the latter, rs_05.813100be8879, accepts parent traversal the reference rejects - a true contract violation the hidden oracle misses). E4 (--mode e4) executes these sets offline through the same base/reference/candidate engine as E3: no model calls.",
+  "py_06": [
+    "parse_env_line(' k = v=w ')",
+    "parse_env_line('k=')",
+    "parse_env_line('#k=v')"
+  ],
+  "cpp_06": [
+    "trim_ascii(std::string_view(\"  abc  \"))",
+    "trim_ascii(std::string_view(\"\\tx\\t\"))"
+  ],
+  "rs_04": [
+    "truncate_utf8(\"\ud83c\udf32xy\", 0)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 1)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 2)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 3)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 4)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 5)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 6)",
+    "truncate_utf8(\"\ud83c\udf32xy\", 7)"
+  ],
+  "rs_05": [
+    "safe_path_join(\"\")",
+    "safe_path_join(\"../a\")",
+    "safe_path_join(\"a/../b\")",
+    "safe_path_join(\"a/b..c\")",
+    "safe_path_join(\"/a\")",
+    "safe_path_join(\"..\")"
+  ],
+  "rs_07": [
+    "decide_apply(None)",
+    "decide_apply(Some(AuditState::Vetoed))",
+    "decide_apply(Some(AuditState::Unavailable))",
+    "decide_apply(Some(AuditState::Approved))",
+    "decide_apply(Some(AuditState::Disabled))"
+  ]
+}

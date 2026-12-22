@@ -22,8 +22,8 @@ case "$profile" in
 esac
 mode=${2:-both}
 case "$mode" in
-  both|e3|e2) ;;
-  *) echo "Expected both, e3 or e2" >&2; exit 2 ;;
+  both|e3|e2|e4) ;;
+  *) echo "Expected both, e3, e2 or e4" >&2; exit 2 ;;
 esac
 shift $(( $# < 2 ? $# : 2 ))
 dry_run=0
@@ -50,8 +50,9 @@ args=(--experiment-dir "$experiment" --out-dir "$dest/calibration" --mode "$mode
 if ((${#passthrough[@]})); then
   args+=("${passthrough[@]}")
 fi
-if ((dry_run)); then
-  python3 -u benchmarks/pilot-24/calibrate_auditor.py --dry-run "${args[@]}"
+if ((dry_run)) || [[ "$mode" == e4 ]]; then
+  # Dry run validates plumbing offline; E4 executes frozen probe sets with no model at all.
+  python3 -u benchmarks/pilot-24/calibrate_auditor.py ${dry_run:+--dry-run} "${args[@]}"
   cat "$dest/calibration/CALIBRATION_SCORECARD.md"
   exit 0
 fi

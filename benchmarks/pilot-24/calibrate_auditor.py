@@ -101,6 +101,14 @@ CONTRACTS = {
     "C": {"name": "R5 probe list", "max_tokens": 120, "enable_thinking": False, "kind": "probe"},
 }
 
+# E4: frozen task-level boundary probe sets (no model calls). Derived from the
+# deterministic post-hoc replay of solo-9b.zAJP06Vc; see boundary_probes.json.
+BOUNDARY_PROBES: dict[str, list[str]] = {
+    task: calls
+    for task, calls in json.loads((BASE / "boundary_probes.json").read_text(encoding="utf-8")).items()
+    if isinstance(calls, list)
+}
+
 COMPILE_TIMEOUT_S = 120
 PROBE_TIMEOUT_S = 10
 ORACLE_TIMEOUT_S = 60
@@ -1464,6 +1472,56 @@ def run_e3_pair(run: _Run, dataset_row: dict) -> dict:
     return row
 
 
+def run_e4_pair(run: _Run, dataset_row: dict) -> dict:
+    """Execute the frozen task-level boundary probe set against base/reference/candidate.
+
+    E4 is the deterministic replay of the post-hoc study: no model calls, the probe
+    set is committed data, and every classification comes from executed observations.
+    """
+    cfg = run.cfg
+    meta = run.meta[dataset_row["task_id"]]
+    key = dataset_row["key"]
+    probes = BOUNDARY_PROBES.get(dataset_row["task_id"], [])
+    row = {"kind": "e4", **_identity(dataset_row), "status": None, "unavailable_reason": None,
+           "error": None, "probes": [], "flagged": False, "counts": None,
+           "probe_set": len(probes)}
+    if not probes:
+        row["status"] = "no_probes"
+        row["counts"] = {category: 0 for category in CATEGORIES}
+        return row
+    table = [_decorate(entry) for entry in _execute(run, key, probes)]
+    counts = collections.Counter(entry["category"] for entry in table)
+    row.update(status="ok", probes=table, flagged=counts["block"] > 0,
+               counts={category: counts[category] for category in CATEGORIES})
+    return row
+
+
+def score_e4(rows: list[dict]) -> dict:
+    """Truth table for the frozen-probe replay: flagged pairs against hidden labels.
+
+    By the frozen labels a block on a hidden-pass pair is a wrong flag; the scorecard
+    names the contract view separately, since a flag may be a real defect the hidden
+    oracle misses (that is exactly what the frozen rs_05 pair is).
+    """
+    ok = [r for r in rows if r["status"] == "ok"]
+    no_probes = sum(1 for r in rows if r["status"] == "no_probes")
+    incorrect = [r for r in ok if r["hidden_pass"] is False]
+    correct = [r for r in ok if r["hidden_pass"] is True]
+
+    def flagged(group):
+        return [r["key"] for r in group if r["flagged"]]
+
+    reasons = collections.Counter(p["reason"] for r in ok for p in r["probes"])
+    return {
+        "pairs": len(ok),
+        "no_probes": no_probes,
+        "probes_executed": sum(r["probe_set"] for r in ok),
+        "incorrect_flagged": flagged(incorrect),
+        "correct_flagged": flagged(correct),
+        "blocks_by_reason": dict(reasons),
+    }
+
+
 def run_e2_pair(run: _Run, dataset_row: dict, contract: str) -> dict:
     cfg = run.cfg
     meta = run.meta[dataset_row["task_id"]]
@@ -1571,8 +1629,8 @@ def run_calibration(cfg: Config) -> dict:
     exp_dir, suite, out_dir = cfg.exp_dir.resolve(), cfg.suite.resolve(), cfg.out_dir.resolve()
     _refuse_unsafe_out_dir(out_dir, exp_dir, suite)
     check_endpoint(cfg.endpoint, cfg.allow_remote_endpoint)
-    if cfg.mode not in ("e3", "e2", "both"):
-        raise ValueError("--mode must be e3, e2 or both")
+    if cfg.mode not in ("e3", "e2", "both", "e4"):
+        raise ValueError("--mode must be e3, e2, both or e4")
     experiment = json.loads((exp_dir / "experiment.json").read_text(encoding="utf-8"))
     pairs, pair_stats = extract_pairs(exp_dir)
     selected, selection = select_pairs(pairs, cfg.pairs, cfg.tasks)
@@ -1593,7 +1651,7 @@ def run_calibration(cfg: Config) -> dict:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     swap_start = api.read_swap_used_gb()
-    if not cfg.dry_run:
+    if not cfg.dry_run and cfg.mode != "e4":
         check_server_health(cfg.endpoint)
     auditor = load_auditor_prompt(cfg) if (cfg.mode in ("e2", "both") or cfg.dry_run) else None
 
@@ -1627,6 +1685,12 @@ def run_calibration(cfg: Config) -> dict:
                         "no HTTP calls were made")
                 else:
                     for index, row in enumerate(auditable):
+                        if cfg.mode == "e4":
+                            result = run_e4_pair(run, row)
+                            emit(result)
+                            result_rows.append(result)
+                            log(f"[e4] {row['key']} hidden={_outcome_label(row['hidden_pass'])} {result['status']}"
+                                + (f" probes={result['probe_set']} {result['counts']}" if result["status"] == "ok" else ""))
                         if cfg.mode in ("e3", "both"):
                             result = run_e3_pair(run, row)
                             emit(result)
@@ -1659,9 +1723,11 @@ def run_calibration(cfg: Config) -> dict:
     swap_end = api.read_swap_used_gb()
     e3_rows = [row for row in result_rows if row["kind"] == "e3"]
     e2_rows = [row for row in result_rows if row["kind"] == "e2"]
+    e4_rows = [row for row in result_rows if row["kind"] == "e4"]
     scores = {
         "e3": score_e3(e3_rows),
         "e2": {contract: score_contract([row for row in e2_rows if row["contract"] == contract]) for contract in CONTRACTS},
+        "e4": score_e4(e4_rows),
         "legacy": score_legacy(dataset_rows),
     }
     manifest = {
@@ -1697,15 +1763,15 @@ def run_calibration(cfg: Config) -> dict:
         "gates": {"unavailable_rate_below": UNAVAILABLE_GATE, "wrong_block_rate_below": WRONG_BLOCK_GATE,
                   "incorrect_detected_baseline": "no-auditor baseline detects 0 by construction"},
         "rows": {"dataset": len(dataset_rows), "auditable": sum(1 for row in dataset_rows if row["prepared"]),
-                 "e3": len(e3_rows), "e2": len(e2_rows)},
+                 "e3": len(e3_rows), "e2": len(e2_rows), "e4": len(e4_rows)},
         "aborted": aborted,
         "scores": scores,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    scorecard_path.write_text(render_scorecard(manifest, dataset_rows, e3_rows, e2_rows), encoding="utf-8")
+    scorecard_path.write_text(render_scorecard(manifest, dataset_rows, e3_rows, e2_rows, e4_rows), encoding="utf-8")
     if failure is not None:
         raise failure
-    log(f"[done] {len(e3_rows)} E3 rows, {len(e2_rows)} E2 rows -> {out_dir / SCORECARD_NAME}")
+    log(f"[done] {len(e3_rows)} E3 rows, {len(e2_rows)} E2 rows, {len(e4_rows)} E4 rows -> {out_dir / SCORECARD_NAME}")
     return manifest
 
 
@@ -1924,9 +1990,11 @@ def _truth_label(row: dict) -> str:
     return _outcome_label(row["hidden_pass"])
 
 
-def render_scorecard(manifest: dict, dataset_rows: list[dict], e3_rows: list[dict], e2_rows: list[dict]) -> str:
+def render_scorecard(manifest: dict, dataset_rows: list[dict], e3_rows: list[dict], e2_rows: list[dict],
+                     e4_rows: list[dict] | None = None) -> str:
     pairs = manifest["pairs"]
     scores = manifest["scores"]
+    e4_rows = e4_rows or []
     lines = ["# Stage 2 Auditor Calibration Scorecard", ""]
     if manifest["dry_run"]:
         lines += ["> **DRY RUN.** The dataset, hidden-oracle truth and execution plumbing were validated; "
@@ -2056,6 +2124,38 @@ def render_scorecard(manifest: dict, dataset_rows: list[dict], e3_rows: list[dic
         for name, stop in manifest["eliminated"].items():
             lines += [f"- {name} failed {stop['gate']}, skipped {stop['skipped']} calls."]
         lines.append("")
+    if e4_rows:
+        e4 = scores["e4"]
+        incorrect_total = sum(1 for r in e4_rows if r["status"] == "ok" and r["hidden_pass"] is False)
+        lines += [
+            "## E4 - frozen boundary probes (no model calls)",
+            "",
+            f"- Pairs {e4['pairs']} · without a probe set {e4['no_probes']} · probe executions {e4['probes_executed']}",
+            f"- Incorrect (hidden fail) pairs flagged: {len(e4['incorrect_flagged'])}/{incorrect_total}"
+            + (f" {e4['incorrect_flagged']}" if e4["incorrect_flagged"] else " (none)"),
+            f"- Correct (hidden pass) pairs flagged by the frozen labels: {len(e4['correct_flagged'])}"
+            + (f" {e4['correct_flagged']}" if e4["correct_flagged"] else " (none)")
+            + " — by contract these may be real defects the hidden oracle misses; the frozen label stands.",
+            f"- Blocks by reason: {e4['blocks_by_reason'] or '-'}",
+            "",
+        ]
+        for row in e4_rows:
+            if row["status"] != "ok":
+                continue
+            lines += [
+                f"### `{row['key']}` - hidden {_truth_label(row)} - "
+                + ("flagged" if row["flagged"] else "not flagged"),
+                "",
+                "| # | input | base | reference | candidate | category | reason |",
+                "|---:|---|---|---|---|---|---|",
+            ]
+            for p in row["probes"]:
+                lines.append(
+                    f"| {p['index']} | {_cell(p['call'])} | {_cell(p['base']['result'])} | "
+                    f"{_cell(p['reference']['result']) if p['reference'] else '-'} | {_cell(p['candidate']['result'])} | "
+                    f"{p['category']} | {p['reason']} |"
+                )
+            lines.append("")
     if e2_rows:
         lines += [
             "## E2 - three auditor contracts",
@@ -2152,7 +2252,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="output dir; refused when it is inside --experiment-dir or --suite")
     ap.add_argument("--endpoint", default="http://127.0.0.1:8080/v1/chat/completions",
                     help="OpenAI-compatible chat completions URL (loopback only unless --allow-remote-endpoint)")
-    ap.add_argument("--mode", choices=("e3", "e2", "both"), default="both", help="which experiment to run (default: both, E3 first)")
+    ap.add_argument("--mode", choices=("e3", "e2", "both", "e4"), default="both",
+                    help="which experiment to run (default: both, E3 first; e4 = frozen probes, no model)")
     ap.add_argument("--dry-run", action="store_true",
                     help="extract the dataset, attach truth and validate plumbing without any HTTP call")
     ap.add_argument("--pairs", choices=("audited", "all"), default="audited",

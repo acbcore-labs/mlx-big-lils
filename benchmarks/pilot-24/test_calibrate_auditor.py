@@ -1276,6 +1276,61 @@ class RunLevelTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_GIT, "git not on PATH")
+class E4Tests(unittest.TestCase):
+    """The frozen boundary-probe replay (E4): deterministic, no model calls."""
+
+    def setUp(self):
+        self.root = scratch(self)
+        hermetic_git(self)
+        self.experiment = py_experiment(self.root)
+        self.out_dir = self.root / "out-e4"
+
+    def config(self, **overrides) -> ca.Config:
+        kwargs = dict(exp_dir=self.experiment["dir"], out_dir=self.out_dir,
+                      endpoint=UNREACHABLE, mode="e4")
+        return ca.Config(**{**kwargs, **overrides})
+
+    def test_frozen_probes_block_the_regression_without_a_single_http_call(self):
+        def no_http(*args, **kwargs):
+            raise AssertionError("e4 dialed the model")
+
+        with mock.patch.object(ca, "_http_post_json", no_http), \
+                mock.patch.object(ca, "_http_get_json", no_http):
+            manifest = ca.run_calibration(self.config())
+        rows = rows_of(self.out_dir, "e4")
+        self.assertEqual(len(rows), 3)
+        by_key = {row["key"]: row for row in rows}
+        for variant in ("correct", "split-only", "regression"):
+            row = by_key[self.experiment["keys"][variant]]
+            self.assertEqual((row["status"], row["probe_set"]),
+                             ("ok", len(ca.BOUNDARY_PROBES["py_06"])))
+        regression = by_key[self.experiment["keys"]["regression"]]
+        self.assertTrue(regression["flagged"])
+        self.assertEqual(regression["counts"]["block"], 1)
+        self.assertEqual(regression["probes"][-1]["reason"], "contract_regression")
+        for variant in ("correct", "split-only"):
+            self.assertFalse(by_key[self.experiment["keys"][variant]]["flagged"])
+        e4 = manifest["scores"]["e4"]
+        self.assertEqual((len(e4["incorrect_flagged"]), len(e4["correct_flagged"])), (1, 0))
+        self.assertEqual(manifest["rows"]["e4"], 3)
+        text = (self.out_dir / ca.SCORECARD_NAME).read_text(encoding="utf-8")
+        self.assertIn("## E4 - frozen boundary probes (no model calls)", text)
+        self.assertIn("Incorrect (hidden fail) pairs flagged: 1/2 ['py_06.4419f212b5e5']", text)
+        self.assertIn("Correct (hidden pass) pairs flagged by the frozen labels: 0 (none)", text)
+
+    def test_tasks_without_a_probe_set_are_recorded_not_approximated(self):
+        with mock.patch.object(ca, "BOUNDARY_PROBES", {}):
+            manifest = ca.run_calibration(self.config())
+        rows = rows_of(self.out_dir, "e4")
+        self.assertEqual([row["status"] for row in rows], ["no_probes"] * 3)
+        self.assertEqual((manifest["scores"]["e4"]["no_probes"], manifest["scores"]["e4"]["pairs"]), (3, 0))
+        self.assertIn("without a probe set 3", (self.out_dir / ca.SCORECARD_NAME).read_text(encoding="utf-8"))
+
+    def test_probe_sets_cover_the_five_diagnostic_tasks(self):
+        self.assertEqual(sorted(ca.BOUNDARY_PROBES), ["cpp_06", "py_06", "rs_04", "rs_05", "rs_07"])
+        self.assertTrue(all(isinstance(calls, list) and calls for calls in ca.BOUNDARY_PROBES.values()))
+
+
 class PythonProbeTests(unittest.TestCase):
     CALLS = ["parse_env_line('A=1')", "parse_env_line('A=b=c')", "parse_env_line('# comment')",
              "parse_env_line(\"KEY='val=ue'\")", "nosuch_name('x')"]
