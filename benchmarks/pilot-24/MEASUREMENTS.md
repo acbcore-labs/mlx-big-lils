@@ -68,3 +68,38 @@ All five trials used `py_07`, `cpp_07` and `rs_07` with the 9B single worker and
 No arm in these trials produced a false accept. In the last trial, plain single achieved 3.76 solves/min and caller checks achieved 2.31. The approved Rust assertion was reconstructed from the second model response and the fixed test template and run against both saved `rs_07` patches from the 24-task comparison. Both patches passed the visible suite. The assertion rejected the adaptive patch and passed the single-worker patch.
 
 The Rust model first predicted `true`, then switched to `false` after the first assertion passed on the base. For a Boolean, choosing the opposite of current behavior can produce a failing test without establishing intent. The hidden check agreed in this case. Generated assertions remain experimental. Prefer an independently specified `--challenge` where available. The final prompt cleanup removed a conflicting code-fence instruction after the last measured trial.
+
+## 2026-12-21 checkpoint: matched smoke and auditor calibration
+
+Both experiments ran on wall power with the release binary at revision `8d87ce1`
+(SHA-256 `bda8dfabc17eabf3596571d712d87d8cd44ea04e24f08e56eb3e2b17bf49f166`),
+Qwen3.5-9B-MLX-4bit, swap 7.55 GB at the smoke's start. They are development
+screens on exposed diagnostic tasks; neither qualifies a default change.
+
+**Matched 5-task smoke** (`solo-9b.NHY757k9`, experiment `f98005689e2342958751e91f0945fad5`,
+3 repairs per the older archive's plan): `default_off` verified 3/5 with 2 false
+accepts; `adaptive_observe` verified 1/5 with 4 false accepts and 2 shadow vetoes.
+All 10 applications were pinned (zero unpinned). Observe lost `py_06` and `rs_07`
+on different candidate draws, so the solve difference is not attributable to
+observation. 2/5 observe audits were unavailable (truncated) at 25.5 s per verdict.
+
+**Auditor calibration** (`stage2/calibrate-solo-9b-both.hd9799CA`, pairs from the
+archived `solo-9b.zAJP06Vc`, `--stop-eliminated`): no auditor contract survived.
+Contracts A and B each truncated on their first call (eliminated, 13 calls skipped
+each); contract C approved all 14 pairs, detecting 0 of the 4 incorrect ones; E3
+model-proposed probes flagged 0/4 incorrect and 0/10 correct. The deterministic
+post-hoc boundary replay in the same directory (`regression.jsonl`, now committed
+as the E4 mode with `benchmarks/pilot-24/boundary_probes.json`) flagged 4/4 hidden
+failures and 1/10 hidden passes — the flagged hidden pass (`rs_05.813100be8879`)
+accepts `../a` and `a/../b` where the reference returns `Err("traversal")`, a real
+contract violation the hidden oracle misses. Frozen labels stand pending oracle
+versioning. Decision: the auditor stays off; executable verification (caller
+checks, boundary disagreement) carries the next arms.
+
+**Blind-suite-v1 qualification path** (outside the checkout): 24 new tasks
+(8 Python, 8 C++, 8 Rust; localized/boundary/caller, all holdout) verified 24/24
+by the strengthened `verify_pilot.py --suite` (buggy fails visible AND hidden;
+reference passes both), frozen at 145 inputs, and the `--blind-lock` path ran
+end-to-end against a loopback mock model: 24/24 receipts, no file hints, zero
+unpinned applies, zero false accepts, scorecard issued after the post-run drift
+re-check. Zero real inference was used.
