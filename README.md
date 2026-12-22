@@ -130,7 +130,7 @@ mlx-big-lils/
 │   │   ├── config.rs              # Layered config + allowlisted Jev host & trusted .env
 │   │   ├── http.rs                # Pure-std HTTP/1.1 client (chunked + keep-alive safe)
 │   │   └── json.rs                # Pure-std RFC 8259 JSON parser & serializer
-│   └── tests/integration_tests.rs # 14 end-to-end & P0 trust-boundary regression tests
+│   └── tests/integration_tests.rs # 30 end-to-end & P0 trust-boundary regression tests
 ├── docs/
 │   ├── ARCHITECTURE.md            # Deep-dive system design & trust boundaries
 │   ├── USAGE_GUIDE.md             # Full CLI cookbook, recipes & 16 GB tuning
