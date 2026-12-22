@@ -37,6 +37,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import calibrate_auditor as ca  # noqa: E402
+import export_counterfield as ec  # noqa: E402
 
 REPO_ROOT = ca.REPO_ROOT
 BINARY = REPO_ROOT / "mlx-swarm/target/release/mlx-swarm"
@@ -321,3 +322,35 @@ class ExportGoldenTests(unittest.TestCase):
             self.assertEqual((self.out / "repeat" / file).read_bytes(), payload, file)
         self.assertEqual(votes_rule, "winner-review-v1")
         self.assertEqual(sums, [35, 35])
+
+    @unittest.skipUnless(COUNTERFIELD.is_dir(), "Counterfield checkout absent")
+    def test_ledger_replays_through_counterfields_reference_reducer(self):
+        """The ledger must satisfy Counterfield's own input law: kinds, monotone clock,
+        prefix-invariant votes, unique milestones — proven with their Reducer."""
+        sys.path.insert(0, str(COUNTERFIELD / "research"))
+        try:
+            import replay as cf_replay  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        ledger = self.out / "ledger.jsonl"
+        header = ec.export_ledger(ZAJ_RESULTS, REPO_ROOT / "benchmarks/pilot-24", self.pinned, ledger)
+        rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()][1:]
+        self.assertEqual(header["rows"], len(rows))
+        value_field = {"start": "signature", "charge": "units", "verified": "check_id", "result": "result"}
+        deliveries = [
+            (row["seq"], row["accepted_ms"], row["task_revision"], row["kind"], row[value_field[row["kind"]]])
+            for row in rows
+        ]
+        votes = cf_replay.replay(deliveries)
+        start_seqs = {row["seq"] for row in rows if row["kind"] == "start"}
+        self.assertTrue(all(vote.seq in start_seqs for vote in votes))
+        for n in (0, 1, 7, len(deliveries)):
+            with self.subTest(prefix=n):
+                self.assertEqual(cf_replay.replay(deliveries[:n]), votes[: len(cf_replay.replay(deliveries[:n]))])
+        seen = set()
+        for row in rows:
+            if row["kind"] == "verified":
+                key = (row["task_revision"], row["check_id"])
+                self.assertNotIn(key, seen, "milestone repeated in one domain")
+                seen.add(key)
+        self.assertGreater(len(votes), 0, "archived screens still vote from verification starts")

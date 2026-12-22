@@ -28,6 +28,7 @@ if str(BASE) not in sys.path:
 import check_results  # noqa: E402
 
 SCHEMA = "mlx-swarm-export/1"
+LEDGER_SCHEMA = "mlx-swarm-ledger/1"
 SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TREE_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -681,6 +682,177 @@ def join_and_crosstab(
     }
 
 
+def export_ledger(
+    folder: Path,
+    suite: Path,
+    binary: Path,
+    out_path: Path,
+    *,
+    validate: bool = True,
+) -> dict[str, Any]:
+    """Emit the ordered evidence ledger (``mlx-swarm-ledger/1``) behind the v1 export.
+
+    Counterfield's repeat / progress / cost rules vote at call starts over four
+    typed facts this file records run-scoped, with no worker, attempt or transport
+    identifiers:
+
+    - ``start``   from each model call: ``signature = role:stage:target_id`` (the
+      normalized call identity; feedback and retries change the prompt, not the
+      identity) and from each oracle run: ``signature = verify:<phase>[:<cmd_id>]``.
+    - ``charge``  from each model call: ``units`` = settled completion tokens
+      (the retained reservation when usage is unknown).
+    - ``verified`` first passing oracle per (progress domain, phase).
+    - ``result``  ``ok:<finish_reason>`` / ``error:<class>`` for calls, and
+      ``pass`` / ``fail`` for oracle runs.
+
+    The progress domain is the executed task (``<task>:<run_id>``): one domain
+    across worker handoffs and repairs. Rows are ordered by the recorded start
+    instant, ties by report array position; ``accepted_ms`` is the monotone clamp
+    Counterfield's ledger requires. Reports recorded before per-call facts existed
+    contribute explicit coverage gaps — never approximations.
+    """
+    folder, suite, binary, out_path = Path(folder), Path(suite), Path(binary), Path(out_path)
+    if validate:
+        check_results.check_results(folder, suite, binary)
+    experiment = json.loads((folder / "experiment.json").read_text(encoding="utf-8"))
+    exp_id = _sanitize_opaque_id(experiment["experiment"], "exp")
+    rows = [
+        json.loads(line)
+        for line in (folder / "pilot_runs.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    ledger_rows: list[dict[str, Any]] = []
+    gaps: dict[str, int] = {}
+    accepted_ms = 0
+    seq = 1  # Counterfield's ledger schema is 1-based: seq > 0.
+
+    def gap(name: str) -> None:
+        gaps[name] = gaps.get(name, 0) + 1
+
+    for row in rows:
+        arm = _sanitize_opaque_id(row["arm"], "arm")
+        task = _sanitize_opaque_id(row["task_id"], "task")
+        log_json = folder / "logs" / row["arm"] / f"{row['task_id']}.json"
+        report = json.loads(log_json.read_text(encoding="utf-8")) if log_json.is_file() else None
+        if report is None:
+            gap("missing_report")
+            continue
+        run_id = _safe(report.get("id")) or _sanitize_opaque_id(f"run-{arm}-{task}", "run-0")
+        domain = f"{task}:{run_id}"
+        raw_events = report.get("events")
+        if not isinstance(raw_events, list):
+            gap("missing_report")
+            continue
+
+        pending: list[tuple[int, int, int, str, str, dict[str, Any]]] = []
+        for index, ev in enumerate(raw_events):
+            if not isinstance(ev, dict):
+                continue
+            candidate_rev = _safe(ev.get("candidate_rev"))
+            name = ev.get("event")
+            if name == "inference":
+                role, stage, start_ms = ev.get("role"), ev.get("stage"), ev.get("start_ms")
+                if not (isinstance(role, str) and type(start_ms) is int and start_ms >= 0):
+                    gap("legacy_inference")
+                    continue
+                target = ev.get("target_id")
+                signature = f"{role}:{stage}:{target if isinstance(target, str) else ''}"
+                within = 0
+                pending.append((start_ms, index, within, "start", signature, ev))
+                settled = ev.get("settled")
+                if type(settled) is int and settled >= 0:
+                    within += 1
+                    pending.append((start_ms, index, within, "charge", settled, ev))
+                ok = ev.get("ok")
+                if ok is True:
+                    finish = ev.get("finish_reason")
+                    if isinstance(finish, str) and finish:
+                        within += 1
+                        pending.append((start_ms, index, within, "result", f"ok:{finish}", ev))
+                    else:
+                        gap("missing_finish_reason")
+                elif ok is False:
+                    err = ev.get("error_class")
+                    within += 1
+                    pending.append((
+                        start_ms, index, within, "result",
+                        f"error:{err if isinstance(err, str) else 'unknown'}", ev,
+                    ))
+            elif name == "verification":
+                phase = ev.get("phase")
+                if not isinstance(phase, str) or not phase:
+                    continue
+                passed, cmd = ev.get("passed"), ev.get("cmd_id")
+                ms = ev.get("ms")
+                if type(ms) is not int or ms < 0:
+                    gap("missing_ms")
+                    continue
+                signature = f"verify:{phase}:{cmd}" if isinstance(cmd, str) and cmd else f"verify:{phase}"
+                if passed is None:
+                    gap("legacy_verification")
+                within = 0
+                pending.append((ms, index, within, "start", signature, ev))
+                if passed is True:
+                    pending.append((ms, index, 1, "verified", phase, ev))
+                    pending.append((ms, index, 2, "result", "pass", ev))
+                elif passed is False:
+                    pending.append((ms, index, 1, "result", "fail", ev))
+
+        seen_milestones: set[tuple[str, str]] = set()
+        for ms, _index, _within, kind, value, ev in sorted(
+            pending, key=lambda item: (item[0], item[1], item[2])
+        ):
+            if kind == "verified":
+                key = (domain, value)
+                if key in seen_milestones:
+                    continue
+                seen_milestones.add(key)
+            accepted_ms = max(accepted_ms, ms)
+            rec: dict[str, Any] = {
+                "record": "ledger",
+                "schema": LEDGER_SCHEMA,
+                "seq": seq,
+                "event_id": f"{run_id}:{seq}",
+                "source_ms": ms,
+                "accepted_ms": accepted_ms,
+                "task_revision": domain,
+                "run_id": run_id,
+                "arm": arm,
+                "task": task,
+                "kind": kind,
+            }
+            if kind == "start":
+                rec["signature"] = value
+            elif kind == "charge":
+                rec["units"] = value
+            elif kind == "verified":
+                rec["check_id"] = value
+                phase = ev.get("phase")
+                if isinstance(phase, str) and phase:
+                    rec["phase"] = _safe(phase) or phase
+            else:
+                rec["result"] = value
+            if kind in ("start", "verified", "result"):
+                candidate = _safe(ev.get("candidate_rev"))
+                if candidate is not None:
+                    rec["candidate_rev"] = candidate
+            ledger_rows.append(rec)
+            seq += 1
+
+    header = {
+        "record": "ledger_header",
+        "schema": LEDGER_SCHEMA,
+        "experiment": exp_id,
+        "runs": len(rows),
+        "rows": len(ledger_rows),
+        "gaps": gaps,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(serialize_jsonl([header, *ledger_rows]), encoding="utf-8")
+    return header
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("folder", type=Path, help="Completed pilot experiment directory")
@@ -722,6 +894,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Replay exported JSONL through counterfield.swarm and cross-tabulate",
     )
+    ap.add_argument(
+        "--ledger-out",
+        type=Path,
+        help="Optional output path for the mlx-swarm-ledger/1 evidence ledger (per-call starts, "
+        "settled charges, verified milestones, results)",
+    )
     args = ap.parse_args(argv)
 
     out_path = args.out or (args.folder / "counterfield" / "export.jsonl")
@@ -734,6 +912,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_count = sum(1 for r in records if r["record"] == "run")
     print(f"Exported {run_count} runs ({len(records)} records) to {out_path}")
+
+    if args.ledger_out:
+        header = export_ledger(args.folder, args.suite, args.binary, args.ledger_out)
+        print(
+            f"Ledger: {header['rows']} rows ({header['runs']} runs) to {args.ledger_out}"
+            f" — gaps: {header['gaps'] or 'none'}"
+        )
 
     if args.replay or args.recommendations_out or args.crosstab_out:
         runs, recs = replay_recommendations(out_path, counterfield_root=args.counterfield_root)
