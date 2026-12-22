@@ -2,6 +2,25 @@
 
 **Status — implemented (offline bridge verified).** Built on the verification policies in `3134ef7`, pinned against Counterfield (`~/Projects/Counterfield`) commit `e08baf76569ccbda8c496ce3db616edf4fce5ab8` (`counterfield.swarm`, schema `mlx-swarm-export/1`, rule `winner-review-v1`). Offline Rust tests, strict Clippy, Python bridge tests, and `scripts/pilot_wall_power.sh --dry-run` pass with zero external Rust crates; live wall-power MLX runs remain manual.
 
+**Re-pin (2026-12-21).** Counterfield `main` is now `6add19f61039cdedc6da246f5439898386fea842` (our pin is an ancestor; the two later commits add the mission runtime, workbench UI, CLI, CI, correction-v2 and the pilot launcher — no swarm-schema change). Its schema and rule are unchanged and hard-reject unknowns, so the v1 export stays byte-frozen.
+
+## Contracts Counterfield holds on this repo (pinned by `benchmarks/pilot-24/test_contracts.py`)
+
+| Surface | Their code | Our pin |
+|---|---|---|
+| Adapter | `counterfield/worker.py::mlx` runs the release binary with an exact argv, minimal env and loopback model | report: `solved`/`applied` true, `candidate_rev=c1`, 64-hex `patch_sha256`, one revision-bound `winner_audit=approved`, report `audit=disabled` under observe |
+| Prompt anchor | the mock answers `approved` only when the system prompt contains "adversarial code auditor" | `extract_auditor_prompt()` and its user fragments still resolve in `mlx.rs` |
+| Launcher | `research/pilot.py::JOBS` drives `scripts/pilot_e2e.sh <profile> <mode>` | every job dry-runs with the arm names their cross-tabs join on; new `caller`, `caller_required`, `tdd` modes are additive |
+| Replay | `replay()` with `--counterfield-root --out --recommendations-out --crosstab-out` (no `--replay`) | byte-identical repeats, run-count match, rule `winner-review-v1` |
+| Golden | the stored v1 export is the compatibility pin | rebuilding the pinned binary offline (`d940bea` → `bcbede1a…`) reproduces the archived export byte for byte |
+| Ledger | their repeat/progress/cost rules vote at starts | `--ledger-out` emits `mlx-swarm-ledger/1` (see below); parity-proven against their reference `Reducer` |
+
+## Ledger (`mlx-swarm-ledger/1`)
+
+`export_counterfield.py --ledger-out` emits the four typed facts Counterfield's main rules need, run-scoped (`task_revision = <task>:<run_id>`), ordered by recorded start instant with `accepted_ms` monotone, `seq` 1-based: `start` (`signature = role:stage:target_id` for model calls, `verify:<phase>[:<cmd_id>]` for oracle runs), `charge` (settled tokens), `verified` (first pass per domain and phase), `result`. Reports recorded before the per-call facts existed contribute explicit coverage gaps — never approximations. First distribution over the three archived screens: 2B 20 stalled votes / 115 starts (rs_05, rs_07, py_06), 9B archive 4 / 108, smoke 0 / 31. Legacy ledgers carry oracle starts only and understate repeats until the next freeze records per-call facts.
+
+## Evaluate on the planned pilot
+
 **First question.** When visible tests pass, can a shadow reviewer flag incorrect applications without blocking too many correct ones? Start with the Auditor's recorded verdict on the exact patch that was applied. Count the tradeoff before attempting to predict which worker will win.
 
 In the [paired 9B run](../benchmarks/pilot-24/MEASUREMENTS.md#full-9b-comparison), single and adaptive each solved 21/24 and missed different tasks. Their union of 23 solves is a retrospective upper bound. Replay can evaluate a veto on an observed patch. It cannot establish what a retry or a different worker would have produced.
@@ -33,7 +52,9 @@ Counterfield's current repeat, progress and cost rules vote at starts. A review 
 
 ## Evaluate on the planned pilot
 
-Use the [existing wall-power schedule](VERIFICATION_ROADMAP.md#next-wall-power-session) once its checks pass. Keep the same 443 planned executions and manual launch. Freeze the exporter, policy version and instrumented binary before collecting comparable arms. Run replay after inference to avoid competing for memory on the 16 GB host:
+**Redesigned pilot (2026-12-21).** The 2026-12-21 calibration killed every auditor contract, so the 251 audit-arm executions are withdrawn and the audit arms stay off. The baseline phase (4 × 48 audit-free executions) is unchanged. The replacement screen uses the additive `caller` mode (single and adaptive with advisory caller checks against their controls, 96 executions) first; `caller_required` (72) and `tdd` (72) follow only if the advisory screen earns them. `research/pilot.py::JOBS` on the Counterfield side needs the matching job list before collection. A disagreement arm (second candidate from the original snapshot compared on mechanical boundary inputs) enters only if its Rust feature is built — the E4 decision fired, so this is the designed next step, gated on the blind suite.
+
+Use the [existing wall-power schedule](VERIFICATION_ROADMAP.md#next-wall-power-session) once its checks pass. Keep the same manual launch discipline and the original 443's baseline jobs. Freeze the exporter, policy version and instrumented binary before collecting comparable arms. Run replay after inference to avoid competing for memory on the 16 GB host:
 
 ```sh
 python3 benchmarks/pilot-24/export_counterfield.py \
