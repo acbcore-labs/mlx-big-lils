@@ -69,6 +69,12 @@ Initial implementation of `RECOMMENDATIONS.md` P0/P2 items (with remaining P0/P1
 
 ## 3. Active & Upcoming Roadmap (Prioritized)
 
+### 2026-12-21 live checkpoint
+
+- Solo-9B smoke `solo-9b.NHY757k9` validated all ten receipts with zero unpinned applies. Default emitted no audit events and solved 3/5. Observe solved 1/5 with two vetoes, two unavailable and one incorrect approval. Arms used three repairs per plan, while the older archive used two. Candidate draws differed.
+- Stage 2 `stage2/calibrate-solo-9b-both.hd9799CA` used `scripts/pilot_calibrate.sh solo-9b both --stop-eliminated`. E3 flagged 0/4 incorrect and 0/10 correct patches. E2 A and B each truncated on the first correct patch. Even four true blocks would leave 20% wrong, so each skipped 13 calls. Prefix rates cannot estimate full performance. C approved all 14, detecting 0/4.
+- **No contract advances.** Keep audit off. Post-hoc deterministic probes flagged 4/4 hidden failures and 1/10 hidden passes. The latter, `rs_05.813100be8879`, accepts parent traversal in `../a` and `a/../b` despite the prompt. Preserve frozen labels and version the oracle before new inference. See `regression.jsonl` in the Stage 2 run directory. Both experiments are development screens. Merge and independent qualification remain open.
+
 ### Stage 1 — Establish a Trustworthy Pre-Merge Checkpoint *(Required before merging to `main`)*
 Close all four independently reproduced P0/P1 gaps, add essential calibration metrics, and lock in reproducible E1 + matched smoke verification:
 
@@ -86,7 +92,7 @@ Close all four independently reproduced P0/P1 gaps, add essential calibration me
   - Added `controller_duplicate_diff_skips_oracle_bumps_temp_steers_and_prunes` verifying 3 calls, temp `0.15 -> 0.30`, steering prompt, 2 `duplicate_diff` events, 1 oracle run, and `pruned_reason`.
 - [x] **Pull 4 essential calibration metrics into Stage 1 scorecard (`benchmarks/pilot-24/run_pilot.py`, `swarm.rs`)**
   - Added `audit_ms` + `unavailable_reason` on `winner_audit` events and the `## Verification and audit calibration` table (`Applied Precision`, `Wrong Blocks`, `Unavailable (trunc / parse / other)`, `Audit s / Verdict`).
-- [ ] **Matched 5-task smoke check + explicit default-off check (R8)**
+- [x] **Matched 5-task smoke check + explicit default-off check (R8)**
   - Run `py_06,cpp_06,rs_04,rs_05,rs_07` with matched original budgets (`--strategy adaptive --no-auto-tier --budget-seconds 90 --budget-tokens 2048 --max-repairs 3`) for comparability and full duplicate-steering coverage, plus a separate run with **no** `--audit-policy` flag to confirm default-off behavior.
 - [ ] **Merge checkpoint**: Merge verified `feature/counterfield-shadow` → `main` once all Stage 1 items above are green.
 
@@ -94,7 +100,7 @@ Close all four independently reproduced P0/P1 gaps, add essential calibration me
 *Keep the auditor off by default, Counterfield offline and observational, and invest first in checkable executable evidence. Run **E3 before or alongside E2**.*
 
 - [ ] **E3 / R6 — Base-supplied boundary probes (highest-leverage research step)**
-  - **Harness implemented & dry-run verified (`benchmarks/pilot-24/calibrate_auditor.py`, `scripts/pilot_calibrate.sh`)**: Offline dry-run validated 14/14 audited pairs (17/17 total distinct archived patches) from `solo-9b.zAJP06Vc` with verified reference solutions and base/reference/candidate execution plumbing across Python, Rust, and C++. Live model run pending.
+  - **Harness implemented & dry-run verified (`benchmarks/pilot-24/calibrate_auditor.py`, `scripts/pilot_calibrate.sh`)**: Offline dry-run validated 14/14 audited pairs (17/17 total distinct archived patches) from `solo-9b.zAJP06Vc` with verified reference solutions and base/reference/candidate execution plumbing across Python, Rust, and C++. Live screen completed, see the 2026-12-21 checkpoint.
   - Model proposes **inputs only**; harness executes each input against **both** base snapshot and candidate to build an *input → base result → candidate result* table.
   - Because the base snapshot contains the bug being repaired (e.g., `rs_07` requires changing `decide_apply(None)` from `true` to `false`), classify every probe result into four explicit categories:
 
@@ -107,7 +113,7 @@ Close all four independently reproduced P0/P1 gaps, add essential calibration me
 
   - Keep any 1-token model confirmation (*"does the task require this change?"*) strictly **advisory** until independently qualified.
 - [ ] **E2 — Auditor contract calibration on the 14 distinct `(task, diff)` pairs (~15–40 min model time)**
-  - **Harness implemented & unit-tested (`benchmarks/pilot-24/calibrate_auditor.py`, `benchmarks/pilot-24/test_calibrate_auditor.py`)**: Extracts live auditor prompt from `mlx-swarm/src/mlx.rs`; live model run pending (`scripts/pilot_calibrate.sh solo-9b both`).
+  - **Harness implemented & unit-tested (`benchmarks/pilot-24/calibrate_auditor.py`, `benchmarks/pilot-24/test_calibrate_auditor.py`)**: Extracts live auditor prompt from `mlx-swarm/src/mlx.rs`; live screen completed with early elimination as recorded above.
   - Score 3 contracts against `replay.jsonl` truth labels: (1) strict R2 JSON, (2) thinking-on + `1536` token cap, (3) R5 bounded plain-text probe list.
   - Only carry forward contracts clearing `< 10%` `unavailable` and `< 20%` wrong-block rate.
 - [ ] **R5 + R7 — Wire Auditor v2 & Escalation Policy**
@@ -149,3 +155,40 @@ python3 benchmarks/pilot-24/run_pilot.py \
 ./scripts/pilot_calibrate.sh solo-9b both --dry-run
 ./scripts/pilot_calibrate.sh solo-9b both
 ```
+
+### Path-v2 regression replay (2026-12-21)
+
+The original rs_05.813100be8879 patch inverted a visible traversal assertion.
+The original hidden suite accepted the patch. Path-v2 appends independent
+checks for leading, middle and trailing parent components and valid dots in
+names. The reference passes and the buggy and partial implementations fail.
+Historical receipts, labels and the default suite remain unchanged.
+
+From the repository root, use a fresh output directory and trusted local archives.
+Omit the archives to materialize only the suite. The original probes and the
+later quote checks are separate so the smoke miss remains visible.
+
+```bash
+d="$PWD/.mlx-swarm/experiments"
+out="$d/stage2/boundary-v2-new"
+archives=("$d"/solo-{9b.zAJP06Vc,9b.NHY757k9,2b.DxCSv5mX}/results)
+python3 -B benchmarks/pilot-24/boundary_replay.py --out "$out" "${archives[@]}"
+python3 -B benchmarks/pilot-24/quote_replay.py "${archives[@]}" > "$out/quotes.json"
+scripts/pilot_e2e.sh solo-9b policy-smoke --suite "$out/path-v2" --dry-run
+```
+
+The three archives contain 49 patch receipts across 26 distinct task/diff
+pairs. Under path-v2 the first probe set flagged 5/5 failures on the original
+9B archive, 4/5 on the 9B smoke and 3/3 on the 2B archive. No passing pair
+was flagged. The additional quote probes caught the smoke miss after review.
+These are overlapping exposed samples. Keep audit off. Before spending the
+policy budget, test contract-derived probes on fresh tasks with independent
+oracles and check for changes to embedded tests.
+
+### Fresh four-task screen (2026-12-21)
+
+[Boundary-4](../benchmarks/boundary-4/README.md) used 991 completion tokens.
+Frozen probes flagged the only incorrect application and none of the three
+correct ones. Keep auditor defaults unchanged. The remaining question is
+whether independently authored checks can reproduce this on unseen tasks
+with isolated scoring and enough incorrect candidates to estimate detection.
