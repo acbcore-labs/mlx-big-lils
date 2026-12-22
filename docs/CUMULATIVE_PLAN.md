@@ -1,7 +1,7 @@
 # mlx-big-lils — Cumulative Master Plan & Status Tracker
 
-**Last Updated:** 2026-12-20  
-**Branch / HEAD:** `feature/counterfield-shadow` @ `31070b2` (code @ `60f7aff`, pushed to `origin`)  
+**Last Updated:** 2026-12-21  
+**Branch / HEAD:** `feature/counterfield-shadow` @ `61f9613` (unpushed commits through the 2026-12-21 control pass)  
 **Sources Synthesized:**
 1. `ASSESSMENT.md` (2026-12-19, `1171308` v0.3.0 — trust-boundary & mechanical-sympathy audit: `F1`–`F17`)
 2. `REVIEW.md` (2026-12-19, `1171308` v0.3.0 — design & implementation review: 6 priority fixes, bounded region editing, unified finalizer, Pilot-24)
@@ -68,6 +68,21 @@ Initial implementation of `RECOMMENDATIONS.md` P0/P2 items (with remaining P0/P1
 ---
 
 ## 3. Active & Upcoming Roadmap (Prioritized)
+
+### 2026-12-21 control pass (offline engineering; no inference)
+
+Everything below is committed on `feature/counterfield-shadow` and verified by `make clippy && make build && make test` (clippy clean, Rust 39/39 lib + 30/30 integration, Python green across the four suites) plus `test_contracts.py` against the live Counterfield checkout.
+
+- [x] **Stop rule landed** (`59ff562`): `--stop-eliminated` was uncommitted when the live screen used it; now committed with a loop test reproducing that screen.
+- [x] **Counterfield contracts pinned** (`71c1b9f`, `2d17604`): `test_contracts.py` holds five surfaces — adapter argv/env/report, prompt anchors, launcher jobs, replay determinism, and the v1 golden export, which reproduces byte-for-byte after rebuilding the pinned binary offline (`d940bea` → `bcbede1a…`; the build is reproducible). `verify_pilot.py --suite` gained the blind law: buggy must fail the hidden oracle too (pilot-24 passes 24/24 unchanged).
+- [x] **Stage report + per-call facts** (`3051e98`, F16): `stage | ran | fell back | reason` with fixed reason identifiers across eleven stages, printed in the summary, embedded in the run report, stored as `stages_json` in the runs row. Every `inference` event gains `role`, `stage`, `target_id`, `start_ms`, `settled`, `finish_reason`, `error_class`; `verification` events gain `passed`, `cmd_id`. Additive only — archived receipts unaffected.
+- [x] **Lineage trace closed**: the RECOMMENDATIONS claim (`c1`/`c2` `audit_vetoed` in `adaptive_caller/rs_07`) is a mis-citation — that run's only audit is c3 `approved` (Counterfield labeled it correctly); every `shadow_veto/audit_vetoed` recommendation matches a real per-revision veto in the raw reports. No defect on either side.
+- [x] **Ledger** (`7e34661`): `--ledger-out` emits `mlx-swarm-ledger/1` (starts/charges/verified/results, run-scoped, 1-based seq, monotone clock), parity-proven against Counterfield's reference `Reducer`. First distribution: 2B 20 stalled/115 starts, 9B 4/108, smoke 0/31 (legacy ledgers carry oracle starts only and understate repeats until the next freeze).
+- [x] **E4 fired** (`a3b0dfc`): frozen boundary probe sets (`boundary_probes.json`) execute offline through the E3 engine; the committed harness reproduces the post-hoc study on the archived pairs — **4/4 incorrect flagged at 1/10 correct** (the flagged hidden pass `rs_05.813100be8879` accepts `../a`/`a/../b` the reference rejects; frozen label stands pending oracle versioning). Decision rule fired: **design candidate-disagreement escalation in Rust next**, gated on the blind suite; audit arms stay withdrawn.
+- [x] **Blind suite exists** (`01f4af3`, `2d17604`): 24 unseen tasks outside the checkout (8 Python, 8 C++, 8 Rust; localized/boundary/caller; all holdout), verified 24/24 by the strengthened verifier, frozen at 145 inputs, and the `--blind-lock` path ran end-to-end against a loopback mock (24/24 receipts, no hints, 0 unpinned, scorecard after drift re-check, zero inference). Generator stays outside the repo.
+- [x] **Live plan redesigned** (`2d17604`, `73b48b9`): baseline 4×48 unchanged; audit arms (251 executions) withdrawn after the calibration; replacement screen `caller` (96) → `caller_required` (72) → `tdd` (72) as each earns the next; Counterfield's `research/pilot.py::JOBS` needs the matching job list before collection.
+- [x] **Review docs tracked** (`99b8497`): ASSESSMENT/REVIEW/RECOMMENDATIONS committed (they were cited but untracked); their drift is historical snapshot, not current truth.
+- [ ] **Next (in order)**: (1) Counterfield-side job list for the redesigned screen; (2) 192-execution baseline on wall power; (3) `caller` screen; (4) disagreement-escalation design/implementation if the caller screen leaves false accepts the E4 signal covers; (5) blind-suite qualification before any default change.
 
 ### 2026-12-21 live checkpoint
 
