@@ -1,7 +1,7 @@
 # mlx-big-lils — Cumulative Master Plan & Status Tracker
 
 **Last Updated:** 2026-12-21  
-**Branch / HEAD:** `feature/counterfield-shadow` @ `61f9613` (unpushed commits through the 2026-12-21 control pass)  
+**Checkout at the latest checkpoint** — `feature/counterfield-shadow` at `4601dfc` with local changes. See the [verification checkpoint](#2026-12-21-verification-checkpoint).
 **Sources Synthesized:**
 1. `ASSESSMENT.md` (2026-12-19, `1171308` v0.3.0 — trust-boundary & mechanical-sympathy audit: `F1`–`F17`)
 2. `REVIEW.md` (2026-12-19, `1171308` v0.3.0 — design & implementation review: 6 priority fixes, bounded region editing, unified finalizer, Pilot-24)
@@ -207,3 +207,37 @@ Frozen probes flagged the only incorrect application and none of the three
 correct ones. Keep auditor defaults unchanged. The remaining question is
 whether independently authored checks can reproduce this on unseen tasks
 with isolated scoring and enough incorrect candidates to estimate detection.
+
+### 2026-12-21 verification checkpoint
+
+The local baseline series stopped after 144 executions. Two complete 9B
+orders are available. The reverse 12B run is absent. All 96 9B receipts
+passed the checker. Replaying the existing five boundary tasks including
+the quote probes against the original labels gave the following results.
+
+| 9B arm, both orders | Solves | Applied | Baseline solves/min | Applied with probes | False accepts flagged | Passing patches flagged |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single | 42/48 | 46 | 5.07 | 8 | 4/4 | 1 |
+| Adaptive | 39/48 | 46 | 4.07 | 10 | 6/7 | 0 |
+
+These are exposed receipts with repeated diffs. The 18 covered applications
+represent 13 distinct patches. Seven distinct failing patches were flagged,
+along with one passing patch. Four rs_07 calls using Unavailable were
+unsupported. The remaining adaptive false accept was outside coverage on
+rs_08. The single-arm py_06 patch passed the original hidden tests but
+preserved spaces around the equals sign, unlike the reference. Keep the
+original labels. One wrong block in five is 20%, missing the strict less
+than 20% gate. No throughput claim includes probe costs here.
+
+```sh
+d=.mlx-swarm/experiments
+python3 -B benchmarks/pilot-24/replay_boundary_subset.py \
+  "$d/solo-9b.tRvnjwbx/results" "$d/solo-9b.njZ1tHU4/results"
+```
+
+The next [paired contract screen](../benchmarks/contract-screen/README.md)
+is frozen and dry-run verified. It compares single, probes and selective
+review on the same candidate using 16 new Python tasks, 55 literal probes
+and 248 external cases. Live collection awaits confirmed wall power. Keep
+audit off and Counterfield observational. Independent qualification and
+any production policy change remain open.

@@ -154,6 +154,30 @@ class LauncherContractTests(unittest.TestCase):
                     self.assertTrue(any(line.startswith(f"{arm}:") for line in lines),
                                     f"arm {arm} missing from dry-run output:\n{proc.stdout}")
 
+    def test_e4_launcher_only_dry_runs_when_requested(self):
+        root = scratch(self)
+        scripts = root / "scripts"
+        scripts.mkdir()
+        launcher = scripts / "pilot_calibrate.sh"
+        shutil.copy(REPO_ROOT / "scripts" / launcher.name, launcher)
+        (root / "pilot_runs.jsonl").touch()
+        stub = root / "python3"
+        stub.write_text("""#!/bin/bash
+echo "$@"
+while [[ $1 != --out-dir ]]; do shift || exit 1; done
+mkdir -p "$2"
+touch "$2/CALIBRATION_SCORECARD.md"
+""")
+        stub.chmod(0o700)
+        env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                   CALIBRATION_EXPERIMENT=str(root))
+        for flags in ([], ["--dry-run"]):
+            proc = subprocess.run(["bash", launcher, "solo-9b", "e4", *flags],
+                                  env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("--mode e4", proc.stdout)
+            self.assertEqual(proc.stdout.split().count("--dry-run"), len(flags))
+
     def test_calibration_launcher_passes_the_stop_eliminated_flag_through(self):
         """Counterfield's roadmap step 2 runs `pilot_calibrate.sh solo-9b both --stop-eliminated`;
         the dry-run validates the same flag set offline on one task's pairs."""

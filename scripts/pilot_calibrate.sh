@@ -52,7 +52,8 @@ if ((${#passthrough[@]})); then
 fi
 if ((dry_run)) || [[ "$mode" == e4 ]]; then
   # Dry run validates plumbing offline; E4 executes frozen probe sets with no model at all.
-  python3 -u benchmarks/pilot-24/calibrate_auditor.py ${dry_run:+--dry-run} "${args[@]}"
+  if ((dry_run)); then args+=(--dry-run); fi
+  python3 -u benchmarks/pilot-24/calibrate_auditor.py "${args[@]}"
   cat "$dest/calibration/CALIBRATION_SCORECARD.md"
   exit 0
 fi
