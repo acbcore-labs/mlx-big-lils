@@ -11,6 +11,6 @@
   "memory_mb": 15000,
   "repo_map_chars": 6000,
   "enable_planner": true,
-  "enable_auditor": true,
+  "enable_auditor": false,
   "worker_thinking": false
 }

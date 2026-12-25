@@ -14,6 +14,38 @@ use crate::thinking;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Which pipeline role and stage a model call serves, recorded on its `inference`
+/// event so a run's calls are attributable without parsing prompts.
+#[derive(Debug, Clone)]
+pub struct CallContext {
+    pub role: &'static str,
+    pub stage: &'static str,
+    /// Opaque fingerprint of the target under repair (stable across retries and
+    /// repairs of the same target; empty when the call has no file target).
+    pub target_id: String,
+}
+
+impl CallContext {
+    pub fn new(role: &'static str, stage: &'static str) -> Self {
+        Self {
+            role,
+            stage,
+            target_id: String::new(),
+        }
+    }
+
+    pub fn with_target(mut self, target_id: String) -> Self {
+        self.target_id = target_id;
+        self
+    }
+}
+
+impl Default for CallContext {
+    fn default() -> Self {
+        Self::new("unspecified", "unspecified")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatCompletion {
     pub content: String,
@@ -23,6 +55,20 @@ pub struct ChatCompletion {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub elapsed_ms: u64,
+}
+
+/// Fixed transport-failure classes for the inference event; never free text.
+fn error_class(err: &str) -> &'static str {
+    let lower = err.to_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("budget") {
+        "budget"
+    } else if lower.contains("memory") {
+        "memory"
+    } else {
+        "transport"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +120,7 @@ impl MlxClient {
         temperature: f32,
         max_tokens: usize,
     ) -> Result<ChatCompletion, String> {
-        self.chat_with_thinking(system, user, temperature, max_tokens, None)
+        self.chat_with_thinking(system, user, temperature, max_tokens, None, &CallContext::default())
     }
 
     pub fn chat_with_thinking(
@@ -84,6 +130,7 @@ impl MlxClient {
         temperature: f32,
         max_tokens: usize,
         enable_thinking: Option<bool>,
+        ctx: &CallContext,
     ) -> Result<ChatCompletion, String> {
         let t0 = Instant::now();
         let url = format!("{}/v1/chat/completions", self.base_url);
@@ -121,21 +168,43 @@ impl MlxClient {
             let timeout = self.execution.timeout(self.timeout_s)?;
             max_tokens_reserved = self.execution.reserve(max_tokens)?;
             payload.insert("max_tokens", max_tokens_reserved.into());
+            let start_ms = self.execution.now_ms();
             let result = http::post_json(&url, &payload, None, timeout);
             let usage = result.as_ref().ok().and_then(|v| v.get("usage"));
-            self.execution.event(
-                "inference",
-                JsonValue::from_pairs([
-                    ("model", self.model.as_str().into()),
-                    ("reserved", max_tokens_reserved.into()),
-                    ("temperature", temperature.into()),
-                    ("system_id", crate::intelligence::fingerprint(system).into()),
-                    ("user_id", crate::intelligence::fingerprint(user).into()),
-                    ("ok", result.is_ok().into()),
-                    ("usage", usage.cloned().unwrap_or(JsonValue::Null)),
-                    ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
-                ]),
-            );
+            let finish_reason = result.as_ref().ok().and_then(|v| {
+                v.get("choices")
+                    .and_then(|c| c.get_index(0))
+                    .and_then(|c0| c0.get("finish_reason"))
+                    .and_then(|v| v.as_str())
+            });
+            // Unknown usage (failed or usage-less calls) retains the whole reservation.
+            let settled = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(max_tokens_reserved);
+            let mut event = JsonValue::from_pairs([
+                ("model", self.model.as_str().into()),
+                ("reserved", max_tokens_reserved.into()),
+                ("temperature", temperature.into()),
+                ("system_id", crate::intelligence::fingerprint(system).into()),
+                ("user_id", crate::intelligence::fingerprint(user).into()),
+                ("ok", result.is_ok().into()),
+                ("usage", usage.cloned().unwrap_or(JsonValue::Null)),
+                ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
+                ("role", ctx.role.into()),
+                ("stage", ctx.stage.into()),
+                ("target_id", ctx.target_id.as_str().into()),
+                ("start_ms", start_ms.into()),
+                ("settled", settled.into()),
+            ]);
+            if let Some(reason) = finish_reason {
+                event.insert("finish_reason", reason.into());
+            }
+            if let Err(e) = &result {
+                event.insert("error_class", error_class(e).into());
+            }
+            self.execution.event("inference", event);
             self.execution.settle(max_tokens_reserved, usage)?;
             result?
         };
@@ -246,7 +315,14 @@ impl MlxClient {
         }
         user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.1,
+            max_tokens,
+            Some(false),
+            &CallContext::new("decomposer", "decompose"),
+        )?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Meso decomposer did not return valid JSON: {e}"))?;
 
@@ -345,7 +421,14 @@ impl MlxClient {
         }
         user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.1,
+            max_tokens,
+            Some(false),
+            &CallContext::new("planner", "plan"),
+        )?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Architect planner did not return valid JSON: {e}"))?;
 
@@ -440,7 +523,20 @@ impl MlxClient {
         if let Some(detail) = feedback {
             user.push_str(&format!("Previous test and base result:\n{detail}\nCorrect the test so it runs and fails by assertion alone. Repeat the required answer format."));
         }
-        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens.min(384), Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.0,
+            max_tokens.min(384),
+            Some(false),
+            &CallContext::new("caller", "caller_check").with_target(crate::intelligence::fingerprint(
+                &snapshots
+                    .iter()
+                    .map(|(path, _)| path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )),
+        )?;
         if comp.finish_reason == "length" {
             return Err("caller check generation truncated".into());
         }
@@ -481,7 +577,14 @@ impl MlxClient {
             user.push_str(&format!("\n--- {path} ---\n```\n{body}\n```\n"));
         }
 
-        let comp = self.chat_with_thinking(sys, &user, 0.2, max_tokens, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.2,
+            max_tokens,
+            Some(false),
+            &CallContext::new("red_team", "tdd"),
+        )?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
         patch::parse_patches(&comp.content, default_file)
     }
@@ -620,8 +723,22 @@ impl MlxClient {
             &closing,
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp = self.chat_with_thinking(
+            &sys,
+            &user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+            &CallContext::new("implementer", "implement").with_target(
+                crate::intelligence::fingerprint(
+                    &file_snapshots
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ),
+        )?;
         if comp.finish_reason == "length" {
             return Err(
                 "truncated whole-file output: return complete files without commentary".into(),
@@ -701,8 +818,15 @@ impl MlxClient {
             "\nOutput ONLY the updated editable region inside a single fenced code block.",
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp = self.chat_with_thinking(
+            &sys,
+            &user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+            &CallContext::new("implementer", "implement")
+                .with_target(crate::intelligence::fingerprint(&reg.file_path)),
+        )?;
         if comp.finish_reason == "length" {
             return Err("truncated region".into());
         }
@@ -777,8 +901,22 @@ Repeat the full block for every change. Use only paths from the target files.",
             &closing,
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        let comp = self.chat_with_thinking(
+            &sys,
+            &user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+            &CallContext::new("implementer", "implement").with_target(
+                crate::intelligence::fingerprint(
+                    &file_snapshots
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ),
+        )?;
         if comp.finish_reason == "length" {
             return Err("truncated patch: use fewer unchanged context lines".into());
         }
@@ -832,35 +970,15 @@ Repeat the full block for every change. Use only paths from the target files.",
         }
         user.push_str(&format!("\nUnified diff to audit:\n```diff\n{diff}\n```"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens, Some(false))?;
-        let parsed = json::parse_first_object(&comp.content)
-            .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
-            .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
-
-        let approved = parsed
-            .get("approved")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let risk_level = parsed
-            .get("risk_level")
-            .and_then(|v| v.as_str())
-            .unwrap_or("medium")
-            .to_string();
-        let findings = parsed
-            .get("findings")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(AuditVerdict {
-            approved,
-            risk_level,
-            findings,
-        })
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.0,
+            max_tokens,
+            Some(false),
+            &CallContext::new("auditor", "audit").with_target(crate::intelligence::fingerprint(diff)),
+        )?;
+        parse_audit_completion(&comp)
     }
 
     /// Macro Reflection: distills a concise 1-sentence institutional lesson from a solved run
@@ -879,13 +997,61 @@ Repeat the full block for every change. Use only paths from the target files.",
         let user = format!(
             "Task: {task}\n\nPeer dead-ends/discoveries:\n{notes_clip}\n\nVerified winning diff:\n```diff\n{diff_clip}\n```"
         );
-        let comp = self.chat_with_thinking(sys, &user, 0.0, 128, Some(false))?;
+        let comp = self.chat_with_thinking(
+            sys,
+            &user,
+            0.0,
+            128,
+            Some(false),
+            &CallContext::new("lesson", "lesson"),
+        )?;
         let trimmed = comp.content.trim().trim_matches('"').to_string();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NONE") || trimmed.len() < 12 {
             return Ok(None);
         }
         Ok(Some(trimmed.chars().take(240).collect()))
     }
+}
+
+fn parse_audit_completion(comp: &ChatCompletion) -> Result<AuditVerdict, String> {
+    if comp.finish_reason == "length" {
+        return Err(format!(
+            "Adversarial auditor output truncated (finish_reason=length, completion_tokens={})",
+            comp.completion_tokens
+        ));
+    }
+    let parsed = match json::parse_single_object(&comp.content) {
+        Ok(v) => v,
+        Err(orig_err) => json::parse_single_object(&escape_backtick_quotes_in_json(&comp.content))
+            .map_err(|_| format!("Adversarial auditor did not return valid JSON: {orig_err}"))?,
+    };
+
+    let approved = parsed
+        .get("approved")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| {
+            "Adversarial auditor JSON missing required boolean `approved` key".to_string()
+        })?;
+    let risk_level = parsed
+        .get("risk_level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("medium")
+        .to_string();
+    let findings = parsed
+        .get("findings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(AuditVerdict {
+        approved,
+        risk_level,
+        findings,
+    })
 }
 
 /// Escapes unescaped double quotes inside single-backtick inline code spans (e.g. `` `part == "."` ``)
@@ -957,6 +1123,18 @@ pub fn order_milestones(mut pending: Vec<Milestone>) -> Result<Vec<Milestone>, S
 mod tests {
     use super::*;
 
+    fn mock_completion(content: &str, finish_reason: &str) -> ChatCompletion {
+        ChatCompletion {
+            content: content.to_string(),
+            reasoning: String::new(),
+            finish_reason: finish_reason.to_string(),
+            prompt_tokens: 100,
+            cached_tokens: 0,
+            completion_tokens: 512,
+            elapsed_ms: 10,
+        }
+    }
+
     #[test]
     fn auditor_json_sanitizer_fixes_backticked_quotes_and_preserves_fail_closed() {
         let malformed_from_gemma = r#"```json
@@ -983,5 +1161,59 @@ mod tests {
         // Genuinely broken / truncated JSON must still fail closed
         let broken = r#"{"approved": true, "risk_level": "low", "findings": ["unterminated"#;
         assert!(json::parse_first_object(&escape_backtick_quotes_in_json(broken)).is_err());
+    }
+
+    #[test]
+    fn auditor_rejects_truncated_and_missing_approved_salvage() {
+        // Truncated reply containing `{}` inside a finding must become Err (Unavailable),
+        // never silently salvaged as VETOED or APPROVED.
+        let truncated_with_braces = r#"{"approved": false, "risk_level": "high", "findings": ["empty dict `{}` is mishandled"#;
+        let err_len =
+            parse_audit_completion(&mock_completion(truncated_with_braces, "length")).unwrap_err();
+        assert!(err_len.contains("truncated"), "{err_len}");
+
+        // Even with finish_reason="stop", an unterminated outer object containing `{}` must fail
+        // closed with the real JSON error instead of salvaging `{}`.
+        let err_nested_unterm =
+            parse_audit_completion(&mock_completion(truncated_with_braces, "stop")).unwrap_err();
+        assert!(
+            err_nested_unterm.contains("unterminated string") && err_nested_unterm.contains("valid JSON"),
+            "{err_nested_unterm}"
+        );
+
+        // Complete valid JSON object missing an explicit boolean `approved` key must error.
+        let err_missing = parse_audit_completion(&mock_completion("{}", "stop")).unwrap_err();
+        assert!(err_missing.contains("approved"), "{err_missing}");
+
+        // Even valid JSON with finish_reason="length" must be rejected as truncated.
+        let valid_but_length = r#"{"approved": true, "risk_level": "low", "findings": []}"#;
+        assert!(parse_audit_completion(&mock_completion(valid_but_length, "length")).is_err());
+
+        // Complete valid reply parses cleanly.
+        let verdict = parse_audit_completion(&mock_completion(valid_but_length, "stop")).unwrap();
+        assert!(verdict.approved);
+        assert_eq!(verdict.risk_level, "low");
+        assert!(verdict.findings.is_empty());
+
+        // Malformed outer object containing a nested {"approved": true} must NEVER recover
+        // the nested object as an approval verdict.
+        let nested_approval_trap = r#"{"approved": false, "risk_level": "high", "findings": ["saw bad input "{\"approved\": true, \"risk_level\": \"low\", \"findings\": []}" and failed"]}"#;
+        let err_nested =
+            parse_audit_completion(&mock_completion(nested_approval_trap, "stop")).unwrap_err();
+        assert!(err_nested.contains("valid JSON"), "{err_nested}");
+        // Also test unescaped nested object inside a broken string.
+        let nested_raw_trap = "{\"approved\": false, \"risk_level\": \"high\", \"findings\": [\"broken \" {\"approved\": true, \"risk_level\": \"low\", \"findings\": []}]}";
+        let err_raw = parse_audit_completion(&mock_completion(nested_raw_trap, "stop")).unwrap_err();
+        assert!(err_raw.contains("valid JSON"), "{err_raw}");
+
+        // Fenced reply with backtick-quoted double quotes still parses as a single complete object.
+        let fenced_backtick = "```json\n{\"approved\": false, \"risk_level\": \"high\", \"findings\": [\"The check `part == \".\"` is wrong.\"]}\n```";
+        let v_bt = parse_audit_completion(&mock_completion(fenced_backtick, "stop")).unwrap();
+        assert!(!v_bt.approved);
+        assert_eq!(v_bt.risk_level, "high");
+
+        // Prose around a JSON object must be rejected for auditor verdicts.
+        let prose_wrapped = "Here is my verdict: {\"approved\": true, \"risk_level\": \"low\", \"findings\": []} thanks!";
+        assert!(parse_audit_completion(&mock_completion(prose_wrapped, "stop")).is_err());
     }
 }

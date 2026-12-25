@@ -1,6 +1,9 @@
 //! Keep generated test evidence separate from production edits and the trusted oracle.
 use crate::{
+    cartographer::RepoGraph,
     config::SwarmConfig,
+    execution::CandidateLineage,
+    finalize,
     json::JsonValue as J,
     oracle::{self, OracleResult},
     patch::PatchOp,
@@ -14,21 +17,34 @@ pub fn check(
     cmd: &str,
     phase: &str,
 ) -> Result<OracleResult, String> {
+    check_with_lineage(cfg, dir, cmd, phase, None)
+}
+
+pub fn check_with_lineage(
+    cfg: &SwarmConfig,
+    dir: &Path,
+    cmd: &str,
+    phase: &str,
+    lineage: Option<&CandidateLineage>,
+) -> Result<OracleResult, String> {
     let result = oracle::run_oracle(dir, cmd, cfg.execution.timeout(cfg.oracle_timeout_s)?)?;
-    cfg.execution.event(
-        "verification",
-        J::from_pairs([
-            ("phase", phase.into()),
-            ("exit", (result.exit_code as i64).into()),
-            ("kind", format!("{:?}", result.oracle_kind).into()),
-            ("tests", result.test_count.map(J::from).unwrap_or(J::Null)),
-            ("duration_ms", result.duration_ms.into()),
-            (
-                "summary",
-                result.summary.chars().take(512).collect::<String>().into(),
-            ),
-        ]),
-    );
+    let mut fields = J::from_pairs([
+        ("phase", phase.into()),
+        ("exit", (result.exit_code as i64).into()),
+        ("kind", format!("{:?}", result.oracle_kind).into()),
+        ("tests", result.test_count.map(J::from).unwrap_or(J::Null)),
+        ("duration_ms", result.duration_ms.into()),
+        ("passed", result.passed.into()),
+        ("cmd_id", crate::intelligence::fingerprint(cmd).into()),
+        (
+            "summary",
+            result.summary.chars().take(512).collect::<String>().into(),
+        ),
+    ]);
+    if let Some(lin) = lineage {
+        lin.stamp(&mut fields);
+    }
+    cfg.execution.event("verification", fields);
     Ok(result)
 }
 
@@ -177,6 +193,7 @@ pub fn challenge(
     diff: &str,
     cmd: &str,
     ops: Option<&Vec<PatchOp>>,
+    lineage: Option<&CandidateLineage>,
 ) -> Result<Option<OracleResult>, String> {
     let regression = ops.map(|o| regression_command(cfg, o, cmd)).transpose()?;
     for (phase, command, tests) in [
@@ -192,7 +209,7 @@ pub fn challenge(
                 }
                 wt.apply_ops(tests)?;
             }
-            let result = check(cfg, wt.dir(), command, phase)?;
+            let result = check_with_lineage(cfg, wt.dir(), command, phase, lineage)?;
             if !result.passed {
                 return Ok(Some(result));
             }
@@ -201,26 +218,39 @@ pub fn challenge(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn candidate(
     cfg: &SwarmConfig,
     wt: &WorktreeSandbox,
     root: &Path,
     base: &str,
+    base_tree: &str,
     cmd: &str,
     paths: &[String],
     tests: Option<&Vec<PatchOp>>,
-) -> Result<(String, OracleResult), String> {
+    explicit_rev: Option<(&str, Option<&str>)>,
+) -> Result<(String, OracleResult, CandidateLineage), String> {
     let diff = wt.diff_paths(paths)?;
     if diff.trim().is_empty() {
         return Err("no source change".into());
     }
-    let mut result = check(cfg, wt.dir(), cmd, "candidate")?;
+    let (candidate_rev, parent_rev) = match explicit_rev {
+        Some((rev, parent)) => (rev.to_string(), parent.map(str::to_string)),
+        None => (cfg.execution.next_candidate_rev(), None),
+    };
+    let lineage = CandidateLineage {
+        candidate_rev,
+        parent_rev,
+        base_tree: base_tree.to_string(),
+        patch_sha256: finalize::pinned_patch_sha256(base_tree, &diff),
+    };
+    let mut result = check_with_lineage(cfg, wt.dir(), cmd, "candidate", Some(&lineage))?;
     if result.passed {
-        if let Some(failed) = challenge(cfg, root, base, &diff, cmd, tests)? {
+        if let Some(failed) = challenge(cfg, root, base, &diff, cmd, tests, Some(&lineage))? {
             result = failed;
         }
     }
-    Ok((diff, result))
+    Ok((diff, result, lineage))
 }
 
 pub fn replay(
@@ -229,14 +259,41 @@ pub fn replay(
     base: &str,
     diff: &str,
     cmd: &str,
+    lineage: Option<&CandidateLineage>,
 ) -> Result<OracleResult, String> {
     let wt = WorktreeSandbox::create_at_ref(root, "replay", base)?;
     worktree::apply_diff_to_repo(wt.dir(), diff)?;
-    let result = check(cfg, wt.dir(), cmd, "final_replay")?;
+    let result = check_with_lineage(cfg, wt.dir(), cmd, "final_replay", lineage)?;
     if !result.passed {
         return Err(format!("clean replay failed: {}", result.summary));
     }
     Ok(result)
+}
+
+/// Match indexed reverse imports or calls, including a sibling target calling
+/// another target. A file's own inline tests must never count as its caller.
+pub fn has_non_test_caller(graph: &RepoGraph, targets: &[String]) -> bool {
+    targets.iter().any(|target| {
+        let Some(file) = graph.files.get(target) else {
+            return false;
+        };
+        let stem = Path::new(target).file_stem().and_then(|s| s.to_str());
+        let names: Vec<_> = file
+            .symbols
+            .iter()
+            .filter_map(crate::intelligence::symbol_name)
+            .collect();
+        graph.files.iter().any(|(path, other)| {
+            path != target
+                && other.language == file.language
+                && !finalize::is_test_path(path)
+                && (other
+                    .imports
+                    .iter()
+                    .any(|i| Some(i.as_str()) == stem || i == target)
+                    || names.iter().any(|name| other.calls.contains_key(*name)))
+        })
+    })
 }
 
 // A file importing a sibling that no other target imports is a likely entry point.
@@ -565,7 +622,8 @@ mod policy_tests {
     #[test]
     fn audit_settings_preserve_default_and_reject_unknown_modes() {
         let mut cfg = SwarmConfig::default();
-        assert_eq!(cfg.audit_policy(), "repair");
+        assert_eq!(cfg.audit_policy(), "off");
+        assert!(!cfg.enable_auditor);
         for mode in ["off", "observe", "gate", "repair"] {
             cfg.set_audit_policy(mode).unwrap();
             assert_eq!(cfg.audit_policy(), mode);

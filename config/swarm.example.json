@@ -11,7 +11,7 @@
   "oracle_timeout_s": 120,
   "enable_planner": true,
   "enable_tdd": false,
-  "enable_auditor": true,
+  "enable_auditor": false,
   "enable_lsp": false,
   "jev_model": "typesafe/jev-1.16",
   "jev_convergence_threshold": 0.45,

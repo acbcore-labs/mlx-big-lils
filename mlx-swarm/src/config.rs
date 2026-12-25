@@ -135,7 +135,7 @@ impl Default for SwarmConfig {
             caller_advisory: false,
             caller_check: false,
             enable_tdd: false,
-            enable_auditor: true,
+            enable_auditor: false,
             enable_lsp: false,
             auto_tier: true,
             fast_attempts: 1,

@@ -45,7 +45,7 @@ fn print_usage() {
          \x20 --budget-tokens <N>   Shared MLX completion token limit\n\
          \x20 --memory-mb <N>       Stop scheduling at this host memory usage (MiB)\n\
          \x20 --challenge <CMD>     Additional independent verification command\n\
-         \x20 --workers <N>         Parallel git worktree workers (default: 3; 1-file escalates 1->3)\n\
+         \x20 --workers <N>         Parallel git worktree workers (default: 3; single forces 1)\n\
          \x20 --quorum <N>          Early-stop once N workers pass oracle (default: 0 = run all)\n\
          \x20 --max-repairs <N>     Max compiler repair turns per worker (default: 3)\n\
          \x20 --deep                Enable Meso milestone decomposition on isolated staging worktree\n\
@@ -61,8 +61,8 @@ fn print_usage() {
          \x20 --caller-check        Generate a standalone caller regression (Python/Rust/C++)\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip Architect Planner (requires --file)\n\
-         \x20 --audit-policy MODE  off | observe (nonblocking) | gate | repair (default)\n\
-         \x20 --caller-check-mode MODE  off | advisory (allow inconclusive base) | required\n\
+         \x20 --audit-policy MODE  off (default) | observe (nonblocking) | gate | repair (opt-in)\n\
+         \x20 --caller-check-mode MODE  off | advisory (skip if no non-test caller, allow inconclusive base) | required (always enforce)\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
          \x20 --jev                 Opt into configured Jev with non-legacy strategies\n\
          \x20 --offline             Force offline mode (skip Jev even if key is set)\n\
@@ -495,6 +495,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("Mechanical Pin Violations:");
         for v in &outcome.pin_violations {
             println!("  - {v}");
+        }
+    }
+    if !outcome.stages.is_empty() {
+        println!("Stages (stage | ran | fell back | reason):");
+        for s in &outcome.stages {
+            println!(
+                "  {} | {} | {} | {}",
+                s.name,
+                if s.ran { "yes" } else { "no" },
+                if s.fell_back { "yes" } else { "no" },
+                s.reason
+            );
         }
     }
     if let Some(ref pf) = outcome.patch_file {

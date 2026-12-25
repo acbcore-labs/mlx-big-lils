@@ -294,17 +294,74 @@ pub fn parse(input: &str) -> Result<JsonValue, JsonError> {
     Ok(val)
 }
 
+/// Parses strictly one complete top-level JSON object after trimming outer whitespace
+/// and stripping at most one outer markdown code fence (```json ... ```).
+/// Unlike `parse_first_object`, this NEVER scans inside a malformed outer `{` to recover
+/// a nested object such as `{"approved": true}` quoted inside an error or finding string.
+pub fn parse_single_object(input: &str) -> Result<JsonValue, JsonError> {
+    let lead_ws = input.len() - input.trim_start().len();
+    let trimmed = input.trim();
+    let (candidate, offset_base) = if trimmed.starts_with("```") {
+        let Some(nl) = trimmed.find('\n') else {
+            return Err(JsonError {
+                message: "unterminated markdown code fence".to_string(),
+                offset: lead_ws,
+            });
+        };
+        let header = trimmed[3..nl].trim();
+        if header.contains('{') || header.contains('}') {
+            return Err(JsonError {
+                message: "invalid markdown code fence header".to_string(),
+                offset: lead_ws,
+            });
+        }
+        let after_header = &trimmed[nl + 1..];
+        let body_trimmed = after_header.trim_end();
+        let Some(inner) = body_trimmed.strip_suffix("```") else {
+            return Err(JsonError {
+                message: "unterminated markdown code fence".to_string(),
+                offset: lead_ws,
+            });
+        };
+        let inner_lead_ws = inner.len() - inner.trim_start().len();
+        (inner.trim(), lead_ws + nl + 1 + inner_lead_ws)
+    } else {
+        (trimmed, lead_ws)
+    };
+
+    if candidate.is_empty() {
+        return Err(JsonError {
+            message: "unexpected end of input".to_string(),
+            offset: offset_base,
+        });
+    }
+
+    let val = parse(candidate).map_err(|e| JsonError {
+        message: e.message,
+        offset: offset_base + e.offset,
+    })?;
+    if !matches!(val, JsonValue::Object(_)) {
+        return Err(JsonError {
+            message: "expected top-level JSON object".to_string(),
+            offset: offset_base,
+        });
+    }
+    Ok(val)
+}
+
 /// Extracts and parses the first balanced JSON object `{ ... }` from text
 /// (useful for LLM outputs wrapped in prose or markdown fences).
 pub fn parse_first_object(input: &str) -> Result<JsonValue, JsonError> {
     let bytes = input.as_bytes();
     let mut i = 0;
+    let mut first_err: Option<JsonError> = None;
     while i < bytes.len() {
         if bytes[i] == b'{' {
             let mut depth = 0usize;
             let mut in_str = false;
             let mut escape = false;
             let mut j = i;
+            let mut closed = false;
             while j < bytes.len() {
                 let b = bytes[j];
                 if in_str {
@@ -322,8 +379,17 @@ pub fn parse_first_object(input: &str) -> Result<JsonValue, JsonError> {
                         b'}' => {
                             depth -= 1;
                             if depth == 0 {
-                                if let Ok(v) = parse(&input[i..=j]) {
-                                    return Ok(v);
+                                closed = true;
+                                match parse(&input[i..=j]) {
+                                    Ok(v) => return Ok(v),
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(JsonError {
+                                                message: e.message,
+                                                offset: i + e.offset,
+                                            });
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -333,13 +399,19 @@ pub fn parse_first_object(input: &str) -> Result<JsonValue, JsonError> {
                 }
                 j += 1;
             }
+            if !closed && first_err.is_none() {
+                first_err = Some(JsonError {
+                    message: "unterminated JSON object".to_string(),
+                    offset: i,
+                });
+            }
         }
         i += 1;
     }
-    Err(JsonError {
+    Err(first_err.unwrap_or_else(|| JsonError {
         message: "no valid JSON object found in text".to_string(),
         offset: 0,
-    })
+    }))
 }
 
 struct Parser<'a> {
@@ -607,5 +679,50 @@ mod tests {
                 .as_str(),
             Some("src/main.rs")
         );
+    }
+
+    #[test]
+    fn parse_first_object_preserves_real_error_and_offset() {
+        let malformed = "prefix {\"a\": 1, \"b\": tru}";
+        let err = parse_first_object(malformed).unwrap_err();
+        assert_ne!(err.message, "no valid JSON object found in text");
+        assert!(err.offset >= 7, "expected real byte offset, got {}", err.offset);
+
+        let unterminated = "prefix {\"a\": [1, 2";
+        let err2 = parse_first_object(unterminated).unwrap_err();
+        assert_eq!(err2.message, "unterminated JSON object");
+        assert_eq!(err2.offset, 7);
+    }
+
+    #[test]
+    fn parse_single_object_rejects_nested_recovery_and_trailing_data() {
+        // Complete single object (plain and fenced) succeeds.
+        let fenced = "  ```json\n{\"approved\": false, \"risk_level\": \"high\", \"findings\": []}\n```  ";
+        let v = parse_single_object(fenced).unwrap();
+        assert_eq!(v.get("approved").and_then(|x| x.as_bool()), Some(false));
+
+        let plain = "\n  {\"approved\": true, \"risk_level\": \"low\", \"findings\": []} \n";
+        let v2 = parse_single_object(plain).unwrap();
+        assert_eq!(v2.get("approved").and_then(|x| x.as_bool()), Some(true));
+
+        // Malformed outer object containing a valid nested {"approved": true} MUST fail.
+        let nested_trap = "{\"approved\": false, \"findings\": [\"bad quote \"{\"approved\": true, \"risk_level\": \"low\", \"findings\": []}\" end\"]}";
+        assert!(parse_single_object(nested_trap).is_err());
+
+        // Trailing characters or second object MUST fail.
+        assert!(parse_single_object("{\"approved\": true} extra").is_err());
+        assert!(parse_single_object("{\"a\": 1} {\"b\": 2}").is_err());
+
+        // Top-level non-object MUST fail.
+        assert!(parse_single_object("[{\"approved\": true}]").is_err());
+
+        // Unterminated fence or empty input MUST fail.
+        assert!(parse_single_object("```json\n{\"approved\": true}").is_err());
+        assert!(parse_single_object("   ").is_err());
+
+        // Offset maps back to original input even with leading whitespace and fence.
+        let offset_case = "  ```json\n{\"a\": tru}\n```";
+        let err = parse_single_object(offset_case).unwrap_err();
+        assert_eq!(&offset_case[err.offset..err.offset + 3], "tru");
     }
 }

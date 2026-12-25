@@ -84,10 +84,10 @@ Use `--audit-policy` (JSON `audit_policy`) or the legacy auditor switch. Choose 
 
 | Policy | Winner review | Effect |
 |---|---|---|
-| `off` | None | Same as `--no-auditor`. The independent judge still applies. |
+| `off` | None (default) | Same as `--no-auditor`. The independent judge still applies. |
 | `observe` | One | Logs findings, disables audit enforcement and skips lesson capture. A veto can still be applied with `--apply`. Use only for evaluation in disposable repositories. |
 | `gate` | One | Vetoes and unavailable reviews block application. No post-review repair. |
-| `repair` | Existing default | A veto or judge rejection can trigger one repair followed by fresh verification and review. |
+| `repair` | Opt-in | A veto or judge rejection can trigger one repair followed by fresh verification and review. |
 
 Observation consumes time and tokens from the same budget. The report records the initial review in `winner_audit` and the enforced result in `audit`. Observation reports the latter as `disabled`. Deep runs use the existing cumulative review and reject observation mode.
 

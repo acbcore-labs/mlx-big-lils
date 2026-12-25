@@ -33,7 +33,10 @@ def check_report(row, report, flags):
     require(not cap or report["charged_tokens"] <= cap, f"{label} over token limit")
     if "--caller-check" in flags:
         require(settings.get("caller_check"), f"{label} caller check missing")
-    from run_pilot import policy_metrics
+    from run_pilot import inference_metrics, policy_metrics
+    for key, value in inference_metrics(events).items():
+        if key in row:
+            require(row[key] == value, f"{label} {key} receipt mismatch")
     for key, value in policy_metrics(events).items():
         if key in row:
             require(row[key] == value, f"{label} {key} receipt mismatch")
@@ -51,6 +54,15 @@ def check_report(row, report, flags):
         require(settings.get("caller_check_mode") == mode and settings.get("caller_check") == (mode != "off"),
                 f"{label} caller mode mismatch")
     skipped = [i for i, e in enumerate(events) if e["event"] == "caller_inconclusive"]
+    omitted = [i for i, e in enumerate(events) if e["event"] == "caller_skipped"]
+    if omitted:
+        require(len(omitted) == 1 and not skipped and "--caller-check" not in flags
+                and settings.get("caller_check_mode") == "advisory"
+                and settings.get("caller_check") and not settings.get("tdd") and not settings.get("deep")
+                and events[omitted[0]].get("reason") == "no_non_test_caller"
+                and not any(e.get("phase") in ("regression_red", "regression_green") for e in events)
+                and not any(e.get("phase") == "candidate" for e in events[:omitted[0]]),
+                f"{label} invalid caller skip")
     if skipped:
         require(len(skipped) == 1 and settings.get("caller_check_mode") == "advisory"
                 and settings.get("caller_check") and not settings.get("tdd")
@@ -82,7 +94,7 @@ def check_report(row, report, flags):
         require(report["solved"], f"{label} unapproved application")
         phases = [(e["phase"], e["exit"]) for e in events if e["event"] == "verification"]
         expected = ["candidate", "final_replay"]
-        if (settings.get("caller_check") and not skipped) or settings.get("tdd"):
+        if (settings.get("caller_check") and not skipped and not omitted) or settings.get("tdd"):
             reds = [i for i, (phase, _) in enumerate(phases) if phase == "regression_red"]
             require(reds and phases[reds[-1]][1] in (1, 101, 134), f"{label} missing failing base check")
             phases = phases[reds[-1] + 1:]

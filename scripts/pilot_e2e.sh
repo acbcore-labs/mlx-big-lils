@@ -35,8 +35,26 @@ case "${2:-full}" in
              --arm "adaptive_repair:--strategy adaptive --audit-policy repair $flags"
              --arm "adaptive_caller:--strategy adaptive --audit-policy gate --caller-check-mode advisory $flags")
     fi ;;
-  *) echo "Expected full, reverse, callers, smoke, observe, policies or policy-smoke" >&2; exit 2 ;;
+  caller)
+    # Executable-verification screen (the E4 decision fired; audit arms stay off).
+    args=(--slice 24 --arm "$single" --arm "$adaptive"
+          --arm "single_caller:--strategy single --caller-check --caller-check-mode advisory $flags"
+          --arm "adaptive_caller:--strategy adaptive --caller-check --caller-check-mode advisory $flags") ;;
+  caller_required)
+    args=(--slice 24 --arm "$single" --arm "$adaptive"
+          --arm "adaptive_caller_required:--strategy adaptive --caller-check --caller-check-mode required $flags") ;;
+  tdd)
+    args=(--slice 24 --arm "$single" --arm "$adaptive"
+          --arm "adaptive_tdd:--strategy adaptive --tdd $flags") ;;
+  *) echo "Expected full, reverse, callers, smoke, observe, policies, policy-smoke, caller, caller_required or tdd" >&2; exit 2 ;;
 esac
+suite=benchmarks/pilot-24
+if [[ ${3:-} == --suite ]]; then
+  suite=${4:?Missing suite directory}
+  [[ -f "$suite/manifest.json" ]] || { echo "Missing suite manifest" >&2; exit 2; }
+  args+=(--suite "$suite")
+  shift 2
+fi
 if [[ ${3:-} == --dry-run ]]; then
   printf '%s\n' "$profile" "${args[@]}"
   exit 0
@@ -69,5 +87,5 @@ printf '{"profile":"%s","deep_model":"%s","prompt_cache_size":2,"port":%s}\n' \
   "$profile" "$model" "$port" > "$dest/models.json"
 python3 -u benchmarks/pilot-24/run_pilot.py --server-metadata "$dest/models.json" \
   --out-dir "$dest/results" --timeout 100 "${args[@]}"
-python3 benchmarks/pilot-24/check_results.py "$dest/results"
+python3 benchmarks/pilot-24/check_results.py "$dest/results" --suite "$suite"
 cat "$dest/results/SCORECARD.md"
