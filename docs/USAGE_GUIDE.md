@@ -27,6 +27,33 @@ Verify both tiers and Jev connectivity before running:
 ./mlx-swarm/target/release/mlx-swarm doctor
 ```
 
+### Tailscale serving and QLoRA
+
+Serving defaults to `127.0.0.1`. Replace `100.x.y.z` with the Mac's Tailscale IP or another trusted local address. Restrict access to trusted clients.
+
+```bash
+MLX_HOST=100.x.y.z make serve-solo-9b
+```
+
+Clients send OpenAI-compatible requests to `http://100.x.y.z:8080/v1/chat/completions`. Stop the server with Ctrl-C before training on a 16 GB Mac.
+
+Put `train.jsonl`, `valid.jsonl` and a held-out `test.jsonl` in the data directory. Each line contains one chat example.
+
+```json
+{"messages":[{"role":"user","content":"What is 2 + 2?"},{"role":"assistant","content":"4"}]}
+```
+
+The default QLoRA run uses cached 4-bit Qwen3.5-9B with gradient checkpointing, batch size 1 and 300 iterations. Set `MLX_LORA_ADAPTER_PATH` to change the training and evaluation directory.
+
+```bash
+export MLX_LORA_DATA=./data
+make train-lora
+make test-lora
+
+# Serve the unfused adapter with the same base model on the Deep tier
+MLX_HOST=100.x.y.z MLX_ADAPTER_PATH=./adapters/custom-v1 make serve-solo-9b
+```
+
 ---
 
 ## 2. Core Recipes (Copy-Paste Examples)

@@ -3,7 +3,10 @@
 # Enforces HF_HUB_OFFLINE=1 by default so it NEVER burns hotspot data,
 # bounds prompt cache RAM (--prompt-cache-size 4), and writes `.mlx-swarm/servers.json`.
 #
+# MLX_HOST defaults to 127.0.0.1. Set it to a local Tailscale IP (100.x.y.z) for remote access.
+# MLX_ADAPTER_PATH optionally loads an unfused adapter on the Deep tier only.
 # Usage:
+#   MLX_HOST=100.x.y.z MLX_ADAPTER_PATH=./adapters/custom-v1 ./scripts/start_servers.sh solo-9b
 #   ./scripts/start_servers.sh                  # Default: cached today (gemma-4-e2b :8080 + Qwen3.5-2B :8081, ~3.7 GB)
 #   ./scripts/start_servers.sh single-2b        # Ultra-light: Qwen3.5-2B only on :8080 (~1.2 GB)
 #   ./scripts/start_servers.sh wifi-9b          # Daily driver (after WiFi pull): Qwen3.5-9B :8080 + Qwen3.5-2B :8081 (~7.0 GB)
@@ -14,6 +17,17 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MLX_SERVER="$ROOT_DIR/mlx-2b-bench/.venv/bin/mlx_lm.server"
+
+if [[ -z "${MLX_HOST-127.0.0.1}" ]]; then
+  echo "error: MLX_HOST cannot be empty" >&2
+  exit 1
+fi
+HOST="${MLX_HOST:-127.0.0.1}"
+DEEP_ADAPTER_PATH="${MLX_ADAPTER_PATH:-}"
+if [[ -n "$DEEP_ADAPTER_PATH" && ! -d "$DEEP_ADAPTER_PATH" ]]; then
+  echo "error: MLX_ADAPTER_PATH directory not found: $DEEP_ADAPTER_PATH" >&2
+  exit 1
+fi
 
 if [[ ! -x "$MLX_SERVER" ]]; then
   echo "error: mlx_lm.server not found at $MLX_SERVER" >&2
@@ -65,9 +79,14 @@ export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 unset HF_HUB_ENABLE_HF_TRANSFER || true
 
 # Check whether mlx_lm.server supports --prompt-cache-size
-CACHE_ARGS=()
+SERVER_ARGS=(--host "$HOST")
 if "$MLX_SERVER" --help 2>&1 | grep -q -- "--prompt-cache-size"; then
-  CACHE_ARGS=(--prompt-cache-size "$PROMPT_CACHE_SIZE")
+  SERVER_ARGS+=(--prompt-cache-size "$PROMPT_CACHE_SIZE")
+fi
+
+DEEP_ARGS=("${SERVER_ARGS[@]}")
+if [[ -n "$DEEP_ADAPTER_PATH" ]]; then
+  DEEP_ARGS+=(--adapter-path "$DEEP_ADAPTER_PATH")
 fi
 
 PIDS=()
@@ -81,13 +100,13 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Starting Deep Tier ($DEEP_MODEL) on 127.0.0.1:${DEEP_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
-"$MLX_SERVER" --model "$DEEP_MODEL" --host 127.0.0.1 --port "$DEEP_PORT" "${CACHE_ARGS[@]}" &
+echo "Starting Deep Tier ($DEEP_MODEL) on $HOST:${DEEP_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
+"$MLX_SERVER" --model "$DEEP_MODEL" --port "$DEEP_PORT" "${DEEP_ARGS[@]}" &
 PIDS+=($!)
 
 if [[ "$SINGLE_TIER" -eq 0 ]]; then
-  echo "Starting Fast Tier ($FAST_MODEL) on 127.0.0.1:${FAST_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
-  "$MLX_SERVER" --model "$FAST_MODEL" --host 127.0.0.1 --port "$FAST_PORT" "${CACHE_ARGS[@]}" &
+  echo "Starting Fast Tier ($FAST_MODEL) on $HOST:${FAST_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
+  "$MLX_SERVER" --model "$FAST_MODEL" --port "$FAST_PORT" "${SERVER_ARGS[@]}" &
   PIDS+=($!)
 fi
 
@@ -95,8 +114,8 @@ wait_for_port() {
   local port="$1"
   local label="$2"
   for _ in $(seq 1 60); do
-    if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
-      echo "  [READY] $label listening on 127.0.0.1:${port}"
+    if nc -z "$HOST" "$port" >/dev/null 2>&1; then
+      echo "  [READY] $label listening on $HOST:${port}"
       return 0
     fi
     sleep 1
@@ -114,19 +133,27 @@ if [[ "$SINGLE_TIER" -eq 1 ]]; then
   FAST_PORT="$DEEP_PORT"
 fi
 mkdir -p "$ROOT_DIR/.mlx-swarm"
-cat > "$ROOT_DIR/.mlx-swarm/servers.json" <<EOF
-{
-  "profile": "$PROFILE",
-  "prompt_cache_size": $PROMPT_CACHE_SIZE,
-  "deep_host": "127.0.0.1",
-  "deep_port": $DEEP_PORT,
-  "deep_model": "$DEEP_MODEL",
-  "fast_host": "127.0.0.1",
-  "fast_port": $FAST_PORT,
-  "fast_model": "$FAST_MODEL",
-  "single_tier": $( [[ "$SINGLE_TIER" -eq 1 ]] && echo "true" || echo "false" )
-}
-EOF
+python3 - "$PROFILE" "$PROMPT_CACHE_SIZE" "$HOST" "$DEEP_PORT" "$DEEP_MODEL" \
+  "$DEEP_ADAPTER_PATH" "$FAST_PORT" "$FAST_MODEL" "$SINGLE_TIER" \
+  > "$ROOT_DIR/.mlx-swarm/servers.json" <<'PYTHON'
+import json
+import sys
+
+profile, cache, host, deep_port, deep_model, adapter, fast_port, fast_model, single = sys.argv[1:]
+json.dump({
+    "profile": profile,
+    "prompt_cache_size": int(cache),
+    "deep_host": host,
+    "deep_port": int(deep_port),
+    "deep_model": deep_model,
+    "deep_adapter_path": adapter,
+    "fast_host": host,
+    "fast_port": int(fast_port),
+    "fast_model": fast_model,
+    "single_tier": single == "1",
+}, sys.stdout, indent=2)
+print()
+PYTHON
 
 echo ""
 echo "Servers live (metadata written to .mlx-swarm/servers.json). Press Ctrl-C to stop."

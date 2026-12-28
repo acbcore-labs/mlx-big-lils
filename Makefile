@@ -3,7 +3,7 @@ SWARM_DIR := mlx-swarm
 SWARM_BIN := $(SWARM_DIR)/target/release/mlx-swarm
 VENV_PY := mlx-2b-bench/.venv/bin/python
 
-.PHONY: help build test clippy fmt doctor serve-today serve-2b serve-solo-9b serve-solo-12b pilot-compare serve-wifi-9b serve-wifi-12b bench-offline clean
+.PHONY: train-lora test-lora help build test clippy fmt doctor serve-today serve-2b serve-solo-9b serve-solo-12b pilot-compare serve-wifi-9b serve-wifi-12b bench-offline clean
 
 help:
 	@echo "mlx-big-lils — Local Apple Silicon MLX Coding Swarm"
@@ -13,6 +13,8 @@ help:
 	@echo "  make clippy          Run strict clippy lints (-D warnings)"
 	@echo "  make fmt             Format Rust code with rustfmt"
 	@echo "  make doctor          Run zero-download hardware, toolchain & cache check"
+	@echo "  make train-lora      Train an adapter using MLX_LORA_DATA"
+	@echo "  make test-lora       Evaluate an adapter on test.jsonl"
 	@echo "  make serve-today     Start 2-tier cached servers (gemma-4-e2b :8080 + Qwen3.5-2B :8081)"
 	@echo "  make serve-2b        Start ultra-light single-tier Qwen3.5-2B on :8080"
 	@echo "  make serve-solo-9b   Start only Qwen3.5-9B (:8080)"
@@ -53,6 +55,12 @@ audit: build
 
 notes: build
 	@$(SWARM_BIN) notes --repo .
+
+train-lora:
+	@./scripts/train_lora.sh train
+
+test-lora:
+	@./scripts/train_lora.sh test
 
 serve-today:
 	@./scripts/start_servers.sh today
