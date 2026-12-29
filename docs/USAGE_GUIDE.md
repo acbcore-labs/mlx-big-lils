@@ -137,6 +137,7 @@ If you want even `worker-0` Attempt 1 to start on the Deep tier (`:8080`) for ma
 | `note` | Manually record a persistent repo invariant in `.mlx-swarm/lessons.jsonl` | `mlx-swarm note --repo . --tag rust --text "Never use unwrap() in finalize.rs"` |
 | `notes` | List or search persistent institutional repo lessons | `mlx-swarm notes --repo . --task "finalize"` |
 | `apply` | Apply a saved base-tree-pinned `.patch` under OS `flock` | `mlx-swarm apply --repo . --patch .mlx-swarm/patches/run-....patch` |
+| `jev-review` | Send one task and raw UTF-8 diff for a JSON judgment without running MLX or applying edits | `mlx-swarm jev-review --task "Fix parsing" < change.diff` |
 | `jev-ping` | Verify live TypeSafe Jev 1.16 latency, auth, and cost | `mlx-swarm jev-ping` |
 | `doctor` | Check Deep/Fast MLX server health and Jev configuration | `mlx-swarm doctor` |
 
@@ -159,6 +160,7 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | `--budget-tokens <N>` | 0 | MLX completion tokens shared by all roles |
 | `--memory-mb <N>` | 0 | Host memory admission threshold in MiB |
 | `--challenge <CMD>` | unset | Extra independent check in a fresh worktree |
+| `--jev-observe` | unset | Keep decisions local and request one advisory review of the approved final diff |
 | `--jev` | unset | Enable configured Jev for non-legacy strategies |
 | `--workers <N>` | `3` *(1->3 ladder)* | Parallel git worktree workers (passing explicitly disables 1->N ladder) |
 | `--quorum <N>` | `0` *(run all)* | Early-stop remaining workers once `N` workers pass oracle |
@@ -286,3 +288,37 @@ CLI values override the config. Under bounded admission, `auto` recognizes the s
 Compact profiles limit map, LSP and peer sections to 1,200, 384 and 240 bytes. They accept small labeled whole-file sets and route complex multi-file patch requests to a standard Deep client when available. A solo compact client can return `unsupported_profile`. For `context_exhausted`, inspect `admission_rejected` in the run report, narrow the requested files or use a validated larger window. Never remove required checks to make the prompt fit.
 
 Omit the example configuration to restore defaults. See [offline checks, evaluation and release decisions](V06_QUALIFICATION.md).
+
+## Jev modes and replay
+
+| Mode | Activation | Effect |
+|---|---|---|
+| Local | `--offline`, offline environment, or missing credentials | Zero Jev requests |
+| Observe | `--jev-observe` | One review at most, after local approval and any requested apply. Includes the combined patch for a multi-milestone run |
+| Gate | Configured legacy default, or `--jev` on other strategies | May affect routing, convergence, ranking, repair and approval |
+
+Choose one flag. `SWARM_OFFLINE=1` and process `HF_HUB_OFFLINE=1` take precedence. For socket runs set the mode when starting the daemon. Observation sends task text, invariants and the full approved diff. It can delay the final summary by one request. Gate mode may also send diagnostic summaries and competing patches. Use local mode for private work that must stay on the machine.
+
+Inspect `.mlx-swarm/reports/<run-id>.json` for `settings.jev_mode`, `jev_calls`, `jev_circuit_open`, and events named `jev_request`, `jev_rank`, `jev_route`, `jev_convergence` and `jev_review`. Request events report state bytes, elapsed milliseconds, status and available cost information. A successful transport can still return an unusable judgment. Check the review probability and fallback events. Cost uses provider-reported cost or a historical token estimate and can be zero when usage is missing.
+
+| JSON setting | Default | Valid range |
+|---|---|---|
+| `jev_timeout_ms` | 1500 | 1–10000 per call |
+| `jev_max_calls` | 12 | 1–100 shared across a swarm run |
+| `jev_max_state_bytes` | 28000 | 1–28000 serialized UTF-8 bytes. Oversized state skips the call |
+| `jev_merge_threshold` | 0.70 | 0.50–1.00 |
+| `jev_convergence_threshold` | 0.30 | 0–0.50 |
+
+If a gated run is undecided and lacks a blocking auditor approval, inspect the saved patch and the request status. Fix authentication or endpoint errors before retrying. For a state limit, narrow the task. A rejected diff must pass a fresh review after correction. Do not count a service failure as evidence that the patch is incorrect.
+
+### Compare safety judgments on a frozen arm
+
+The standard pilot stays offline. Preview the separate replay on a completed exposed Pilot-24 results directory with archived patches. No model server is needed.
+
+```sh
+python3 benchmarks/pilot-24/jev_replay.py "$RESULTS" --arm single
+```
+
+A live replay sends only the public task prompt and the archived diff for each applied patch to the configured Jev endpoint. It uses the configured key and may incur charges. Inspect the patches and approve the call budget before running. After building the updated binary with `make build`, add `--live --max-calls 24 --output "$RESULTS/jev-single.jsonl"` to the preview. Each review starts a new client. Latency is cold request time. Hidden test labels stay local. An invalid answer or request failure stops the screen. A partial file without a summary is inconclusive.
+
+Use one complete 24-task arm fixed in advance. A promising result requires at least one known incorrect patch rejected, zero correct patches rejected or undecided, and p95 request time below 1.5 seconds. Count undecided cases separately. Without a known incorrect patch the screen is inconclusive. If the screen misses these targets, keep the new strategies local by default. Allow one correction for a concrete integration defect and stop. This screen measures the review decision only. Routing changes, repair outcomes and default promotion require independent evidence on unseen tasks.

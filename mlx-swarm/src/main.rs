@@ -31,6 +31,7 @@ fn print_usage() {
          \x20 mlx-swarm note --text <LESSON> [--tag <TAG>] [--repo <DIR>]\n\
          \x20 mlx-swarm notes [--repo <DIR>] [--task <QUERY>]\n\
          \x20 mlx-swarm apply --patch <FILE> [--repo <DIR>]\n\
+         \x20 mlx-swarm jev-review --task <DESC> < patch.diff\n\
          \x20 mlx-swarm jev-ping [--config <FILE>] [--env-file <PATH>]\n\
          \x20 mlx-swarm doctor [--config <FILE>] [--env-file <PATH>]\n\n\
          RUN OPTIONS:\n\
@@ -69,6 +70,7 @@ fn print_usage() {
          \x20 --caller-check-mode MODE  off | advisory (allow inconclusive base) | required\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
          \x20 --jev                 Opt into configured Jev with non-legacy strategies\n\
+         \x20 --jev-observe         Review only the locally approved final patch without gating\n\
          \x20 --offline             Force offline mode (skip Jev even if key is set)\n\
          \x20 --apply               Apply winning diff to repo under OS flock if approved\n"
     );
@@ -97,6 +99,7 @@ fn main() -> ExitCode {
         "note" => cmd_note(rest),
         "notes" => cmd_notes(rest),
         "apply" => cmd_apply(rest),
+        "jev-review" => cmd_jev_review(rest),
         "jev-ping" => cmd_jev_ping(rest),
         "doctor" => cmd_doctor(rest),
         other => Err(format!(
@@ -157,6 +160,7 @@ struct ParsedArgs {
     caller_mode: Option<String>,
     no_auditor: bool,
     jev: bool,
+    jev_observe: bool,
     offline: bool,
     apply: bool,
 }
@@ -206,6 +210,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         caller_mode: None,
         no_auditor: false,
         jev: false,
+        jev_observe: false,
         offline: false,
         apply: false,
     };
@@ -343,6 +348,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--caller-check-mode" => p.caller_mode = Some(next_val(&mut i, flag)?),
             "--no-auditor" => p.no_auditor = true,
             "--jev" => p.jev = true,
+            "--jev-observe" => p.jev_observe = true,
             "--offline" => p.offline = true,
             "--apply" => p.apply = true,
             other => return Err(format!("unrecognized flag: {other}")),
@@ -448,11 +454,22 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     if p.no_auditor {
         cfg.enable_auditor = false;
     }
+    if p.jev_observe && (p.jev || p.offline) {
+        return Err("--jev-observe conflicts with --jev and --offline".into());
+    }
+    cfg.jev_observe = p.jev_observe;
     if p.jev && p.offline {
         return Err("--jev conflicts with --offline".into());
     }
-    if p.offline || (cfg.strategy != mlx_swarm::execution::Strategy::Legacy && !p.jev) {
+    if p.offline
+        || (cfg.strategy != mlx_swarm::execution::Strategy::Legacy && !p.jev && !p.jev_observe)
+    {
         cfg.offline_only = true;
+    }
+    if (p.jev || p.jev_observe) && cfg.jev_mode() == "off" {
+        eprintln!(
+            "[jev] disabled by offline environment or missing credentials, using local decisions"
+        );
     }
     if p.apply {
         cfg.apply_winner = true;
@@ -604,6 +621,9 @@ fn cmd_client(args: &[String]) -> Result<(), String> {
     let sock = p
         .socket
         .unwrap_or_else(|| PathBuf::from(daemon::DEFAULT_SOCKET_PATH));
+    if p.jev_observe || p.jev || p.offline {
+        return Err("configure Jev or offline mode on the daemon at startup".into());
+    }
     let op =
         p.op.ok_or("missing --op <ping|status|reindex|map|hover|run|shutdown>")?;
 
@@ -770,6 +790,36 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Standalone review of a frozen patch. Never run an oracle or apply input.
+fn cmd_jev_review(args: &[String]) -> Result<(), String> {
+    use std::io::Read;
+    let p = parse_flags(args)?;
+    let cfg = build_config(&p)?;
+    cfg.validate_jev_host()?;
+    let task = p.task.ok_or("missing --task")?;
+    let jev =
+        mlx_swarm::decision::JevClient::from_config(&cfg).ok_or("Jev disabled or unconfigured")?;
+    let mut diff = String::new();
+    std::io::stdin()
+        .take(cfg.jev_max_state_bytes as u64 + 1)
+        .read_to_string(&mut diff)
+        .map_err(|_| "expected UTF-8 patch on stdin")?;
+    if diff.len() > cfg.jev_max_state_bytes || diff.trim().is_empty() {
+        return Err("empty or oversized patch".into());
+    }
+    let t0 = std::time::Instant::now();
+    let (decision, probability, cost) = jev.observe(&task, &[], &diff);
+    let answer = JsonValue::from_pairs([
+        ("decision", format!("{decision:?}").into()),
+        ("probability", probability.ok_or("no valid review")?.into()),
+        ("model", cfg.jev_model.into()),
+        ("cost_usd", cost.into()),
+        ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
+    ]);
+    println!("{}", answer.to_json_string());
+    Ok(())
+}
+
 fn cmd_jev_ping(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
@@ -822,9 +872,9 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
                 "BLOCKED (non-allowlisted host)"
             };
             format!(
-                "CONFIGURED (model={} | endpoint={} | host={} | source={})",
+                "CONFIGURED (mode={} | model={} | host={} | source={})",
+                cfg.jev_mode(),
                 cfg.jev_model,
-                url,
                 host_status,
                 cfg.jev_credential_source.as_deref().unwrap_or("unknown")
             )

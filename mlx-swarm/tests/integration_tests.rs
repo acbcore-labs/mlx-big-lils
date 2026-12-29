@@ -319,6 +319,14 @@ fn dotenv_never_exfiltrates_key_to_repo_url() {
         "https://evil.example.com/steal"
     ));
 
+    for url in [
+        "http://api.typesafe.ai/v1/systemone",
+        "https://api.typesafe.ai:443@other.invalid/v1/systemone",
+        "https://api.typesafe.ai:8080/v1/systemone",
+    ] {
+        assert!(!config::is_allowed_jev_host(url));
+    }
+
     let mut cfg = SwarmConfig {
         jev_api_key: Some("secret-dummy".to_string()),
         jev_api_url: Some("https://evil.example.com/steal".to_string()),
@@ -559,6 +567,13 @@ fn mechanical_pins_and_region_splice_behave_deterministically() {
 fn try_start_mock_mlx_server(
     patch_calls: Arc<AtomicUsize>,
 ) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
+    start_mock_http(move |body| handle_chat_completion(body, &patch_calls))
+}
+
+fn start_mock_http(
+    handler: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
+    let handler = Arc::new(handler);
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -576,7 +591,7 @@ fn try_start_mock_mlx_server(
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let calls = Arc::clone(&patch_calls);
+                    let respond = Arc::clone(&handler);
                     thread::spawn(move || {
                         stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -615,7 +630,7 @@ fn try_start_mock_mlx_server(
                             r#"{"object":"list","data":[{"id":"mock-mlx-model"}]}"#.to_string()
                         } else if let Some(body_idx) = req_str.find("\r\n\r\n") {
                             let body = &req_str[body_idx + 4..];
-                            handle_chat_completion(body, &calls)
+                            respond(body)
                         } else {
                             r#"{"error":"bad request"}"#.to_string()
                         };
@@ -1575,4 +1590,321 @@ fn capacity_escalation_uses_deep_before_spending_fast_tokens() {
     assert!(out.applied && report.contains("\"escalate\""), "{report}");
     assert_eq!(report.matches("\"inference\"").count(), 1);
     fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+fn mock_jev(url: String) -> SwarmConfig {
+    SwarmConfig {
+        jev_api_key: Some("dummy-local-token".into()),
+        jev_api_url: Some(url),
+        allow_jev_host: true,
+        ..Default::default()
+    }
+}
+
+fn passing_patch(id: usize, diff: &str) -> CandidateReport {
+    CandidateReport {
+        id,
+        temperature: 0.0,
+        attempts: 1,
+        passed_oracle: true,
+        oracle_kind: OracleKind::TestsPassed,
+        test_count: Some(1),
+        warning_count: 0,
+        error_count: 0,
+        changed_paths: vec!["a.py".into()],
+        diff: diff.into(),
+        oracle_summary: "private raw output".into(),
+        pruned_reason: None,
+    }
+}
+
+#[test]
+fn jev_ranking_abstains_on_a_tie_and_gates_the_exact_fallback() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, stop, server) = start_mock_http(move |body| {
+        tx.send(body.to_string()).unwrap();
+        if body.contains("\"winner\"") {
+            r#"{"answers":{"winner":{"type":"choice","choice":"patch_1lines_0warn_w1","confidence":1,"probabilities":{"patch_1lines_0warn_w1":0.5,"patch_1lines_0warn_w2":0.5}}}}"#.into()
+        } else {
+            r#"{"answers":{"safe_to_merge":{"type":"noul","noul":0.1}},"usage":{"cost":0.001}}"#.into()
+        }
+    }).unwrap();
+    let client = mlx_swarm::decision::JevClient::from_config(&mock_jev(url)).unwrap();
+    let short = passing_patch(2, "+ok");
+    let candidates = [
+        passing_patch(1, "+longer"),
+        short.clone(),
+        passing_patch(3, "+ok"),
+    ];
+    let result = client.pick_winner("fix", &[], &candidates).unwrap();
+    assert_eq!(result.winner_id, Some(2));
+    assert_eq!(result.merge_decision, MergeDecision::Reject);
+    let ranked = rx.try_recv().unwrap();
+    assert!(!ranked.contains("private raw output") && !ranked.contains("0warn_w3"));
+    let safety = rx.try_recv().unwrap();
+    assert!(safety.contains("+ok") && !safety.contains("+longer"));
+    let dup = client
+        .pick_winner("fix", &[], &[short, passing_patch(4, "+ok")])
+        .unwrap();
+    assert_eq!(dup.merge_decision, MergeDecision::Reject);
+    assert!(rx.try_recv().unwrap().contains("selected_diff"));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(client.total_cost_usd(), 0.002);
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn jev_timeout_opens_shared_circuit_and_cannot_approve_the_fallback() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (url, stop, server) = start_mock_http(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        r#"{"answers":{"safe_to_merge":{"noul":1}}}"#.into()
+    })
+    .unwrap();
+    let mut cfg = mock_jev(url);
+    cfg.jev_timeout_ms = 100;
+    let start = Instant::now();
+    for _ in 0..2 {
+        let judge = mlx_swarm::decision::build_decision_engine(&cfg);
+        let v = judge
+            .pick_winner(
+                "fix",
+                &[],
+                &[passing_patch(0, "+short"), passing_patch(1, "+x")],
+            )
+            .unwrap();
+        assert_eq!(v.winner_id, Some(1));
+        assert_eq!(v.merge_decision, MergeDecision::Undecided);
+        assert_eq!(v.safe_to_merge_prob, None);
+    }
+    assert!(start.elapsed() < Duration::from_millis(450));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn jev_state_cap_deadline_and_reserved_safety_calls() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, stop, server) = start_mock_http(move |body| {
+        tx.send(body.to_string()).unwrap();
+        r#"{"answers":{"safe_to_merge":{"noul":0.95}}}"#.into()
+    })
+    .unwrap();
+    let mut cfg = mock_jev(url);
+    cfg.jev_max_calls = 1;
+    cfg.jev_max_state_bytes = 110;
+    let client = mlx_swarm::decision::JevClient::from_config(&cfg).unwrap();
+    assert!(client.route_task("fix typo", 1).unwrap().use_fast_tier);
+    let huge = passing_patch(0, &"🚀".repeat(40));
+    assert_eq!(
+        client
+            .pick_winner("fix", &[], &[huge])
+            .unwrap()
+            .merge_decision,
+        MergeDecision::Undecided
+    );
+    assert!(rx.try_recv().is_err());
+    let candidates = [passing_patch(0, "+x")];
+    assert_eq!(
+        client
+            .pick_winner("fix", &[], &candidates)
+            .unwrap()
+            .merge_decision,
+        MergeDecision::Accept
+    );
+    assert!(rx.try_recv().unwrap().contains("selected_diff"));
+    assert_eq!(
+        client
+            .pick_winner("fix", &[], &candidates)
+            .unwrap()
+            .merge_decision,
+        MergeDecision::Undecided
+    );
+    cfg.execution = Arc::new(mlx_swarm::execution::Execution::new(
+        mlx_swarm::execution::Limits {
+            seconds: 1,
+            ..Default::default()
+        },
+    ));
+    let client = mlx_swarm::decision::JevClient::from_config(&cfg).unwrap();
+    assert_eq!(
+        client
+            .pick_winner("fix", &[], &candidates)
+            .unwrap()
+            .merge_decision,
+        MergeDecision::Undecided
+    );
+    assert!(rx.try_recv().is_err());
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn jev_observation_is_post_decision_and_uncertainty_requires_real_audit() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (judge, halt, remote) = start_mock_http(move |body| {
+        tx.send(body.to_string()).unwrap();
+        if body.contains("steps") {
+            r#"{"answers":{"safe_to_merge":{"noul":0.01}}}"#.into()
+        } else {
+            r#"{"answers":{"safe_to_merge":{"noul":1.1}}}"#.into()
+        }
+    })
+    .unwrap();
+    for (name, observe, audit, offline, applied) in [
+        ("observe", true, "off", false, true),
+        ("blocked", false, "off", false, false),
+        ("advisory", false, "observe", false, false),
+        ("approved", false, "gate", false, true),
+        ("offline", true, "off", true, true),
+    ] {
+        let mut cfg = python_run_config(name, url.clone());
+        cfg.set_audit_policy(audit).unwrap();
+        cfg.jev_api_key = Some("dummy-local-token".into());
+        cfg.jev_api_url = Some(judge.clone());
+        cfg.allow_jev_host = true;
+        cfg.offline_only = offline;
+        cfg.auto_tier = false;
+        cfg.jev_observe = observe;
+        cfg.deep_decompose = observe;
+        let files = if observe {
+            vec!["a.py".into(), "b.py".into()]
+        } else {
+            vec!["a.py".into()]
+        };
+        let out =
+            swarm::execute_swarm(&cfg, if observe { "steps" } else { "fix a.py" }, &files).unwrap();
+        assert_eq!((out.solved, out.applied), (applied, applied), "{name}");
+        assert_eq!(
+            out.merge_decision,
+            if observe {
+                MergeDecision::Accept
+            } else {
+                MergeDecision::Undecided
+            }
+        );
+        let raw = fs::read_to_string(
+            cfg.repo_root
+                .join(format!(".mlx-swarm/reports/{}.json", out.run_id)),
+        )
+        .unwrap();
+        assert!(!raw.contains("dummy-local-token"));
+        let report = json::parse(&raw).unwrap();
+        assert_eq!(
+            report.get("jev_calls").unwrap().as_u64(),
+            Some(u64::from(!offline))
+        );
+        if !offline {
+            let body = rx.try_recv().unwrap();
+            assert!(body.contains("selected_diff"));
+            if observe {
+                assert!(
+                    body.contains("a.py") && body.contains("b.py") && body.contains("a returns 1")
+                );
+                assert!(raw.contains("\"decision\": \"Reject\""));
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    halt.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    remote.join().unwrap();
+}
+
+#[test]
+fn jev_review_cli_sends_only_the_supplied_task_and_diff_and_honors_offline() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, stop, server) = start_mock_http(move |body| {
+        tx.send(body.to_string()).unwrap();
+        r#"{"answers":{"safe_to_merge":{"type":"noul","noul":0.9}}}"#.into()
+    })
+    .unwrap();
+    let run = |offline: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mlx-swarm"));
+        cmd.env_clear()
+            .env("JEV_API_KEY", "local-test")
+            .env("JEV_API_URL", &url)
+            .args([
+                "jev-review",
+                "--env-file",
+                "/dev/null",
+                "--allow-jev-host",
+                "--task",
+                "test patch",
+            ]);
+        if offline {
+            cmd.env("SWARM_OFFLINE", "1");
+        }
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"+fix\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let result = run(false);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let answer = json::parse(&String::from_utf8(result.stdout).unwrap()).unwrap();
+    assert_eq!(answer.get("decision").unwrap().as_str(), Some("Accept"));
+    let request = json::parse(&rx.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        request.get("state"),
+        Some(
+            &json::parse(r#"{"task":"test patch","invariants":[],"selected_diff":"+fix\n"}"#)
+                .unwrap()
+        )
+    );
+    assert!(!run(true).status.success());
+    assert!(rx.try_recv().is_err());
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn jev_only_intervenes_with_clear_routing_and_progress_evidence() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, stop, server) = start_mock_http(move |body| {
+        tx.send(body.to_owned()).unwrap();
+        if body.contains("cross-file") {
+            r#"{"answers":{"fast_tier":{"noul":0.99},"multi_file":{"noul":0.95}}}"#.into()
+        } else if body.contains("converging") {
+            r#"{"answers":{"converging":{"noul":-1}}}"#.into()
+        } else {
+            r#"{"answers":{"fast_tier":{"noul":0.5},"multi_file":{"noul":0.5}}}"#.into()
+        }
+    })
+    .unwrap();
+    let client = mlx_swarm::decision::JevClient::from_config(&mock_jev(url)).unwrap();
+    assert!(!client.route_task("fix", 2).unwrap().use_fast_tier);
+    assert!(
+        !client
+            .check_convergence("same", "same")
+            .unwrap()
+            .should_continue
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(client.route_task("fix", 1).unwrap().use_fast_tier);
+    assert!(!client.route_task("cross-file", 1).unwrap().use_fast_tier);
+    assert!(
+        client
+            .check_convergence("type error", "missing helper")
+            .unwrap()
+            .should_continue
+    );
+    assert_eq!(rx.try_iter().count(), 3);
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
 }

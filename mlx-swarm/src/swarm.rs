@@ -69,6 +69,10 @@ pub fn execute_swarm(
 ) -> Result<SwarmOutcome, String> {
     let mut run = cfg.clone();
     run.execution = Arc::new(Execution::new(cfg.limits));
+    if run.jev_observe && run.validate_jev_host().is_err() {
+        eprintln!("[jev] invalid observation endpoint or credential, staying local");
+        run.offline_only = true;
+    }
     run.execution.event(
         "settings",
         J::from_pairs([
@@ -81,7 +85,16 @@ pub fn execute_swarm(
             ("audit", cfg.enable_auditor.into()),
             ("audit_policy", cfg.audit_policy().into()),
             ("caller_check_mode", cfg.caller_mode().into()),
-            ("offline", cfg.offline_only.into()),
+            ("offline", run.offline_only.into()),
+            ("jev_mode", run.jev_mode().into()),
+            ("jev_timeout_ms", cfg.jev_timeout_ms.into()),
+            ("jev_max_calls", cfg.jev_max_calls.into()),
+            ("jev_max_state_bytes", cfg.jev_max_state_bytes.into()),
+            ("jev_merge_threshold", cfg.jev_merge_threshold.into()),
+            (
+                "jev_convergence_threshold",
+                cfg.jev_convergence_threshold.into(),
+            ),
             ("deep", cfg.deep_decompose.into()),
             ("edit_mode", format!("{:?}", cfg.edit_mode).into()),
             ("tdd", cfg.enable_tdd.into()),
@@ -362,6 +375,7 @@ fn deep_stages(
         total_repair_turns += m_out.candidates.iter().map(|c| c.attempts).sum::<usize>();
 
         if !m_out.solved
+            && m_out.merge_decision != MergeDecision::Undecided
             && cfg.strategy == Strategy::Adaptive
             && m_out
                 .candidates
@@ -503,7 +517,6 @@ fn deep_stages(
     let mut final_out = last_outcome.ok_or("no milestones executed")?;
     final_out.run_id = run_id.clone();
     final_out.winning_diff = Some(cumulative_diff.clone());
-    final_out.jev_cost_usd = total_jev_cost;
     final_out.base_tree_hash = base_snap.tree_hash.clone();
 
     final_out.plan.invariants = contracts;
@@ -664,6 +677,10 @@ fn deep_stages(
     final_out.pin_violations = pin_violations;
     final_out.solved = solved;
     final_out.applied = applied;
+    if solved {
+        total_jev_cost += observe_final(cfg, task, &final_out.plan.invariants, &cumulative_diff);
+    }
+    final_out.jev_cost_usd = total_jev_cost;
     final_out.elapsed_s = t0.elapsed().as_secs_f64();
 
     // F11: Record --deep run telemetry in the real repo blackboard
@@ -696,6 +713,20 @@ fn deep_stages(
     })?;
 
     Ok(final_out)
+}
+
+// Only called once the local outcome, including any requested application, is final.
+// A review error cannot change that outcome or schedule additional work.
+fn observe_final(cfg: &SwarmConfig, task: &str, invariants: &[String], diff: &str) -> f64 {
+    if cfg.jev_mode() != "observe" {
+        return 0.0;
+    }
+    let Some(jev) = decision::JevClient::from_config(cfg) else {
+        return 0.0;
+    };
+    let (decision, prob, cost) = jev.observe(task, invariants, diff);
+    println!("[jev] observation only: {decision:?}, probability={prob:?}");
+    cost
 }
 
 fn execute_single_stage(
@@ -1168,7 +1199,36 @@ fn execute_single_stage(
     // Stage 4: Decision Engine Best-of-N Judging (with strict F12 validation)
     let judge_id = AgentId::role(&run_id, "judge");
     cfg.execution.timeout(cfg.http_timeout_s)?;
-    let mut verdict = judge.pick_winner(task, &plan.invariants, &candidates)?;
+    let verify = |cand: &CandidateReport| {
+        finalize::verify_mechanical_pins(
+            ProposedPatch {
+                base_tree_hash: base_snap.tree_hash.clone(),
+                diff: cand.diff.clone(),
+                changed_paths: cand.changed_paths.clone(),
+                oracle_kind: cand.oracle_kind.clone(),
+                oracle_passed: cand.passed_oracle,
+                tests_before: baseline_tests,
+                tests_after: cand.test_count,
+            },
+            explicit_files,
+        )
+    };
+    // Never send an out-of-scope or otherwise disallowed patch for ranking.
+    // If all fail, keep the local candidate for the normal pin rejection report.
+    let mut verdict = if cfg.jev_mode() == "gate" {
+        let eligible: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.passed_oracle && verify(c).is_ok())
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            decision::DeterministicJudge.pick_winner(task, &plan.invariants, &candidates)?
+        } else {
+            judge.pick_winner(task, &plan.invariants, &eligible)?
+        }
+    } else {
+        judge.pick_winner(task, &plan.invariants, &candidates)?
+    };
     verdict.winner_id = decision::validate_or_fallback_winner(verdict.winner_id, &candidates);
 
     bb.log_event(
@@ -1181,7 +1241,7 @@ fn execute_single_stage(
             "none"
         },
         &format!(
-            "engine={} conf={:.2} safe={:.2} decision={:?}",
+            "engine={} conf={:.2} safe={:?} decision={:?}",
             verdict.engine, verdict.confidence, verdict.safe_to_merge_prob, verdict.merge_decision
         ),
     );
@@ -1208,23 +1268,8 @@ fn execute_single_stage(
     let mut winning_diff = winning_cand.as_ref().map(|c| c.diff.clone());
 
     // Stage 4.5: Mechanical Pins Verification (`ProposedPatch` -> `VerifiedPatch`)
-    let allowed_scope: Vec<String> = if !explicit_files.is_empty() {
-        explicit_files.to_vec()
-    } else {
-        Vec::new()
-    };
-
     let (mut verified_patch, pin_violations) = if let Some(ref cand) = winning_cand {
-        let proposed = ProposedPatch {
-            base_tree_hash: base_snap.tree_hash.clone(),
-            diff: cand.diff.clone(),
-            changed_paths: cand.changed_paths.clone(),
-            oracle_kind: cand.oracle_kind.clone(),
-            oracle_passed: cand.passed_oracle,
-            tests_before: baseline_tests,
-            tests_after: cand.test_count,
-        };
-        match finalize::verify_mechanical_pins(proposed, &allowed_scope) {
+        match verify(cand) {
             Ok(vp) => (Some(vp), Vec::new()),
             Err(vs) => {
                 let msgs: Vec<String> = vs
@@ -1334,9 +1379,12 @@ fn execute_single_stage(
     // Deep-tier repair turn and re-verify through the full fail-closed trust boundary.
     let mut post_audit_repair_turns: usize = 0;
     if let (Some(ref cand), Some(_)) = (&winning_cand, &verified_patch) {
-        if let Some(feedback) =
-            format_post_audit_feedback(&audit, verdict.merge_decision, verdict.safe_to_merge_prob)
-                .filter(|_| !matches!(cfg.audit_policy(), "gate" | "observe"))
+        if let Some(feedback) = format_post_audit_feedback(
+            &audit,
+            verdict.merge_decision,
+            verdict.safe_to_merge_prob.unwrap_or_default(),
+        )
+        .filter(|_| !matches!(cfg.audit_policy(), "gate" | "observe"))
         {
             post_audit_repair_turns = 1;
             cfg.execution.event(
@@ -1377,152 +1425,136 @@ fn execute_single_stage(
                 &feedback,
                 &tdd_ops,
             ) {
-                Ok(repaired_cand) => {
-                    let repaired_proposed = ProposedPatch {
-                        base_tree_hash: base_snap.tree_hash.clone(),
-                        diff: repaired_cand.diff.clone(),
-                        changed_paths: repaired_cand.changed_paths.clone(),
-                        oracle_kind: repaired_cand.oracle_kind.clone(),
-                        oracle_passed: repaired_cand.passed_oracle,
-                        tests_before: baseline_tests,
-                        tests_after: repaired_cand.test_count,
-                    };
-                    match finalize::verify_mechanical_pins(repaired_proposed, &allowed_scope) {
-                        Ok(repaired_vp) => {
-                            let repaired_audit = if cfg.enable_auditor {
-                                let auditor_id = AgentId::role(&run_id, "auditor");
-                                println!(
+                Ok(repaired_cand) => match verify(&repaired_cand) {
+                    Ok(repaired_vp) => {
+                        let repaired_audit = if cfg.enable_auditor {
+                            let auditor_id = AgentId::role(&run_id, "auditor");
+                            println!(
                                     "[swarm {run_id}] Stage 5.5: Re-auditing repaired diff ({auditor_id})..."
                                 );
-                                let mut reviewer = router.deep.clone();
-                                reviewer.attempt = 2;
-                                reviewer.worker = Some(repaired_cand.id);
-                                match reviewer.audit_diff(
-                                    task,
-                                    &plan.invariants,
-                                    &repaired_cand.diff,
-                                    &repaired_cand.oracle_summary,
-                                    cfg.max_tokens_audit,
-                                ) {
-                                    Ok(av) => {
-                                        let outcome = if av.approved {
-                                            AuditOutcome::Approved(av.clone())
-                                        } else {
-                                            AuditOutcome::Vetoed(av.clone())
-                                        };
-                                        bb.log_event(
-                                            &run_id,
-                                            Some(cand.id),
-                                            "auditor_repaired",
-                                            outcome.label(),
-                                            &format!(
-                                                "risk={} findings={:?}",
-                                                av.risk_level, av.findings
-                                            ),
-                                        );
-                                        bb.log_audit(
-                                            &run_id,
-                                            &auditor_id.canonical(),
-                                            "audit_diff_repaired",
-                                            Some(&format!("worker-{}", cand.id)),
-                                            outcome.label(),
-                                            &format!(
-                                                "risk={} findings={:?}",
-                                                av.risk_level, av.findings
-                                            ),
-                                        );
-                                        outcome
-                                    }
-                                    Err(e) => {
-                                        println!("[swarm {run_id}] Re-audit unavailable ({e}) — failing closed.");
-                                        bb.log_audit(
-                                            &run_id,
-                                            &auditor_id.canonical(),
-                                            "audit_diff_repaired",
-                                            Some(&format!("worker-{}", cand.id)),
-                                            "unavailable",
-                                            &e,
-                                        );
-                                        AuditOutcome::Unavailable(e)
-                                    }
-                                }
-                            } else {
-                                AuditOutcome::Disabled
-                            };
-
-                            let repaired_verdict = judge.pick_winner(
+                            let mut reviewer = router.deep.clone();
+                            reviewer.attempt = 2;
+                            reviewer.worker = Some(repaired_cand.id);
+                            match reviewer.audit_diff(
                                 task,
                                 &plan.invariants,
-                                std::slice::from_ref(&repaired_cand),
-                            )?;
-                            {
-                                verdict.merge_decision = repaired_verdict.merge_decision;
-                                verdict.confidence = repaired_verdict.confidence;
-                                verdict.safe_to_merge_prob = repaired_verdict.safe_to_merge_prob;
-                                bb.log_audit(
-                                    &run_id,
-                                    &judge_id.canonical(),
-                                    "rejudge_repaired",
-                                    Some(&format!("worker-{}", cand.id)),
-                                    &format!("{:?}", verdict.merge_decision),
-                                    &format!(
-                                        "conf={:.2} safe={:.2}",
-                                        verdict.confidence, verdict.safe_to_merge_prob
-                                    ),
-                                );
+                                &repaired_cand.diff,
+                                &repaired_cand.oracle_summary,
+                                cfg.max_tokens_audit,
+                            ) {
+                                Ok(av) => {
+                                    let outcome = if av.approved {
+                                        AuditOutcome::Approved(av.clone())
+                                    } else {
+                                        AuditOutcome::Vetoed(av.clone())
+                                    };
+                                    bb.log_event(
+                                        &run_id,
+                                        Some(cand.id),
+                                        "auditor_repaired",
+                                        outcome.label(),
+                                        &format!(
+                                            "risk={} findings={:?}",
+                                            av.risk_level, av.findings
+                                        ),
+                                    );
+                                    bb.log_audit(
+                                        &run_id,
+                                        &auditor_id.canonical(),
+                                        "audit_diff_repaired",
+                                        Some(&format!("worker-{}", cand.id)),
+                                        outcome.label(),
+                                        &format!(
+                                            "risk={} findings={:?}",
+                                            av.risk_level, av.findings
+                                        ),
+                                    );
+                                    outcome
+                                }
+                                Err(e) => {
+                                    println!("[swarm {run_id}] Re-audit unavailable ({e}) — failing closed.");
+                                    bb.log_audit(
+                                        &run_id,
+                                        &auditor_id.canonical(),
+                                        "audit_diff_repaired",
+                                        Some(&format!("worker-{}", cand.id)),
+                                        "unavailable",
+                                        &e,
+                                    );
+                                    AuditOutcome::Unavailable(e)
+                                }
                             }
+                        } else {
+                            AuditOutcome::Disabled
+                        };
 
-                            cfg.execution.event(
-                                "post_audit_repair",
-                                J::from_pairs([
-                                    ("worker", repaired_cand.id.into()),
-                                    ("diff_id", fingerprint(&repaired_cand.diff).into()),
-                                    ("audit", repaired_audit.label().into()),
-                                    ("passed", repaired_cand.passed_oracle.into()),
-                                ]),
-                            );
-                            winning_diff = Some(repaired_cand.diff.clone());
-                            verified_patch = Some(repaired_vp);
-                            audit = repaired_audit;
-                            bb.log_audit(
-                                &run_id,
-                                &repair_id.canonical(),
-                                "audit_repair",
-                                Some(&repaired_cand.changed_paths.join(",")),
-                                audit.label(),
-                                &format!(
-                                    "re-verified oracle+pins; merge={:?}",
-                                    verdict.merge_decision
-                                ),
-                            );
-                        }
-                        Err(vs) => {
-                            let msgs: Vec<String> = vs
-                                .iter()
-                                .map(|v| format!("[{}] {}", v.pin, v.detail))
-                                .collect();
-                            cfg.execution.event(
-                                "repair_rejected",
-                                J::from_pairs([
-                                    ("worker", cand.id.into()),
-                                    ("reason", "pin_rejected".into()),
-                                ]),
-                            );
-                            println!(
+                        verdict = judge.pick_winner(
+                            task,
+                            &plan.invariants,
+                            std::slice::from_ref(&repaired_cand),
+                        )?;
+                        bb.log_audit(
+                            &run_id,
+                            &judge_id.canonical(),
+                            "rejudge_repaired",
+                            Some(&format!("worker-{}", cand.id)),
+                            &format!("{:?}", verdict.merge_decision),
+                            &format!(
+                                "conf={:.2} safe={:?}",
+                                verdict.confidence, verdict.safe_to_merge_prob
+                            ),
+                        );
+
+                        cfg.execution.event(
+                            "post_audit_repair",
+                            J::from_pairs([
+                                ("worker", repaired_cand.id.into()),
+                                ("diff_id", fingerprint(&repaired_cand.diff).into()),
+                                ("audit", repaired_audit.label().into()),
+                                ("passed", repaired_cand.passed_oracle.into()),
+                            ]),
+                        );
+                        winning_diff = Some(repaired_cand.diff.clone());
+                        verified_patch = Some(repaired_vp);
+                        audit = repaired_audit;
+                        bb.log_audit(
+                            &run_id,
+                            &repair_id.canonical(),
+                            "audit_repair",
+                            Some(&repaired_cand.changed_paths.join(",")),
+                            audit.label(),
+                            &format!(
+                                "re-verified oracle+pins; merge={:?}",
+                                verdict.merge_decision
+                            ),
+                        );
+                    }
+                    Err(vs) => {
+                        let msgs: Vec<String> = vs
+                            .iter()
+                            .map(|v| format!("[{}] {}", v.pin, v.detail))
+                            .collect();
+                        cfg.execution.event(
+                            "repair_rejected",
+                            J::from_pairs([
+                                ("worker", cand.id.into()),
+                                ("reason", "pin_rejected".into()),
+                            ]),
+                        );
+                        println!(
                                 "[swarm {run_id}] Stage 5.5: Repaired patch violated mechanical pins ({:?}) — keeping fail-closed state.",
                                 msgs
                             );
-                            bb.log_audit(
-                                &run_id,
-                                &repair_id.canonical(),
-                                "audit_repair",
-                                None,
-                                "pin_rejected",
-                                &msgs.join("; "),
-                            );
-                        }
+                        bb.log_audit(
+                            &run_id,
+                            &repair_id.canonical(),
+                            "audit_repair",
+                            None,
+                            "pin_rejected",
+                            &msgs.join("; "),
+                        );
                     }
-                }
+                },
                 Err(e) => {
                     println!(
                         "[swarm {run_id}] Stage 5.5: Post-gate repair unsuccessful ({e}) — keeping fail-closed state."
@@ -1674,12 +1706,17 @@ fn execute_single_stage(
         }
     }
 
-    let elapsed_s = t0.elapsed().as_secs_f64();
     let total_repair_turns: usize =
         candidates.iter().map(|c| c.attempts).sum::<usize>() + post_audit_repair_turns;
     let passed_workers = candidates.iter().filter(|c| c.passed_oracle).count();
-    let jev_cost_usd = judge.total_cost_usd();
+    let mut jev_cost_usd = judge.total_cost_usd();
+    if solved && milestone_tag.is_none() {
+        if let Some(diff) = winning_diff.as_deref() {
+            jev_cost_usd += observe_final(cfg, task, &plan.invariants, diff);
+        }
+    }
 
+    let elapsed_s = t0.elapsed().as_secs_f64();
     bb.record_run(&RunSummaryRecord {
         run_id: run_id.clone(),
         task: task.to_string(),
@@ -2199,7 +2236,14 @@ fn run_worker_wave(
                                                 }
                                                 continue;
                                             }
-                                            if let Some(ref prev) = prev_raw_error {
+                                            // A changed diagnostic with measurable progress deserves
+                                            // the next attempt without waiting for a remote opinion.
+                                            if let Some(prev) =
+                                                prev_raw_error.as_ref().filter(|_| {
+                                                    worker_cfg.jev_mode() != "gate"
+                                                        || improved != Some(true)
+                                                })
+                                            {
                                                 if let Ok(conv) =
                                                     judge.check_convergence(prev, &ores.summary)
                                                 {

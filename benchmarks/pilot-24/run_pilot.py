@@ -503,7 +503,7 @@ def main() -> None:
         flags = shlex.split(spec.partition(":")[2])
         if not spec.partition(":")[1] or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*",spec.partition(":")[0]):
             ap.error("expected name:flags")
-        if set(flags).intersection({"--file","--task","--repo","--oracle","--jev","--env-file"}):
+        if set(flags).intersection({"--file","--task","--repo","--oracle","--jev","--jev-observe","--env-file"}):
             ap.error("arm cannot override task, oracle, scope or offline settings")
         if "--config" in flags:
             path = pathlib.Path(flags[flags.index("--config")+1])

@@ -1,13 +1,5 @@
-//! DecisionEngine trait for fast, calibrated swarm control (Jev 1.16 v2 wire contract):
-//!   1. `JevClient`: TypeSafe Jev 1.16 System One decision model (`choice`, `noul`, `score`)
-//!      - Uses `"true"` / `"false"` NoulCriteria keys per OpenAPI v0.2.0
-//!      - Uses descriptive non-positional choice labels mapped back to worker IDs
-//!      - Splits Choice (Call 1, skipped when 1 candidate passes) and Noul+Score (Call 2)
-//!        because questions in a single Jev call cannot see each other's answers
-//!      - Applies an explicit 3-way truth table: >=0.70 Accept, 0.30..0.70 Undecided, <=0.30 Reject
-//!      - Validates winner_id strictly against passing candidate IDs (F12)
-//!   2. `DeterministicJudge`: Zero-network, zero-LLM deterministic fallback scoring
-//!      `(oracle_passed, zero_warnings, diff_minimality)` + duplicate-error thrash detection.
+//! Local judging, optional typed Jev advice and a separate merge review.
+//! Ranking can change the candidate. Only a valid safety answer can accept or reject it.
 
 use crate::config::SwarmConfig;
 use crate::finalize::OracleKind;
@@ -52,6 +44,15 @@ pub struct CandidateReport {
 }
 
 impl CandidateReport {
+    fn local_order(&self) -> (usize, usize, usize, usize) {
+        (
+            self.warning_count,
+            self.attempts,
+            self.diff_lines_changed(),
+            self.diff.len(),
+        )
+    }
+
     pub fn diff_lines_changed(&self) -> usize {
         self.diff
             .lines()
@@ -67,9 +68,8 @@ impl CandidateReport {
 pub struct Verdict {
     pub winner_id: Option<usize>,
     pub confidence: f64,
-    pub safe_to_merge_prob: f64,
+    pub safe_to_merge_prob: Option<f64>,
     pub merge_decision: MergeDecision,
-    pub quality_score: Option<f64>,
     pub engine: String,
     pub cost_usd: f64,
 }
@@ -99,7 +99,11 @@ pub trait DecisionEngine: Send + Sync {
         invariants: &[String],
         candidates: &[CandidateReport],
     ) -> Result<Verdict, String>;
-    fn check_convergence(&self, prev_error: &str, curr_error: &str) -> Result<ConvergenceCheck, String>;
+    fn check_convergence(
+        &self,
+        prev_error: &str,
+        curr_error: &str,
+    ) -> Result<ConvergenceCheck, String>;
     fn total_cost_usd(&self) -> f64;
 }
 
@@ -127,7 +131,7 @@ pub fn validate_or_fallback_winner(
     }
     passing
         .into_iter()
-        .min_by_key(|c| (c.warning_count, c.attempts, c.diff_lines_changed(), c.diff.len()))
+        .min_by_key(|c| c.local_order())
         .map(|c| c.id)
 }
 
@@ -138,6 +142,8 @@ pub struct JevClient {
     convergence_threshold: f64,
     merge_threshold: f64,
     max_state_bytes: usize,
+    max_calls: usize,
+    timeout_ms: u64,
     execution: std::sync::Arc<crate::execution::Execution>,
     cost_micro_usd: AtomicU64,
 }
@@ -160,6 +166,8 @@ impl JevClient {
             convergence_threshold: cfg.jev_convergence_threshold,
             merge_threshold: cfg.jev_merge_threshold,
             max_state_bytes: cfg.jev_max_state_bytes,
+            max_calls: cfg.jev_max_calls,
+            timeout_ms: cfg.jev_timeout_ms,
             execution: cfg.execution.clone(),
             cost_micro_usd: AtomicU64::new(0),
         })
@@ -169,7 +177,7 @@ impl JevClient {
         let usage = resp.get("usage");
         let explicit_cost = usage.and_then(|u| u.get("cost")).and_then(|c| c.as_f64());
 
-        // TypeSafe direct API returns input_tokens ($0.042/1M input, $0 output)
+        // Historical estimate when only input usage is available, not a billing receipt.
         let cost = explicit_cost.unwrap_or_else(|| {
             let input_tokens = usage
                 .and_then(|u| u.get("input_tokens"))
@@ -178,6 +186,9 @@ impl JevClient {
             input_tokens * (0.042 / 1_000_000.0)
         });
 
+        if !cost.is_finite() || cost < 0.0 {
+            return 0.0;
+        }
         if cost > 0.0 {
             let micro = (cost * 1_000_000.0).round() as u64;
             self.cost_micro_usd.fetch_add(micro, Ordering::Relaxed);
@@ -185,42 +196,230 @@ impl JevClient {
         cost
     }
 
-    /// Sends a minimal ~15-token `noul` test call to verify API key, URL, and model ID.
-    pub fn ping(&self) -> Result<(String, f64, f64), String> {
-        let q = JsonValue::from_pairs([
-            ("type", JsonValue::from("noul")),
-            (
-                "instructions",
-                JsonValue::from("Does the text confirm that all unit tests passed?"),
-            ),
-            (
-                "criteria",
-                JsonValue::from_pairs([
-                    ("true", JsonValue::from("Tests passed with zero failures.")),
-                    ("false", JsonValue::from("Tests failed, errored, or did not run.")),
-                ]),
-            ),
+    fn request(
+        &self,
+        role: &str,
+        state: JsonValue,
+        questions: JsonValue,
+    ) -> Result<(JsonValue, f64), &'static str> {
+        let bytes = state.to_json_string().len();
+        let mut event = JsonValue::from_pairs([
+            ("role", role.into()),
+            ("state_bytes", bytes.into()),
+            ("model", self.model.as_str().into()),
         ]);
-        let payload = JsonValue::from_pairs([
-            ("model", JsonValue::from(self.model.as_str())),
-            ("state", JsonValue::from("test result: ok. 10 passed; 0 failed.")),
-            ("questions", JsonValue::from_pairs([("ok", q)])),
-        ]);
-        let resp = http::post_json(&self.api_url, &payload, Some(&self.api_key), self.execution.timeout(30)?)?;
-        let cost = self.record_cost(&resp);
-        let served_model = resp
-            .get("model")
-            .and_then(|m| m.as_str())
-            .unwrap_or(&self.model)
-            .to_string();
-        let prob = resp
-            .get("answers")
-            .and_then(|a| a.get("ok"))
-            .and_then(|o| o.get("noul").or_else(|| o.get("probability")))
-            .and_then(|p| p.as_f64())
-            .unwrap_or(0.0);
-        Ok((served_model, prob, cost))
+        let start = std::time::Instant::now();
+        let mut sent = false;
+        let result = (|| {
+            // Never grade a partial diff, split an invariant or silently drop a candidate.
+            if bytes > self.max_state_bytes {
+                return Err("state_limit");
+            }
+            self.execution.timeout(1).map_err(|_| "run_budget")?;
+            let payload = JsonValue::from_pairs([
+                ("model", self.model.as_str().into()),
+                ("state", state),
+                ("questions", questions),
+            ]);
+            let timeout = self.execution.admit_jev(
+                self.max_calls,
+                self.timeout_ms,
+                matches!(role, "safety" | "observe" | "ping"),
+            )?;
+            sent = true;
+            let response = http::jev_request(&self.api_url, &payload, &self.api_key, timeout)
+                .inspect_err(|_| self.execution.stop_jev())?;
+            let cost = self.record_cost(&response);
+            event.insert("cost_usd", cost.into());
+            Ok((response, cost))
+        })();
+        event.insert("sent", sent.into());
+        event.insert("elapsed_ms", (start.elapsed().as_millis() as u64).into());
+        event.insert(
+            "status",
+            result.as_ref().err().copied().unwrap_or("ok").into(),
+        );
+        self.execution.event("jev_request", event);
+        if let Err(reason) = result {
+            eprintln!("[jev] {role}: {reason}");
+        }
+        result
     }
+
+    pub fn ping(&self) -> Result<(String, f64, f64), String> {
+        let (resp, cost) = self.request(
+            "ping",
+            "test result: ok. 10 passed; 0 failed.".into(),
+            JsonValue::from_pairs([(
+                "ok",
+                noul(
+                    "Did all tests pass?",
+                    "Tests passed with zero failures.",
+                    "Tests failed, errored, or did not run.",
+                ),
+            )]),
+        )?;
+        let prob = probability(&resp, "ok").ok_or("invalid Jev ping answer")?;
+        Ok((
+            resp.get("model")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&self.model)
+                .into(),
+            prob,
+            cost,
+        ))
+    }
+
+    fn rank(
+        &self,
+        task: &str,
+        invariants: &JsonValue,
+        passing: &[&CandidateReport],
+    ) -> (Option<(usize, f64)>, f64) {
+        let mut patches = BTreeMap::new();
+        let mut options = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for c in passing {
+            let label = format!(
+                "patch_{}lines_{}warn_w{}",
+                c.diff_lines_changed(),
+                c.warning_count,
+                c.id
+            );
+            patches.insert(label.clone(), JsonValue::from(c.diff.as_str()));
+            options.insert(
+                label.clone(),
+                JsonValue::from(format!("The change in candidates.{label}")),
+            );
+            ids.insert(label, c.id);
+        }
+        let state = JsonValue::from_pairs([
+            ("task", task.into()),
+            ("invariants", invariants.clone()),
+            ("candidates", JsonValue::Object(patches)),
+        ]);
+        let q = JsonValue::from_pairs([
+            ("type", "choice".into()),
+            ("instructions", "Which patch in `candidates` most directly implements the behavior specified by `task` and `invariants`? All passed the visible checks.".into()),
+            ("criteria", JsonValue::Object(options)),
+        ]);
+        let Ok((resp, cost)) = self.request("rank", state, JsonValue::from_pairs([("winner", q)]))
+        else {
+            return (None, 0.0);
+        };
+        (ranked_choice(&resp, &ids), cost)
+    }
+
+    /// Evaluate only the exact selected patch. The observer runs after local approval.
+    pub fn observe(
+        &self,
+        task: &str,
+        invariants: &[String],
+        diff: &str,
+    ) -> (MergeDecision, Option<f64>, f64) {
+        self.review("observe", task, invariants, diff)
+    }
+
+    fn review(
+        &self,
+        role: &str,
+        task: &str,
+        invariants: &[String],
+        diff: &str,
+    ) -> (MergeDecision, Option<f64>, f64) {
+        let state = JsonValue::from_pairs([
+            ("task", task.into()),
+            ("invariants", strings(invariants)),
+            ("selected_diff", diff.into()),
+        ]);
+        let question = noul(
+            "Is the behavior introduced by `selected_diff` consistent with the requirements in `task` and `invariants`?",
+            "The patch implements the requested behavior, including required boundary cases.",
+            "The patch omits required behavior, breaks an invariant or introduces a concrete regression.",
+        );
+        let response = self.request(
+            role,
+            state,
+            JsonValue::from_pairs([("safe_to_merge", question)]),
+        );
+        let (prob, cost) = match response {
+            Ok((resp, cost)) => (probability(&resp, "safe_to_merge"), cost),
+            Err(_) => (None, 0.0),
+        };
+        let verdict = prob.map_or(MergeDecision::Undecided, |p| {
+            MergeDecision::from_probability(p, self.merge_threshold, 0.30)
+        });
+        self.execution.event(
+            "jev_review",
+            JsonValue::from_pairs([
+                ("role", role.into()),
+                ("diff_id", crate::intelligence::fingerprint(diff).into()),
+                (
+                    "probability",
+                    prob.map(JsonValue::from).unwrap_or(JsonValue::Null),
+                ),
+                ("decision", format!("{verdict:?}").into()),
+            ]),
+        );
+        if prob.is_none() {
+            eprintln!("[jev] {role}: no valid safety answer, undecided");
+        }
+        (verdict, prob, cost)
+    }
+}
+
+fn strings(values: &[String]) -> JsonValue {
+    JsonValue::array(values.iter().cloned().map(JsonValue::from).collect())
+}
+
+fn noul(question: &str, yes: &str, no: &str) -> JsonValue {
+    JsonValue::from_pairs([
+        ("type", "noul".into()),
+        ("instructions", question.into()),
+        (
+            "criteria",
+            JsonValue::from_pairs([("true", yes.into()), ("false", no.into())]),
+        ),
+    ])
+}
+
+fn unit(v: &JsonValue) -> Option<f64> {
+    v.as_f64().filter(|p| (0.0..=1.0).contains(p))
+}
+
+fn probability(response: &JsonValue, key: &str) -> Option<f64> {
+    let answer = response.get("answers")?.get(key)?;
+    if answer
+        .get("type")
+        .is_some_and(|t| t.as_str() != Some("noul"))
+    {
+        return None;
+    }
+    unit(answer.get("noul").or_else(|| answer.get("probability"))?)
+}
+
+// Choice confidence measures distribution shape. Require actual majority support
+// and a complete distribution over precisely the options we sent.
+fn ranked_choice(response: &JsonValue, ids: &BTreeMap<String, usize>) -> Option<(usize, f64)> {
+    let answer = response.get("answers")?.get("winner")?;
+    if answer
+        .get("type")
+        .is_some_and(|t| t.as_str() != Some("choice"))
+    {
+        return None;
+    }
+    let label = answer.get("choice")?.as_str()?;
+    let id = *ids.get(label)?;
+    let probs = answer.get("probabilities")?.as_object()?;
+    if probs.len() != ids.len() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for key in ids.keys() {
+        sum += unit(probs.get(key)?)?;
+    }
+    let support = unit(probs.get(label)?)?;
+    ((sum - 1.0).abs() <= 0.001 && support > 0.5).then_some((id, support))
 }
 
 impl DecisionEngine for JevClient {
@@ -233,287 +432,105 @@ impl DecisionEngine for JevClient {
     }
 
     fn route_task(&self, task: &str, file_count: usize) -> Result<TaskRoute, String> {
+        let mut route = DeterministicJudge.route_task(task, file_count)?;
+        if file_count > 1 {
+            return Ok(route);
+        }
+        let questions = JsonValue::from_pairs([
+            ("fast_tier", noul("Is the requested change localized to one small edit?",
+                "A typo, helper, simple unit test or single-function adjustment.",
+                "An algorithm change, cross-cutting refactor or change to concurrency or memory safety.")),
+            ("multi_file", noul("Does the task require coordinated edits across multiple files?",
+                "Changes to several files depend on one another.", "The change is self-contained.")),
+        ]);
         let state = JsonValue::from_pairs([
-            ("task", JsonValue::from(task)),
-            ("explicit_file_count", JsonValue::from(file_count)),
+            ("task", task.into()),
+            ("explicit_file_count", file_count.into()),
         ]);
-        let fast_q = JsonValue::from_pairs([
-            ("type", JsonValue::from("noul")),
-            (
-                "instructions",
-                JsonValue::from(
-                    "Can a small 2B-parameter fast coding model safely handle this task in 1-2 edits without needing a larger deep-reasoning model?",
-                ),
-            ),
-            (
-                "criteria",
-                JsonValue::from_pairs([
-                    ("true", JsonValue::from("Localized bugfix, small helper, typo, simple unit test, or single-function tweak.")),
-                    ("false", JsonValue::from("Multi-file refactor, concurrency/memory-safety design, complex algorithm, or architectural change.")),
-                ]),
-            ),
-        ]);
-        let plan_q = JsonValue::from_pairs([
-            ("type", JsonValue::from("noul")),
-            (
-                "instructions",
-                JsonValue::from(
-                    "Does this task require multi-file milestone decomposition before editing?",
-                ),
-            ),
-            (
-                "criteria",
-                JsonValue::from_pairs([
-                    ("true", JsonValue::from("Requires coordinated edits across multiple files or sequential milestones.")),
-                    ("false", JsonValue::from("Self-contained change achievable in a single pass.")),
-                ]),
-            ),
-        ]);
-        let payload = JsonValue::from_pairs([
-            ("model", JsonValue::from(self.model.as_str())),
-            ("state", state),
-            (
-                "questions",
-                JsonValue::from_pairs([("fast_tier", fast_q), ("multi_file", plan_q)]),
-            ),
-        ]);
-        let resp = match http::post_json(&self.api_url, &payload, Some(&self.api_key), self.execution.timeout(30)?) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("[jev] route_task fallback ({e})");
-                return DeterministicJudge.route_task(task, file_count);
+        let mut fallback = true;
+        if let Ok((response, cost)) = self.request("route", state, questions) {
+            route.cost_usd = cost;
+            let fast = probability(&response, "fast_tier");
+            let multi = probability(&response, "multi_file");
+            if let (Some(f), Some(m)) = (fast, multi) {
+                if m >= 0.65 || f <= 0.30 {
+                    fallback = false;
+                    route.use_fast_tier = false;
+                    route.needs_multi_file_plan = m >= 0.65;
+                    route.confidence = m.max(1.0 - f);
+                } else if f >= 0.78 && m <= 0.35 {
+                    fallback = false;
+                    route.use_fast_tier = true;
+                    route.needs_multi_file_plan = false;
+                    route.confidence = f;
+                } else {
+                    eprintln!("[jev] uncertain routing, using local heuristic");
+                }
+            } else {
+                eprintln!("[jev] invalid routing answer, using local heuristic");
             }
-        };
-        let cost = self.record_cost(&resp);
-        let answers = resp.get("answers");
-        let fast_prob = answers
-            .and_then(|a| a.get("fast_tier"))
-            .and_then(|q| q.get("noul").or_else(|| q.get("probability")))
-            .and_then(|p| p.as_f64())
-            .unwrap_or(0.0);
-        let multi_prob = answers
-            .and_then(|a| a.get("multi_file"))
-            .and_then(|q| q.get("noul").or_else(|| q.get("probability")))
-            .and_then(|p| p.as_f64())
-            .unwrap_or(0.5);
-        Ok(TaskRoute {
-            use_fast_tier: fast_prob >= 0.78 && file_count <= 1,
-            needs_multi_file_plan: multi_prob >= 0.65 || file_count > 1,
-            confidence: fast_prob.max(1.0 - fast_prob),
-            cost_usd: cost,
-        })
+        }
+        self.execution.event(
+            "jev_route",
+            JsonValue::from_pairs([
+                ("fallback", fallback.into()),
+                ("fast", route.use_fast_tier.into()),
+            ]),
+        );
+        Ok(route)
     }
 
-    /// 2-Step Jev 1.16 Judging:
-    ///   Call 1 (`Choice`, only if >= 2 passing): picks the best diff using descriptive non-positional labels.
-    ///   Call 2 (`Noul safe_to_merge` + `Score quality`): evaluates ONLY the chosen diff.
     fn pick_winner(
         &self,
         task: &str,
         invariants: &[String],
         candidates: &[CandidateReport],
     ) -> Result<Verdict, String> {
-        let passing: Vec<&CandidateReport> = candidates
+        let mut verdict = DeterministicJudge.pick_winner(task, invariants, candidates)?;
+        verdict.engine = self.name();
+        let Some(local) = verdict.winner_id else {
+            return Ok(verdict);
+        };
+        let mut passing: Vec<_> = candidates
             .iter()
             .filter(|c| c.passed_oracle && !c.diff.trim().is_empty())
             .collect();
-
-        if passing.is_empty() {
-            return Ok(Verdict {
-                winner_id: None,
-                confidence: 0.0,
-                safe_to_merge_prob: 0.0,
-                merge_decision: MergeDecision::Reject,
-                quality_score: None,
-                engine: self.name(),
-                cost_usd: 0.0,
-            });
+        passing.sort_by_key(|c| c.local_order());
+        let mut seen = std::collections::BTreeSet::new();
+        passing.retain(|c| seen.insert(c.diff.as_str()));
+        let mut chosen = local;
+        if passing.len() > 1 {
+            let (choice, cost) = self.rank(task, &strings(invariants), &passing);
+            verdict.cost_usd += cost;
+            if let Some((id, support)) = choice {
+                chosen = id;
+                verdict.confidence = support;
+            } else {
+                eprintln!("[jev] no reliable ranking, reviewing local winner");
+                verdict.confidence = 0.0;
+            }
+            self.execution.event(
+                "jev_rank",
+                JsonValue::from_pairs([
+                    ("local", local.into()),
+                    ("selected", chosen.into()),
+                    ("fallback", choice.is_none().into()),
+                ]),
+            );
         }
-
-        let inv_arr = JsonValue::array(
-            invariants
-                .iter()
-                .map(|s| JsonValue::from(s.as_str()))
-                .collect(),
-        );
-
-        let mut total_cost = 0.0;
-        let (chosen_id, choice_conf) = if passing.len() == 1 {
-            (passing[0].id, 1.0)
-        } else {
-            // Step 1: Choice across >= 2 passing candidates with descriptive non-positional labels
-            let per_diff_budget = (self.max_state_bytes.saturating_sub(4000)) / passing.len();
-            let mut cand_json = Vec::new();
-            let mut choice_criteria = BTreeMap::new();
-            let mut label_to_id: BTreeMap<String, usize> = BTreeMap::new();
-
-            for c in &passing {
-                let lines = c.diff_lines_changed();
-                let label = format!(
-                    "patch_{lines}lines_{}warn_{}try_w{}",
-                    c.warning_count, c.attempts, c.id
-                );
-                label_to_id.insert(label.clone(), c.id);
-                let clipped_diff: String = c.diff.chars().take(per_diff_budget).collect();
-                cand_json.push(JsonValue::from_pairs([
-                    ("label", JsonValue::from(label.as_str())),
-                    ("attempts", JsonValue::from(c.attempts)),
-                    ("warnings", JsonValue::from(c.warning_count)),
-                    ("lines_changed", JsonValue::from(lines)),
-                    ("oracle_summary", JsonValue::from(c.oracle_summary.as_str())),
-                    ("diff", JsonValue::from(clipped_diff)),
-                ]));
-                choice_criteria.insert(
-                    label.clone(),
-                    JsonValue::from(format!(
-                        "Option `{label}` ({lines} changed lines, {} warnings) best satisfies the task and invariants with clean, minimal code.",
-                        c.warning_count
-                    )),
-                );
-            }
-
-            let state1 = JsonValue::from_pairs([
-                ("task", JsonValue::from(task)),
-                ("invariants", inv_arr.clone()),
-                ("candidates", JsonValue::array(cand_json)),
-            ]);
-            let winner_q = JsonValue::from_pairs([
-                ("type", JsonValue::from("choice")),
-                (
-                    "instructions",
-                    JsonValue::from(
-                        "Select the single candidate patch from `candidates` that best satisfies `task` and all `invariants` with minimal, bug-free changes.",
-                    ),
-                ),
-                ("criteria", JsonValue::Object(choice_criteria)),
-            ]);
-            let payload1 = JsonValue::from_pairs([
-                ("model", JsonValue::from(self.model.as_str())),
-                ("state", state1),
-                ("questions", JsonValue::from_pairs([("winner", winner_q)])),
-            ]);
-
-            match http::post_json(&self.api_url, &payload1, Some(&self.api_key), self.execution.timeout(30)?) {
-                Ok(resp1) => {
-                    total_cost += self.record_cost(&resp1);
-                    let raw_label = resp1
-                        .get("answers")
-                        .and_then(|a| a.get("winner"))
-                        .and_then(|w| w.get("choice"))
-                        .and_then(|c| c.as_str());
-                    let proposed = raw_label.and_then(|l| label_to_id.get(l).copied());
-                    let conf = resp1
-                        .get("answers")
-                        .and_then(|a| a.get("winner"))
-                        .and_then(|w| w.get("confidence"))
-                        .and_then(|c| c.as_f64())
-                        .unwrap_or(0.5);
-                    let valid = validate_or_fallback_winner(proposed, candidates)
-                        .unwrap_or(passing[0].id);
-                    (valid, conf)
-                }
-                Err(e) => {
-                    eprintln!("[jev] step-1 choice fallback to deterministic judge ({e})");
-                    return DeterministicJudge.pick_winner(task, invariants, candidates);
-                }
-            }
-        };
-
-        let chosen = passing
+        let winner = passing
             .iter()
-            .find(|c| c.id == chosen_id)
-            .copied()
-            .unwrap_or(passing[0]);
-
-        // Step 2: Evaluate ONLY the chosen diff for safe_to_merge (Noul true/false) + quality (Score)
-        let clipped_chosen: String = chosen
-            .diff
-            .chars()
-            .take(self.max_state_bytes.saturating_sub(4000))
-            .collect();
-        let state2 = JsonValue::from_pairs([
-            ("task", JsonValue::from(task)),
-            ("invariants", inv_arr),
-            ("oracle_summary", JsonValue::from(chosen.oracle_summary.as_str())),
-            ("selected_diff", JsonValue::from(clipped_chosen)),
-        ]);
-        let safe_q = JsonValue::from_pairs([
-            ("type", JsonValue::from("noul")),
-            (
-                "instructions",
-                JsonValue::from(
-                    "Does `selected_diff` cleanly satisfy `task` and all `invariants` without introducing regressions, panics, or undefined behavior?",
-                ),
-            ),
-            (
-                "criteria",
-                JsonValue::from_pairs([
-                    ("true", JsonValue::from("Clean, minimal, safe to merge directly.")),
-                    ("false", JsonValue::from("Contains subtle bugs, regressions, or violates invariants.")),
-                ]),
-            ),
-        ]);
-        let quality_q = JsonValue::from_pairs([
-            ("type", JsonValue::from("score")),
-            (
-                "instructions",
-                JsonValue::from("Rate the overall engineering quality of `selected_diff`."),
-            ),
-            (
-                "criteria",
-                JsonValue::array(vec![
-                    JsonValue::from("Flawed or incomplete fix"),
-                    JsonValue::from("Acceptable fix with minor style or edge-case gaps"),
-                    JsonValue::from("Production-grade, idiomatic, minimal fix"),
-                ]),
-            ),
-        ]);
-        let payload2 = JsonValue::from_pairs([
-            ("model", JsonValue::from(self.model.as_str())),
-            ("state", state2),
-            (
-                "questions",
-                JsonValue::from_pairs([
-                    ("safe_to_merge", safe_q),
-                    ("quality", quality_q),
-                ]),
-            ),
-        ]);
-
-        let (safe_prob, quality_score) =
-            match http::post_json(&self.api_url, &payload2, Some(&self.api_key), self.execution.timeout(30)?) {
-                Ok(resp2) => {
-                    total_cost += self.record_cost(&resp2);
-                    let answers = resp2.get("answers");
-                    let sp = answers
-                        .and_then(|a| a.get("safe_to_merge"))
-                        .and_then(|n| n.get("noul").or_else(|| n.get("probability")))
-                        .and_then(|p| p.as_f64())
-                        .unwrap_or(0.5);
-                    let qs = answers
-                        .and_then(|a| a.get("quality"))
-                        .and_then(|q| q.get("score"))
-                        .and_then(|s| s.as_f64());
-                    (sp, qs)
-                }
-                Err(e) => {
-                    eprintln!("[jev] step-2 safety eval failed ({e}); marking Undecided");
-                    (0.5, None)
-                }
-            };
-
-        let merge_decision =
-            MergeDecision::from_probability(safe_prob, self.merge_threshold, 0.30);
-
-        Ok(Verdict {
-            winner_id: Some(chosen.id),
-            confidence: choice_conf,
-            safe_to_merge_prob: safe_prob,
-            merge_decision,
-            quality_score,
-            engine: self.name(),
-            cost_usd: total_cost,
-        })
+            .find(|c| c.id == chosen)
+            .ok_or("missing passing winner")?;
+        let (decision, prob, cost) = self.review("safety", task, invariants, &winner.diff);
+        verdict.winner_id = Some(chosen);
+        verdict.merge_decision = decision;
+        verdict.safe_to_merge_prob = prob;
+        if prob.is_none() {
+            verdict.confidence = 0.0;
+        }
+        verdict.cost_usd += cost;
+        Ok(verdict)
     }
 
     fn check_convergence(
@@ -521,80 +538,44 @@ impl DecisionEngine for JevClient {
         prev_error: &str,
         curr_error: &str,
     ) -> Result<ConvergenceCheck, String> {
-        if prev_error.trim() == curr_error.trim() {
-            return Ok(ConvergenceCheck {
-                should_continue: false,
-                probability: 0.0,
-                cost_usd: 0.0,
-                reason: "identical compiler diagnostic repeated (deterministic prune)".to_string(),
-            });
+        let mut local = DeterministicJudge.check_convergence(prev_error, curr_error)?;
+        if !local.should_continue {
+            return Ok(local);
         }
-
-        let prev_clip: String = prev_error.chars().take(3000).collect();
-        let curr_clip: String = curr_error.chars().take(3000).collect();
-
         let state = JsonValue::from_pairs([
-            ("previous_error", JsonValue::from(prev_clip)),
-            ("current_error", JsonValue::from(curr_clip)),
+            ("previous_error", prev_error.into()),
+            ("current_error", curr_error.into()),
         ]);
-
-        let conv_q = JsonValue::from_pairs([
-            ("type", JsonValue::from("noul")),
-            (
-                "instructions",
-                JsonValue::from(
-                    "Is `current_error` making meaningful progress toward a passing build compared to `previous_error`, rather than looping or thrashing?",
-                ),
-            ),
-            (
-                "criteria",
-                JsonValue::from_pairs([
-                    ("true", JsonValue::from("Earlier errors resolved or narrowed; repair is converging.")),
-                    ("false", JsonValue::from("Same root error recurring, oscillating, or exploding with new syntax errors.")),
-                ]),
-            ),
-        ]);
-
-        let payload = JsonValue::from_pairs([
-            ("model", JsonValue::from(self.model.as_str())),
-            ("state", state),
-            ("questions", JsonValue::from_pairs([("converging", conv_q)])),
-        ]);
-
-        let resp = match http::post_json(&self.api_url, &payload, Some(&self.api_key), self.execution.timeout(30)?) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("[jev] convergence check fallback ({e})");
-                return DeterministicJudge.check_convergence(prev_error, curr_error);
-            }
-        };
-        let cost = self.record_cost(&resp);
-
-        let prob = resp
-            .get("answers")
-            .and_then(|a| a.get("converging"))
-            .and_then(|c| c.get("noul").or_else(|| c.get("probability")))
-            .and_then(|p| p.as_f64())
-            .unwrap_or(0.5);
-
-        // 3-way band: prune ONLY when clearly not converging (<= convergence_threshold, default 0.30)
-        let should_continue = prob > self.convergence_threshold;
-        Ok(ConvergenceCheck {
-            should_continue,
-            probability: prob,
-            cost_usd: cost,
-            reason: if should_continue {
-                format!(
-                    "Jev convergence prob {:.2} > {:.2} (continuing)",
-                    prob, self.convergence_threshold
-                )
+        let q = noul("Does `current_error` show progress toward a passing build compared with `previous_error`?",
+            "The previous failure was resolved or narrowed.",
+            "The same root cause remains or new failures have accumulated.");
+        let mut fallback = true;
+        if let Ok((resp, cost)) = self.request(
+            "convergence",
+            state,
+            JsonValue::from_pairs([("converging", q)]),
+        ) {
+            local.cost_usd = cost;
+            if let Some(p) = probability(&resp, "converging") {
+                fallback = false;
+                local.probability = p;
+                local.should_continue = p > self.convergence_threshold;
+                local.reason = format!(
+                    "Jev convergence probability {p:.2}, threshold {:.2}",
+                    self.convergence_threshold
+                );
             } else {
-                format!(
-                    "Jev pruned thrashing branch (prob {:.2} <= {:.2})",
-                    prob, self.convergence_threshold
-                )
-            },
-        })
+                eprintln!("[jev] invalid convergence answer, continuing locally");
+            }
+        }
+        self.execution.event(
+            "jev_convergence",
+            JsonValue::from_pairs([
+                ("fallback", fallback.into()),
+                ("continued", local.should_continue.into()),
+            ]),
+        );
+        Ok(local)
     }
 }
 
@@ -644,13 +625,12 @@ impl DecisionEngine for DeterministicJudge {
         Ok(Verdict {
             winner_id: winner,
             confidence: if winner.is_some() { 1.0 } else { 0.0 },
-            safe_to_merge_prob: if winner.is_some() { 1.0 } else { 0.0 },
+            safe_to_merge_prob: None,
             merge_decision: if winner.is_some() {
                 MergeDecision::Accept
             } else {
                 MergeDecision::Reject
             },
-            quality_score: None,
             engine: self.name(),
             cost_usd: 0.0,
         })
@@ -676,9 +656,47 @@ impl DecisionEngine for DeterministicJudge {
 }
 
 pub fn build_decision_engine(cfg: &SwarmConfig) -> Box<dyn DecisionEngine> {
+    if cfg.jev_observe {
+        return Box::new(DeterministicJudge);
+    }
     if let Some(jev) = JevClient::from_config(cfg) {
         Box::new(jev)
     } else {
         Box::new(DeterministicJudge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+
+    #[test]
+    fn jev_validates_typed_answers_and_complete_choice_support() {
+        let ids = BTreeMap::from([("first".into(), 1), ("second".into(), 2)]);
+        for (answer, expected) in [
+            (
+                r#"{"choice":"second","probabilities":{"first":0.1,"second":0.9}}"#,
+                Some((2, 0.9)),
+            ),
+            (r#"{"choice":"second","probabilities":{"second":1}}"#, None),
+            (
+                r#"{"choice":"second","probabilities":{"first":0.6,"second":0.8}}"#,
+                None,
+            ),
+            (r#"{"choice":"missing","confidence":1}"#, None),
+        ] {
+            let response = parse(&format!(r#"{{"answers":{{"winner":{answer}}}}}"#)).unwrap();
+            assert_eq!(ranked_choice(&response, &ids), expected);
+        }
+        for answer in [
+            r#"{"type":"score","noul":1}"#,
+            r#"{"noul":-0.1}"#,
+            r#"{"noul":"1"}"#,
+            "{}",
+        ] {
+            let response = parse(&format!(r#"{{"answers":{{"safe":{answer}}}}}"#)).unwrap();
+            assert_eq!(probability(&response, "safe"), None);
+        }
     }
 }

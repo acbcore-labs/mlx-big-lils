@@ -1,6 +1,6 @@
 # mlx-big-lils — Local Apple Silicon MLX Coding Swarm (`mlx-swarm v0.6.0`)
 
-A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to push 2B–12B local MLX models on a **16 GB Apple Silicon MacBook Pro (M1 Pro)** far above their stock weight class—with **fail-closed mechanical & adversarial verification**, **1-turn post-veto Deep self-repair**, optional **TypeSafe Jev 1.16** decision routing (~$0.00005/call), and **100% offline fallback**.
+A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to push 2B–12B local MLX models on a **16 GB Apple Silicon MacBook Pro (M1 Pro)** far above their stock weight class—with **fail-closed mechanical & adversarial verification**, **1-turn post-veto Deep self-repair**, optional **TypeSafe Jev 1.16** decision routing, and **100% offline fallback**.
 
 ---
 
@@ -92,7 +92,11 @@ Without `--apply`, `mlx-swarm` saves a base-tree-pinned patch to `.mlx-swarm/pat
 
 ## Optional: Enabling TypeSafe Jev 1.16 Decision Routing
 
-Jev 1.16 provides fast (~90–150ms, ~$0.00005/call) Best-of-N selection, convergence pruning, and merge-safety gating (`Accept` / `Undecided` / `Reject`). Create a `.env` file in the `mlx-big-lils` root (ignored by git):
+Start with `--jev-observe` to keep routing, retries and approval local. After local approval it sends the task, invariants and final diff to the configured provider for one advisory review. With credentials, legacy runs use Jev gating by default. Other CLI strategies require `--jev` for gating. See [Jev modes and offline replay](docs/USAGE_GUIDE.md#jev-modes-and-replay).
+
+On [23 saved 9B patches](benchmarks/pilot-24/MEASUREMENTS.md#jev-safety-replay), Jev was uncertain about both incorrect patches and rejected one correct patch. Keep the local judge for routine single-worker runs.
+
+Configure a trusted `.env` in the `mlx-big-lils` root (ignored by git).
 
 ```bash
 JEV_API_KEY="your_typesafe_or_openrouter_key"

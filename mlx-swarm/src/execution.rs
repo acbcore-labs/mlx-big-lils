@@ -41,6 +41,8 @@ struct Usage {
     cached: u64,
     peak_mb: Option<u64>,
     events: Vec<J>,
+    jev_calls: usize,
+    jev_stopped: bool,
     missing_prompt: bool,
     missing_cached: bool,
     missing_completion: bool,
@@ -72,6 +74,39 @@ impl Execution {
         fields.insert("event", kind.into());
         fields.insert("ms", (self.start.elapsed().as_millis() as u64).into());
         self.usage.lock().unwrap().events.push(fields);
+    }
+
+    /// Shared by every worker, replan and milestone. Leave the last two calls
+    /// for the selected patch and a possible post-veto repair.
+    pub(crate) fn admit_jev(
+        &self,
+        max: usize,
+        timeout_ms: u64,
+        safety: bool,
+    ) -> Result<u64, &'static str> {
+        let mut u = self.usage.lock().unwrap();
+        if u.jev_stopped {
+            return Err("circuit_open");
+        }
+        if u.jev_calls >= if safety { max } else { max.saturating_sub(2) } {
+            return Err("call_limit");
+        }
+        if self.limits.seconds != 0 {
+            let remaining = self
+                .limits
+                .seconds
+                .saturating_mul(1000)
+                .saturating_sub(self.start.elapsed().as_millis() as u64);
+            if remaining < timeout_ms.saturating_add(1000) {
+                return Err("deadline");
+            }
+        }
+        u.jev_calls += 1;
+        Ok(timeout_ms)
+    }
+
+    pub(crate) fn stop_jev(&self) {
+        self.usage.lock().unwrap().jev_stopped = true;
     }
 
     // A scheduling boundary, not a machine-wide allocation limit. Recheck after waiting
@@ -171,6 +206,8 @@ impl Execution {
                 ]),
             ),
             ("schema", 2usize.into()),
+            ("jev_calls", u.jev_calls.into()),
+            ("jev_circuit_open", u.jev_stopped.into()),
             ("prompt_complete", (!u.missing_prompt).into()),
             ("cache_complete", (!u.missing_cached).into()),
             ("completion_complete", (!u.missing_completion).into()),
@@ -190,6 +227,7 @@ impl Execution {
             Ok(out) => {
                 obj.insert("base_tree", out.base_tree_hash.clone().into());
                 obj.insert("audit", out.audit.label().into());
+                obj.insert("jev_cost_usd", out.jev_cost_usd.into());
                 obj.insert("winner", out.winner_id.map(J::from).unwrap_or(J::Null));
                 obj.insert("merge", format!("{:?}", out.merge_decision).into());
                 obj.insert(

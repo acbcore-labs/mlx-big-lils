@@ -9,7 +9,7 @@
 `mlx-swarm/Cargo.toml` has **zero external crates**.
 - Compiles offline in ~2–10 seconds (`cargo build --release --offline`, 0 bytes network).
 - Uses Rust `std` for RFC 8259 JSON (`json.rs`), HTTP/1.1 (`http.rs`), multi-threaded `git worktree` management (`worktree.rs`), Unix domain sockets (`daemon.rs`), and JSON-RPC stdio (`lsp.rs`).
-- Uses macOS native `/usr/bin/sqlite3` (WAL mode) for the blackboard and `/usr/bin/curl` (TLS) for optional Jev 1.16 calls.
+- Uses macOS native `/usr/bin/sqlite3` (WAL mode) for the blackboard and native `libcurl` for optional Jev 1.16 calls.
 
 ---
 
@@ -42,7 +42,7 @@ User Task + Target Repo
        │     ├─ Worker 2 (T=0.75): Deep tier (:8080) direct
        │     └─ SharedScratchpad exchanges peer dead-ends & discoveries; Convergence Judge prunes loops
        │
-       ├─ Stage 4: Best-of-N Decision Engine (Jev 1.16 Choice/Noul/Score or Deterministic Min-Diff)
+       ├─ Stage 4: Best-of-N Decision Engine (Jev 1.16 Choice/Noul or Deterministic Min-Diff)
        │           Strict F12 winner validation (only oracle-passing candidates are eligible)
        │
        ├─ Stage 4.5: Mechanical Pins Verification (`ProposedPatch` -> `VerifiedPatch`)
@@ -146,14 +146,17 @@ Small 2B–12B models struggle with fragile unified diffs. `mlx-swarm` supports 
 
 ## 7. TypeSafe Jev 1.16 Integration & Security (`decision.rs`, `config.rs`)
 
-When `JEV_API_KEY` and `JEV_API_URL` are configured (and `--offline` is not set), Jev 1.16 handles:
-1. **Task Tier Routing**: Decides Fast vs. Deep start tier (`route_task`).
-2. **Convergence Pruning**: Checks whether consecutive worker errors are making progress (`check_convergence`).
-3. **Best-of-N & Merge Safety**: Selects the winning passing candidate and computes `safe_to_merge_prob` mapped to `Accept` / `Undecided` / `Reject`.
+[Jev modes and replay](USAGE_GUIDE.md#jev-modes-and-replay) describes activation and data sent to the service. Observation keeps the deterministic judge for the entire run, including staged work. The final review runs synchronously after local approval and any requested apply. Its result affects only telemetry. An invalid observation endpoint disables the observer.
 
-**Security Hardening (`F8`)**:
-- Credentials are loaded **only** from process environment, explicit `--env-file`, or the trusted `mlx-swarm` tool-home `.env` — **never** from an untrusted target repository's `.env`.
-- Outbound `JEV_API_URL` is strictly restricted to allowlisted hosts (`api.typesafe.ai`, `openrouter.ai`) unless the user explicitly passes `--allow-jev-host`.
+In gate mode the controller retains these responsibilities.
+
+1. Multi-file routing stays local. Otherwise clear evidence of coordination or complexity selects Deep. Fast requires a localized change with low multi-file probability. Ambiguous answers preserve the local route.
+2. Bounded recovery and adaptive branches retain their own stop rules. For other branches a measured improvement skips remote pruning. Identical diagnostics can stop locally. A missing or invalid convergence answer cannot prune a changed diagnostic.
+3. The controller screens oracle passes with mechanical pins and groups identical diffs. With at least two distinct eligible patches, a [Choice](https://docs.typesafe.ai/primitives/choice) must have a valid distribution over exactly the supplied options and majority support for the selected label. Otherwise the deterministic winner proceeds to safety review. Ranking alone never grants approval.
+4. A [Noul](https://docs.typesafe.ai/primitives/noul) evaluates the entire selected patch against the task and invariants. The default decision is Accept at or above 0.70, Reject at or below 0.30 and Undecided in between. Invalid, missing, skipped and failed safety responses are Undecided with no probability. A real auditor approval is required to proceed through uncertainty. Milestones without a blocking auditor stop on uncertainty without replanning. Rejection can trigger one distinct repair under the existing repair policy. The replacement must pass its own checks.
+5. Credentials come from one trusted source. By default only HTTPS on port 443 at `api.typesafe.ai`, `api.us.typesafe.ai` or `openrouter.ai` is allowed. `--allow-jev-host` explicitly overrides this restriction. Never send credentials to an untrusted host.
+
+Each coordinator or worker uses a separate persistent Jev handle. Requests skip scheduling if the run deadline cannot accommodate their timeout plus one second. The last two request slots are reserved for safety reviews. A transport failure, malformed JSON or non-success HTTP response disables subsequent requests for the run. In-flight work may finish. Responses are capped at 256 KiB.
 
 ## v0.6 context admission and recovery
 

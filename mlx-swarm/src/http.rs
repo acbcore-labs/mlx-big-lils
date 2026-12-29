@@ -52,13 +52,18 @@ const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
 const CURLOPT_CUSTOMREQUEST: c_int = 10036;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_WRITEDATA: c_int = 10001;
-const CURLOPT_TIMEOUT: c_int = 13;
+const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_CONNECTTIMEOUT: c_int = 78;
 const CURLOPT_NOSIGNAL: c_int = 99;
 const CURLOPT_TCP_KEEPALIVE: c_int = 213;
 const CURLOPT_HTTP_VERSION: c_int = 84;
 const CURL_HTTP_VERSION_2TLS: c_long = 4;
 const CURLINFO_RESPONSE_CODE: c_int = 0x200000 + 2;
+
+struct ResponseBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 
 extern "C" fn curl_write_cb(
     ptr: *const c_char,
@@ -71,9 +76,12 @@ extern "C" fn curl_write_cb(
         return total;
     }
     unsafe {
-        let buf = &mut *(userdata as *mut Vec<u8>);
+        let buf = &mut *(userdata as *mut ResponseBuffer);
+        if total > buf.limit.saturating_sub(buf.bytes.len()) {
+            return 0;
+        }
         let slice = std::slice::from_raw_parts(ptr as *const u8, total);
-        buf.extend_from_slice(slice);
+        buf.bytes.extend_from_slice(slice);
     }
     total
 }
@@ -104,14 +112,54 @@ fn shared_curl_pool() -> &'static Mutex<PersistentCurlHandle> {
     })
 }
 
+// Jev must never queue behind a long remote generation on the MLX handle.
+// Keep connections warm on the coordinator thread across routing and reviews.
+thread_local! {
+    static JEV_HANDLE: Mutex<PersistentCurlHandle> = {
+        shared_curl_pool(); // once-only curl_global_init
+        Mutex::new(PersistentCurlHandle { raw: ptr::null_mut() })
+    };
+}
+
+pub(crate) fn jev_request(
+    url: &str,
+    payload: &JsonValue,
+    key: &str,
+    timeout_ms: u64,
+) -> Result<JsonValue, &'static str> {
+    let body = payload.to_json_string();
+    let response = JEV_HANDLE
+        .with(|pool| {
+            libcurl_request(
+                pool,
+                "POST",
+                url,
+                Some(&body),
+                Some(key),
+                timeout_ms,
+                256 * 1024,
+            )
+        })
+        .map_err(|_| "transport_error")?;
+    // Never propagate server response bodies, URLs or credentials into run logs.
+    match response.status {
+        200..=299 => json::parse(&response.body).map_err(|_| "invalid_json"),
+        401 | 403 => Err("auth_error"),
+        429 => Err("rate_limited"),
+        _ => Err("http_error"),
+    }
+}
+
 fn libcurl_request(
+    pool: &Mutex<PersistentCurlHandle>,
     method: &str,
     url: &str,
     body: Option<&str>,
     bearer: Option<&str>,
-    timeout_s: u64,
+    timeout_ms: u64,
+    limit: usize,
 ) -> Result<HttpResponse, String> {
-    let mut guard = shared_curl_pool()
+    let mut guard = pool
         .lock()
         .map_err(|_| "curl pool mutex poisoned".to_string())?;
 
@@ -127,7 +175,10 @@ fn libcurl_request(
     let c_method = CString::new(method).map_err(|_| "HTTP method contains NUL byte".to_string())?;
 
     let mut headers: *mut CurlSlist = ptr::null_mut();
-    let mut response_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut response_buf = ResponseBuffer {
+        bytes: Vec::with_capacity(1024),
+        limit,
+    };
 
     unsafe {
         // curl_easy_reset preserves live TCP/TLS/HTTP2 connections in the handle's connection cache!
@@ -137,11 +188,13 @@ fn libcurl_request(
         curl_easy_setopt(handle, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
         curl_easy_setopt(handle, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1 as c_long);
-        curl_easy_setopt(handle, CURLOPT_TIMEOUT, timeout_s.max(1) as c_long);
+        if curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, timeout_ms.max(1) as c_long) != CURLE_OK {
+            return Err("could not set request timeout".into());
+        }
         curl_easy_setopt(
             handle,
             CURLOPT_CONNECTTIMEOUT,
-            timeout_s.clamp(1, 10) as c_long,
+            timeout_ms.div_ceil(1000).clamp(1, 10) as c_long,
         );
 
         let h_accept = CString::new("Accept: application/json").unwrap();
@@ -173,7 +226,7 @@ fn libcurl_request(
         curl_easy_setopt(
             handle,
             CURLOPT_WRITEDATA,
-            (&mut response_buf as *mut Vec<u8>) as *mut c_void,
+            (&mut response_buf as *mut ResponseBuffer) as *mut c_void,
         );
 
         let rc = curl_easy_perform(handle);
@@ -200,7 +253,7 @@ fn libcurl_request(
 
         Ok(HttpResponse {
             status: status_code as u16,
-            body: String::from_utf8_lossy(&response_buf).to_string(),
+            body: String::from_utf8_lossy(&response_buf.bytes).to_string(),
         })
     }
 }
@@ -233,7 +286,15 @@ pub fn http_request(
     timeout_s: u64,
 ) -> Result<HttpResponse, String> {
     if url.starts_with("https://") {
-        return libcurl_request(method, url, body, bearer, timeout_s);
+        return libcurl_request(
+            shared_curl_pool(),
+            method,
+            url,
+            body,
+            bearer,
+            timeout_s.saturating_mul(1000),
+            usize::MAX,
+        );
     }
 
     let (host_header, socket_addr, path) = parse_local_http_url(url)?;

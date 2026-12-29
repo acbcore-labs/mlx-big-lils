@@ -68,3 +68,20 @@ All five trials used `py_07`, `cpp_07` and `rs_07` with the 9B single worker and
 No arm in these trials produced a false accept. In the last trial, plain single achieved 3.76 solves/min and caller checks achieved 2.31. The approved Rust assertion was reconstructed from the second model response and the fixed test template and run against both saved `rs_07` patches from the 24-task comparison. Both patches passed the visible suite. The assertion rejected the adaptive patch and passed the single-worker patch.
 
 The Rust model first predicted `true`, then switched to `false` after the first assertion passed on the base. For a Boolean, choosing the opposite of current behavior can produce a failing test without establishing intent. The hidden check agreed in this case. Generated assertions remain experimental. Prefer an independently specified `--challenge` where available. The final prompt cleanup removed a conflicting code-fence instruction after the last measured trial.
+
+## Jev safety replay
+
+**Decision on December 29, 2026 — keep local judging.** The [23 live reviews](jev_single_replay.csv) used the exposed 24-task single-worker 9B arm of experiment `817207334f5c4cdebbac66f8c293927c`. The original run produced 21 verified solves and two false accepts. The remaining task, `cpp_06`, had no applied patch. The replay checked the pinned patch hashes before sending the public task prompt and raw diff. No tests, outcomes or unchanged source files were sent. The request used `jev-1.16.0` with an empty invariants list.
+
+| Archived result | Accept (≥0.70) | Undecided | Reject (≤0.30) |
+|---|---:|---:|---:|
+| Passed visible and hidden tests | 19 | 1 | 1 |
+| Failed hidden tests | 0 | 2 | 0 |
+
+Both incorrect patches landed in the uncertain band (`rs_04` 0.58, `rs_05` 0.64). With no blocking auditor and no repair, an Accept-only rule would have withheld both errors and two correct solutions. This misses the predefined screen requiring a clear rejection of at least one incorrect patch and zero correct patches at risk.
+
+The correct `cpp_04` patch scored 0.28. The original [ring buffer](tasks/cpp_04/buggy/ring.hpp) already wrapped the head in `pop`. The correct `rs_08` patch scored 0.35. The existing [caller](tasks/rs_08/buggy/lib.rs) already delegated to the repaired helper. Both requirements were outside the submitted hunks. Missing context is a plausible explanation. These probabilities alone cannot establish why Jev answered that way.
+
+Cold request latency was 112 ms median and 137 ms p95. Total estimated cost was $0.000573 using the client’s usage accounting. This screen ran no MLX inference and measured neither repairs nor end-to-end routing. Do not adjust thresholds on this sample. A future test of extra evidence about unchanged behavior should use independent tasks and explicit approval for any additional source sent.
+
+The archived generation revision was `4601dfcc443e23890595adb10614c90a39141b8f`. The review binary SHA-256 was `940c422921421544c43507f3e2c8e8763ec8a831bb275e41c1f492a486dfeecc`. See the [replay procedure](../../docs/USAGE_GUIDE.md#compare-safety-judgments-on-a-frozen-arm).

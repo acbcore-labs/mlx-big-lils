@@ -14,6 +14,9 @@
   "enable_auditor": true,
   "enable_lsp": false,
   "jev_model": "typesafe/jev-1.16",
-  "jev_convergence_threshold": 0.45,
-  "jev_merge_threshold": 0.75
+  "jev_timeout_ms": 1500,
+  "jev_max_calls": 12,
+  "jev_max_state_bytes": 28000,
+  "jev_convergence_threshold": 0.30,
+  "jev_merge_threshold": 0.70
 }

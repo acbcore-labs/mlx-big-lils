@@ -75,6 +75,9 @@ pub struct SwarmConfig {
     pub jev_convergence_threshold: f64,
     pub jev_merge_threshold: f64,
     pub jev_max_state_bytes: usize,
+    pub jev_timeout_ms: u64,
+    pub jev_max_calls: usize,
+    pub jev_observe: bool,
     pub offline_only: bool,
 }
 
@@ -102,7 +105,14 @@ pub fn extract_url_host(url: &str) -> Option<String> {
 }
 
 pub fn is_allowed_jev_host(url: &str) -> bool {
-    extract_url_host(url).is_some_and(|h| ALLOWED_JEV_HOSTS.iter().any(|allowed| *allowed == h))
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    ALLOWED_JEV_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
 }
 
 impl Default for SwarmConfig {
@@ -156,7 +166,9 @@ impl Default for SwarmConfig {
             jev_model: "typesafe/jev-1.16".to_string(),
             jev_convergence_threshold: 0.30,
             jev_merge_threshold: 0.70,
-            // TypeSafe docs: keep state < 32,000 bytes for fast default mode
+            jev_observe: false,
+            jev_timeout_ms: 1500,
+            jev_max_calls: 12,
             jev_max_state_bytes: 28_000,
             offline_only: false,
         }
@@ -258,6 +270,30 @@ impl SwarmConfig {
                     .filter(|n| v.as_f64() == Some(*n as f64))
                     .ok_or_else(|| format!("{k} must be an unsigned integer")),
             };
+            for key in ["jev_timeout_ms", "jev_max_calls", "jev_max_state_bytes"] {
+                if val.get(key).is_some() {
+                    let n = limit(key)?;
+                    match key {
+                        "jev_timeout_ms" if (1..=10_000).contains(&n) => cfg.jev_timeout_ms = n,
+                        "jev_max_calls" if (1..=100).contains(&n) => cfg.jev_max_calls = n as usize,
+                        "jev_max_state_bytes" if (1..=28_000).contains(&n) => {
+                            cfg.jev_max_state_bytes = n as usize
+                        }
+                        _ => return Err(format!("invalid {key}")),
+                    }
+                }
+            }
+            for (key, range) in [
+                ("jev_merge_threshold", 0.5..=1.0),
+                ("jev_convergence_threshold", 0.0..=0.5),
+            ] {
+                if val
+                    .get(key)
+                    .is_some_and(|v| v.as_f64().is_none_or(|f| !range.contains(&f)))
+                {
+                    return Err(format!("invalid {key}"));
+                }
+            }
             cfg.limits = Limits {
                 seconds: limit("budget_seconds")?,
                 tokens: limit("budget_tokens")? as usize,
@@ -292,14 +328,30 @@ impl SwarmConfig {
         Ok(cfg)
     }
 
+    pub fn jev_mode(&self) -> &'static str {
+        if self.offline_only || self.jev_api_key.is_none() || self.jev_api_url.is_none() {
+            "off"
+        } else if self.jev_observe {
+            "observe"
+        } else {
+            "gate"
+        }
+    }
+
     pub fn validate_jev_host(&self) -> Result<(), String> {
         if self.offline_only {
             return Ok(());
         }
-        if let (Some(_), Some(ref url)) = (&self.jev_api_key, &self.jev_api_url) {
+        if let (Some(key), Some(url)) = (&self.jev_api_key, &self.jev_api_url) {
+            if key.is_empty() || key.chars().any(char::is_control) {
+                return Err("invalid Jev credential".into());
+            }
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                return Err("invalid Jev endpoint scheme".into());
+            }
             if !self.allow_jev_host && !is_allowed_jev_host(url) {
                 return Err(format!(
-                    "refusing to send JEV_API_KEY to non-allowlisted host `{url}` (allowed: {:?}; pass --allow-jev-host to override)",
+                    "refusing to send JEV_API_KEY to non-allowlisted host (allowed: {:?}; pass --allow-jev-host to override)",
                     ALLOWED_JEV_HOSTS
                 ));
             }

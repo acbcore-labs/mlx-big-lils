@@ -122,6 +122,8 @@ def check_report(row, report, flags):
     if report.get("schema") == 2:
         check_context(row, report, flags, settings)
     require(settings.get("offline"), f"{label} missing offline setting")
+    require(settings.get("jev_mode", "off") == "off" and not report.get("jev_calls")
+            and not any(e["event"].startswith("jev_") for e in events), f"{label} Jev activity")
     require(report["applied"] == bool(row["files_changed"]), f"{label} application mismatch")
     require(row["completion_tokens"] == report["completion_tokens"], f"{label} usage mismatch")
     for option, key in [("--budget-tokens", "tokens"), ("--budget-seconds", "seconds")]:
