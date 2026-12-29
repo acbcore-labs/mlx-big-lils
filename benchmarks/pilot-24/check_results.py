@@ -15,10 +15,112 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def check_context(row, report, flags, settings):
+    from run_pilot import context_metrics
+    events = report["events"]
+    policy = settings["policies"]
+    for key, value in policy.items():
+        flag = "--" + key.replace("_", "-")
+        if flag in flags:
+            require(str(value) == flags[flags.index(flag)+1], f"wrong {flag}")
+    for key, value in context_metrics(report).items():
+        require(key in row and row[key] == value, f"wrong {key} measurement")
+    calls = [e for e in events if e["event"] == "inference"]
+    usage = [e["usage"] or {} for e in calls]
+    for key, known, items in (
+        ("prompt_tokens", "prompt_complete", usage),
+        ("completion_tokens", "completion_complete", usage),
+        ("cached_tokens", "cache_complete", [u.get("prompt_tokens_details") or {} for u in usage]),
+    ):
+        require(report[known] == all(u.get(key) is not None for u in items), f"invalid {known}")
+        require(report[key] == sum(u.get(key) or 0 for u in items), f"invalid {key} accounting")
+    charged = 0
+    for call, used in zip(calls, usage):
+        require(call["role"] and call["tier"] in ("fast", "deep") and call["attempt"] >= 1,
+                "missing inference attribution")
+        require(0 < call["reserved"] <= call["requested"], "invalid reservation")
+        require(used.get("completion_tokens", 0) <= call["reserved"], "server exceeded reservation")
+        charged += used.get("completion_tokens", call["reserved"])
+        estimate = sum(s["estimated_tokens"] for s in call["sections"])
+        require(call["estimated_tokens"] == estimate, "section sum mismatch")
+        if policy["context_policy"] == "bounded":
+            window = policy[call["tier"] + "_context_tokens"]
+            require(call["window"] == window and call["safety_reserve"] == max(512, (window+9)//10),
+                    "context window mismatch")
+            require(estimate + call["requested"] + call["safety_reserve"] <= window, "admission overflow")
+            require(not call["overflow"] and used.get("prompt_tokens", 0) + call["reserved"] <= window,
+                    "reported context overflow")
+    require(charged == report["charged_tokens"], "reservation accounting mismatch")
+    active = candidate = None
+    repair_calls = 0
+    for event in events:
+        kind = event["event"]
+        if kind == "repair_started":
+            require(active is None, "nested repair")
+            active, candidate, repair_calls = event, None, 0
+        elif kind == "inference" and event["role"] == "audit_repair":
+            require(active and event["worker"] == active["worker"] and event["tier"] == "deep",
+                    "missing repair origin")
+            repair_calls += 1
+            require(repair_calls == 1, "extra repair call")
+        elif kind == "repair_candidate":
+            require(active and repair_calls == 1 and candidate is None and
+                    event["worker"] == active["worker"] and event["base_tree"] == active["base_tree"],
+                    "invalid repair candidate")
+            candidate = event
+        elif kind in ("post_audit_repair", "repair_rejected"):
+            require(active and active["worker"] == event["worker"], "unattributed repair")
+            if kind == "post_audit_repair":
+                require(active["prior_diff_id"] != event["diff_id"], "unchanged repair")
+                require(candidate and event["passed"] and candidate["diff_id"] == event["diff_id"],
+                        "repair lacks matching candidate")
+            active = None
+    if report["applied"]:
+        require(active is None and calls, "incomplete inference or repair history")
+        require(any(e["event"] == "attempt_result" and e["passed"] for e in events),
+                "missing successful candidate")
+        final = events[-1]
+        require(final["event"] == "decision" and final["approved"] and final["applied"]
+                and final["base_tree"] == report["base_tree"] and final["audit"] == report["audit"],
+                "missing or inconsistent final decision")
+        deep = settings.get("deep") and not any(e["event"] == "single_fallback" for e in events)
+        if not deep:
+            accepted = [e for e in events if e["event"] == "post_audit_repair" or
+                        (e["event"] == "candidate" and e["passed"] and e["worker"] == report["winner"])]
+            require(accepted and accepted[-1]["diff_id"] == final["diff_id"], "unverified final diff")
+        if deep:
+            require(events[-2]["event"] == "integration_review" and events[-2]["pins_passed"]
+                    and events[-2]["diff_id"] == final["diff_id"] and events[-2]["audit"] == final["audit"],
+                    "missing cumulative verification")
+            if settings.get("audit"):
+                require(final["audit"] == "approved", "integration audit missing")
+        if deep and policy["handoff_policy"] == "verified":
+            pending = set()
+            done = set()
+            replayed = set()
+            for event in events:
+                if event["event"] == "milestone":
+                    require(not pending and event["id"] not in done and set(event["depends_on"]) <= done,
+                            "milestones out of order")
+                    pending.add(event["id"])
+                    replayed.clear()
+                if event["event"] == "verification" and event["phase"] == "final_replay" and event["exit"] == 0:
+                    replayed.add(event["command_id"])
+                if event["event"] == "checkpoint":
+                    require(event["oracle_passed"] and event["paths"] and event["tree"] and
+                            event["id"] in pending and event["oracle_id"] in replayed, "unverified checkpoint")
+                    done.add(event["id"])
+                    replayed.clear()
+                    pending.remove(event["id"])
+            require(not pending and len(done) > 1 and replayed, "missing milestone or integration evidence")
+
+
 def check_report(row, report, flags):
     label = f"{row['arm']}/{row['task_id']}"
     events = report["events"]
     settings = next((e for e in events if e["event"] == "settings"), {})
+    if report.get("schema") == 2:
+        check_context(row, report, flags, settings)
     require(settings.get("offline"), f"{label} missing offline setting")
     require(report["applied"] == bool(row["files_changed"]), f"{label} application mismatch")
     require(row["completion_tokens"] == report["completion_tokens"], f"{label} usage mismatch")
@@ -45,7 +147,7 @@ def check_report(row, report, flags):
     audits = [e["status"] for e in events if e["event"] == "winner_audit"]
     repairs = [e["audit"] for e in events if e["event"] == "post_audit_repair"]
     if policy in ("gate", "observe"):
-        require(not repairs, f"{label} unexpected repair")
+        require(not repairs and not any(e["event"]=="repair_started" for e in events), f"{label} unexpected repair")
     if "--caller-check-mode" in flags:
         mode = flags[flags.index("--caller-check-mode") + 1]
         require(settings.get("caller_check_mode") == mode and settings.get("caller_check") == (mode != "off"),
@@ -61,7 +163,7 @@ def check_report(row, report, flags):
                 and not any(e.get("phase") in ("regression_red", "regression_green")
                             for e in events[skipped[0]:]), f"{label} invalid caller waiver")
     if report["applied"]:
-        if policy in ("observe", "gate", "repair") and not settings.get("deep"):
+        if policy in ("observe", "gate", "repair") and (not settings.get("deep") or any(e["event"] == "single_fallback" for e in events)):
             require(len(audits) == 1 and audits[0] in ("approved", "vetoed", "unavailable"),
                     f"{label} missing winner audit")
             review = next(i for i, e in enumerate(events) if e["event"] == "winner_audit")
@@ -119,7 +221,7 @@ def check_results(folder, suite, binary):
         require(row["experiment"] == experiment["experiment"], "mixed experiments")
         values = dict(row, binary_sha256=experiment["binary_sha256"])
         for key, value in metric.items():
-            require(value == ("" if values[key] is None else str(values[key])), f"CSV mismatch {key}")
+            require(value == ("" if values.get(key) is None else str(values[key])), f"CSV mismatch {key}")
         changed = set(row["files_changed"])
         outside = changed.difference(tasks[task]["target_files"])
         applied = bool(changed) and row["exit_code"] == 0
@@ -136,7 +238,11 @@ def check_results(folder, suite, binary):
             elif applied and "--config" not in arms[arm]:
                 raise ValueError(f"{arm}/{task} missing selected patch")
         if not row["timed_out"] or log.exists():
-            check_report(row, json.loads(log.read_text()), arms[arm])
+            report = json.loads(log.read_text())
+            if report.get("schema") == 2 and experiment["locked"]:
+                settings = next(e for e in report["events"] if e["event"] == "settings")
+                require(settings["deep"] == bool(tasks[task].get("deep")), "wrong milestone policy")
+            check_report(row, report, arms[arm])
     require(not pending, "incomplete experiment")
     return len(rows), sum(r["timed_out"] for r in rows)
 

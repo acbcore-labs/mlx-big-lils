@@ -4,8 +4,12 @@ use crate::region::EditMode;
 
 pub fn failure(text: &str) -> &'static str {
     let s = text.to_lowercase();
+    if s.starts_with("context_exhausted") || s.starts_with("unsupported_profile") {
+        return "capacity";
+    }
     if [
         "budget",
+        "server reported context window overflow",
         "connection refused",
         "connect failed",
         "http timeout",
@@ -18,6 +22,7 @@ pub fn failure(text: &str) -> &'static str {
         "infrastructure"
     } else if [
         "truncated",
+        "patch format mismatch",
         "parse error",
         "fenced",
         "search",
@@ -118,9 +123,115 @@ pub fn branch_feedback(candidates: &[CandidateReport]) -> Option<String> {
     ))
 }
 
+// Exact patch equality and normalized, full bounded evidence. Keep the original
+// diagnostic for the next model (including source lines and assertion values).
+pub fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            if let Some((_, rest)) = token.split_once("/mlx-swarm-") {
+                if let Some((_, path)) = rest.split_once('/') {
+                    return path;
+                }
+            }
+            if token
+                .strip_prefix("pid=")
+                .is_some_and(|v| v.parse::<u32>().is_ok())
+            {
+                return "pid=<process>";
+            }
+            token
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+type Score = (u8, usize, std::cmp::Reverse<usize>);
+#[derive(Default)]
+pub struct Recovery {
+    seen: Vec<(String, String)>,
+    best: Option<(Score, String, String)>,
+    stale: usize,
+    previous: Option<Score>,
+    format_retried: bool,
+}
+
+impl Recovery {
+    pub fn allow_format(&mut self) -> bool {
+        !std::mem::replace(&mut self.format_retried, true)
+    }
+    pub fn backtrack(&self) -> Option<(String, String)> {
+        self.best.as_ref().map(|(_, d, s)| (d.clone(), s.clone()))
+    }
+    pub fn record(
+        &mut self,
+        diff: &str,
+        diagnostic: &str,
+        errors: usize,
+        passed_checks: usize,
+        fast: bool,
+    ) -> (Option<bool>, Option<&'static str>) {
+        let signature = normalize(diagnostic);
+        let phase = match failure(diagnostic) {
+            "behavior" => 0,
+            "compile" | "context" => 1,
+            _ => 2,
+        };
+        let score = (phase, errors, std::cmp::Reverse(passed_checks));
+        let better = self.previous.replace(score).map(|prev| score < prev);
+        if self.best.as_ref().is_none_or(|(b, _, _)| score <= *b) {
+            self.best = Some((score, diff.into(), diagnostic.into()));
+        }
+        // The first Deep attempt always gets a chance after a Fast failure.
+        if !fast && self.seen.iter().any(|(d, s)| d == diff && s == &signature) {
+            return (better, Some("repeated diff and diagnostic"));
+        }
+        self.seen.push((diff.to_owned(), signature));
+        if fast || better != Some(false) {
+            self.stale = 0
+        } else {
+            self.stale += 1
+        }
+        (
+            better,
+            (self.stale >= 2).then_some("two failures without progress"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_stops_cycles_and_preserves_values() {
+        let mut p = Recovery::default();
+        assert_eq!(
+            p.record("a", "/tmp/mlx-swarm-w0-11/src.rs:7 left: 2", 1, 0, false)
+                .1,
+            None
+        );
+        assert_eq!(p.record("b", "assert 2", 1, 0, false).1, None);
+        assert_eq!(
+            p.record("a", "/tmp/mlx-swarm-w0-12/src.rs:7 left: 2", 1, 0, false)
+                .1,
+            Some("repeated diff and diagnostic")
+        );
+        assert_ne!(normalize("left: 2"), normalize("left: 3"));
+        let mut p = Recovery::default();
+        p.record("a", "error: type", 2, 0, true);
+        assert_eq!(p.record("b", "error: type", 2, 0, false).1, None);
+        assert_eq!(
+            p.record("c", "error: type", 1, 0, false),
+            (Some(true), None)
+        );
+        assert_eq!(p.record("d", "error: type", 1, 0, false).1, None);
+        assert_eq!(
+            p.record("e", "error: type", 1, 0, false).1,
+            Some("two failures without progress")
+        );
+        assert_eq!(p.backtrack().unwrap().0, "e");
+        assert!(p.allow_format());
+        assert!(!p.allow_format());
+    }
     #[test]
     fn retains_behavioral_progress_and_prunes_repeats() {
         let mut p = Progress::default();

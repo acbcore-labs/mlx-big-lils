@@ -1,4 +1,4 @@
-# `mlx-swarm` Architecture Deep Dive (`v0.5.0`)
+# `mlx-swarm` Architecture Deep Dive (`v0.6.0`)
 
 `mlx-swarm` is a zero-dependency Rust coding swarm orchestrator designed specifically for **local 2B–12B MLX models on 16 GB Apple Silicon**. Rather than relying on a single large cloud frontier model to get code right in one shot, `mlx-swarm` surrounds small local models with **deterministic engineering scaffolding**: isolated `git worktree` sandboxes, real compiler/test oracles, KV-prefix-aligned repair loops, mechanical trust-boundary pins, Best-of-N judging, and an Adversarial Auditor with a 1-turn Deep self-repair loop.
 
@@ -154,3 +154,17 @@ When `JEV_API_KEY` and `JEV_API_URL` are configured (and `--offline` is not set)
 **Security Hardening (`F8`)**:
 - Credentials are loaded **only** from process environment, explicit `--env-file`, or the trusted `mlx-swarm` tool-home `.env` — **never** from an untrusted target repository's `.env`.
 - Outbound `JEV_API_URL` is strictly restricted to allowlisted hosts (`api.typesafe.ai`, `openrouter.ai`) unless the user explicitly passes `--allow-jev-host`.
+
+## v0.6 context admission and recovery
+
+The Rust orchestrator owns tools and selects one edit contract per call. Every MLX role builds a fresh system and user message. The client runs admission before reserving completion tokens or sending HTTP. Legacy requests retain their existing prompts. Bounded requests estimate one token per UTF-8 content byte and reserve the larger of 512 tokens and 10% of the configured window, rounded up, for framing and estimation uncertainty. The request's generation ceiling is reserved in the admission calculation independently of run-wide completion accounting.
+
+Required task, scope, invariants, source, output instructions and active failure evidence take precedence. Optional dependency and LSP context precedes lessons, then peer notes. The builder selects complete lines and leaves up to 3,584 bytes for dynamic strategy and recovery content before filling the static prefix. A larger required diagnostic can displace optional context. Prefix changes are expected when the edit mode, source region or retrieved evidence changes. Cache hits depend on the serving backend.
+
+The oracle continues draining both pipes with a 256 KiB limit per stream, retaining head and tail. Verification uses bounded captured evidence independently of the shorter repair diagnostic. Bounded prompts prioritize previous hunks that match reported files or identifiers. Audit always receives the complete diff or fails admission. A single-target edit can retry admission with a structural region, then route from Fast to Deep. Exhaustion produces a recorded rejection with no charge for an unsent request.
+
+Bounded recovery tracks exact diffs with normalized diagnostic signatures. It retains the strongest failure by category, error count and reported test count. A repeated pair or two successive comparisons without improvement stops a Deep branch. Format correction is allowed once. Fast failures leave a Deep opportunity when permitted by the attempt budget. Post-veto repair has one turn. An identical candidate preserves the previous rejection, even under the legacy recovery policy.
+
+Verified handoffs create a fresh scratchpad per stage and replan. Only successful staged checkpoints carry forward. The JSON handoff records dependencies, tree, actual paths, estimated changed declarations, acceptance criteria, invariants, oracle fingerprint and remaining obligations. Symbol attribution is heuristic. Full integration replay, stage oracles, applicable challenges, pins and cumulative review remain authoritative. Repository lessons require an approved application.
+
+Version 2 run reports add per-call roles, model profiles, token estimates, section reductions, usage completeness, candidate fingerprints, checkpoint and final decision events. Fingerprints support comparisons only. Keep reports private as they can include source excerpts. See the [qualification record](V06_QUALIFICATION.md).

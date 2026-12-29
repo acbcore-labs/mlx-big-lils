@@ -20,6 +20,9 @@ impl SwarmRouter {
         let mut deep = MlxClient::new(&cfg.deep_url, &cfg.deep_model, cfg.http_timeout_s);
         let mut fast_candidate = MlxClient::new(&cfg.fast_url, &cfg.fast_model, cfg.http_timeout_s);
 
+        deep.policy = cfg.policies.policy(false, &cfg.deep_model);
+        fast_candidate.policy = cfg.policies.policy(true, &cfg.fast_model);
+        fast_candidate.tier = "fast";
         deep.execution = cfg.execution.clone();
         fast_candidate.execution = cfg.execution.clone();
         let same_endpoint =

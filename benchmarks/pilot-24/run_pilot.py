@@ -132,7 +132,8 @@ def archive_patch(repo, log_path, report):
     if not re.fullmatch(r"run-[0-9]+-[0-9]+-[0-9]+", run_id):
         return None
     deep = any(e.get("deep") for e in report.get("events", []) if e["event"] == "settings")
-    suffix = "-deep.patch" if deep else ".patch"
+    atomic = any(e["event"] == "single_fallback" for e in report.get("events", []))
+    suffix = "-deep.patch" if deep and not atomic else ".patch"
     source = repo / ".mlx-swarm" / "patches" / (run_id + suffix)
     if not source.is_file() or source.resolve() != repo.resolve() / source.relative_to(repo):
         return None
@@ -168,6 +169,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         ]
         for f in ([] if discover else meta["target_files"]):
             cmd.extend(["--file", f])
+        if discover and meta.get("deep") is True:
+            cmd.append("--deep")
         cmd.extend(extra_flags)
         # Keep timeouts and disposable worktrees inside the task's temporary area.
         env["TMPDIR"] = str(pathlib.Path(tmp).resolve())
@@ -224,11 +227,12 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         swap_end = read_swap_used_gb()
         return {
             **policy_metrics(events),
+            **context_metrics(report),
             "patch_sha256": patch_sha,
             "located_all": set(meta["target_files"]).issubset(selected) if discover and report else None,
             "attempts": len(attempts) if report else None,
             "first_attempt_solve": stage == "solved" and len(attempts) == 1 and not any(
-                e["event"] == "post_audit_repair" for e in events) if report else None,
+                e["event"] in ("repair_started", "post_audit_repair") for e in events) if report else None,
             "completion_tokens": report.get("completion_tokens"),
             "peak_host_used_mb": report.get("peak_host_used_mb"),
             "swap_delta_gb": round(swap_end - swap_start, 3) if None not in (swap_start, swap_end) else None,
@@ -252,6 +256,31 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         }
 
 
+def context_metrics(report):
+    if report.get("schema") != 2:
+        return {}
+    events = report["events"]
+    calls = [e for e in events if e["event"] == "inference"]
+    def count(name):
+        return sum(e["event"] == name for e in events)
+    return {
+        "prompt_tokens": report["prompt_tokens"] if report["prompt_complete"] else None,
+        "cached_tokens": report["cached_tokens"] if report["cache_complete"] else None,
+        "completion_complete": report["completion_complete"],
+        "inference_calls": len(calls),
+        "reduced_sections": sum(s["reduction"] != "none" for e in calls for s in e["sections"]),
+        "context_rejections": sum(e.get("reason") == "context_exhausted" for e in events),
+        "checkpoints": count("checkpoint"),
+        "repair_starts": count("repair_started"),
+        "repair_stops": count("recovery_stop"),
+        "repair_successes": sum(e["event"] == "attempt_result" and e["attempt"] > 1 and e["passed"]
+                                for e in events),
+        "repair_attempts": sum(e["event"] == "attempt" and e["attempt"] > 1 for e in events),
+        "context_overflows": sum(e.get("overflow", False) for e in calls),
+        "inference_failures": sum(not e["ok"] for e in calls),
+    }
+
+
 def policy_metrics(events):
     settings = next((e for e in events if e["event"] == "settings"), {})
     return {
@@ -268,8 +297,12 @@ def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str)
         "experiment", "binary_sha256", "server_profile", "arm", "task_id",
         "visible_pass", "hidden_pass", "verified_solve", "false_accept", "unpinned_apply",
         "audit_policy", "winner_audit", "caller_inconclusive", "repaired",
+        "prompt_tokens", "cached_tokens", "completion_complete", "inference_calls",
+        "reduced_sections", "context_rejections", "context_overflows", "inference_failures",
+        "checkpoints", "repair_starts", "repair_stops", "repair_successes", "repair_attempts",
         "elapsed_s", "attempts", "completion_tokens", "peak_host_used_mb", "swap_delta_gb",
     ]
+    fields = [key for key in fields if key == "binary_sha256" or any(key in row for row in rows)]
     with path.open("x", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
@@ -351,9 +384,30 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         solves = sum(r["verified_solve"] for r in ar)
         first = [r["first_attempt_solve"] for r in ar if r.get("first_attempt_solve") is not None]
         locations = [r["located_all"] for r in ar if r.get("located_all") is not None]
-        tokens = [r["completion_tokens"] for r in ar if r.get("completion_tokens") is not None]
+        tokens = [r["completion_tokens"] for r in ar if r.get("completion_tokens") is not None and r.get("completion_complete", True)]
         cost = f"{sum(tokens)/solves:.1f}" if len(tokens)==len(ar) and solves else "unknown"
         details = [f"`{arm}`", f"{cost} completion tokens per solve"]
+        def values(key):
+            return [r[key] for r in ar] if all(r.get(key) is not None for r in ar) else []
+        inputs, cached = values("prompt_tokens"), values("cached_tokens")
+        if inputs and solves:
+            details.append(f"{sum(inputs)/solves:.1f} input tokens per solve")
+        if cached and sum(inputs):
+            details.append(f"{sum(cached)/sum(inputs):.1%} cache reuse")
+        if values("repair_attempts"):
+            attempts = sum(values("repair_attempts"))
+            if attempts:
+                details.append(f"{sum(values('repair_successes'))}/{attempts} retries passed the oracle")
+            starts = sum(values("repair_starts"))
+            if starts:
+                recovered = sum(r.get("repaired") and r["verified_solve"] for r in ar)
+                details.append(f"{recovered}/{starts} post-review repairs verified")
+            details.append(f"{sum(values('context_rejections'))} context rejections")
+        if values("peak_host_used_mb"):
+            details.append(f"{max(values('peak_host_used_mb'))} MiB sampled host peak")
+        if values("swap_delta_gb"):
+            details.append(f"{statistics.median(values('swap_delta_gb')):.3f} GiB median swap change")
+        details.append(f"{sum(bool(r.get('timed_out')) for r in ar)} timeouts")
         if first:
             details.append(f"{sum(first)}/{len(first)} reported first-attempt solves")
         if locations:

@@ -16,7 +16,43 @@ port=${MLX_DEEP_PORT:-18768}
 flags="--deep-url 127.0.0.1:$port --fast-url 127.0.0.1:$port --apply --offline --no-planner --no-auto-tier --workers 2 --max-repairs 2 --budget-seconds 90 --budget-tokens 2048"
 single="single:--strategy single --no-auditor $flags"
 adaptive="adaptive:--strategy adaptive --no-auditor $flags"
+timeout=100
+check_args=(--suite benchmarks/pilot-24)
+window=""
 case "${2:-full}" in
+  v06-*)
+    window=16384
+    capability=standard
+    if [[ $profile == solo-2b ]]; then window=8192; capability=compact; fi
+    common="--strategy single --deep-url 127.0.0.1:$port --fast-url 127.0.0.1:$port --apply --offline --no-auto-tier --workers 1 --max-repairs 2 --thinking off"
+    settings="--context-policy bounded --deep-profile $capability --deep-context-tokens $window"
+    if [[ $2 == v06-blind* ]]; then
+      common="$common --audit-policy repair --budget-seconds 300 --budget-tokens 6000"
+      timeout=310
+    else
+      common="$common --no-planner --no-auditor --budget-seconds 90 --budget-tokens 2048"
+    fi
+    base="single:$common"
+    candidate="combined:$common $settings --recovery-policy bounded --handoff-policy verified"
+    case "$2" in
+      v06-components) args=(--slice 6 --arm "$base" --arm "context:$common --context-policy bounded --deep-profile legacy" --arm "recovery:$common --recovery-policy bounded" --arm "$candidate") ;;
+      v06-forward) args=(--slice 24 --arm "$base" --arm "$candidate") ;;
+      v06-reverse) args=(--slice 24 --arm "$candidate" --arm "$base") ;;
+      v06-screen) args=(--slice 6 --arm "$base" --arm "$candidate") ;;
+      v06-blind|v06-blind-reverse)
+        suite=${V06_SUITE:-}
+        lock=${V06_LOCK:-}
+        if [[ ${3:-} != --dry-run ]]; then
+          [[ -n $suite && -f $lock ]] || { echo "Set V06_SUITE and V06_LOCK" >&2; exit 2; }
+          python3 -B benchmarks/pilot-24/qualify.py --preflight "$suite" "$lock"
+        fi
+        check_args=(--suite "$suite")
+        args=(--suite "$suite" --blind-lock "$lock")
+        if [[ $2 == v06-blind ]]; then args+=(--arm "$base" --arm "$candidate")
+        else args+=(--arm "$candidate" --arm "$base"); fi ;;
+      *) echo "Unknown v0.6 experiment" >&2; exit 2 ;;
+    esac ;;
+
   full) args=(--slice 24 --arm "$single" --arm "$adaptive") ;;
   reverse) args=(--slice 24 --arm "$adaptive" --arm "$single") ;;
   callers) args=(--tasks py_07,cpp_07,rs_07 --arm "$single" --arm "caller:--strategy single --no-auditor --caller-check $flags") ;;
@@ -41,6 +77,10 @@ if [[ ${3:-} == --dry-run ]]; then
   printf '%s\n' "$profile" "${args[@]}"
   exit 0
 fi
+if [[ ${2:-} == v06-* ]]; then
+  [[ ${3:-} == --wall-power ]] && pmset -g batt | grep -q 'AC Power' || { echo "Manual wall power required" >&2; exit 2; }
+  shift
+fi
 if (( $# > 2 )); then echo "Unexpected argument" >&2; exit 2; fi
 if nc -z 127.0.0.1 "$port" 2>/dev/null; then
   echo "Port $port already in use. Set MLX_DEEP_PORT to a free port." >&2
@@ -50,6 +90,11 @@ fi
 mkdir -p .mlx-swarm/experiments
 dest=$(mktemp -d ".mlx-swarm/experiments/$profile.XXXXXXXX")
 echo "Experiment directory: $dest"
+printf '{"profile":"%s","deep_model":"%s","prompt_cache_size":2,"port":%s}\n' \
+  "$profile" "$model" "$port" > "$dest/models.json"
+if [[ -n ${window:-} ]]; then
+  mlx-2b-bench/.venv/bin/python -B scripts/validate_profile.py "$model" "$window" "$dest/models.json"
+fi
 mlx-2b-bench/.venv/bin/mlx_lm.server --host 127.0.0.1 --port "$port" \
   --model "$model" --prompt-cache-size 2 > "$dest/server.log" 2>&1 &
 pid=$!
@@ -65,9 +110,7 @@ for ((i=0; i<90; i++)); do
   sleep 1
 done
 if ((i==90)); then echo "MLX startup timed out" >&2; exit 1; fi
-printf '{"profile":"%s","deep_model":"%s","prompt_cache_size":2,"port":%s}\n' \
-  "$profile" "$model" "$port" > "$dest/models.json"
 python3 -u benchmarks/pilot-24/run_pilot.py --server-metadata "$dest/models.json" \
-  --out-dir "$dest/results" --timeout 100 "${args[@]}"
-python3 benchmarks/pilot-24/check_results.py "$dest/results"
+  --out-dir "$dest/results" --timeout "$timeout" "${args[@]}"
+python3 benchmarks/pilot-24/check_results.py "$dest/results" "${check_args[@]}"
 cat "$dest/results/SCORECARD.md"

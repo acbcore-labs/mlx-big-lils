@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} != --wall-power && ${1:-} != --dry-run ]] || (( $# > 2 )); then
-  echo "Connect the wall charger first. Run scripts/pilot_wall_power.sh --wall-power [checks|baseline|screen|matrix|all]" >&2
+  echo "Connect the wall charger first. Run scripts/pilot_wall_power.sh --wall-power [checks|baseline|screen|matrix|all|v06|v06-components|v06-pairs|v06-screens|v06-blind]" >&2
   exit 2
 fi
 mode=$1
 phase=${2:-all}
 case "$phase" in
-  checks|baseline|screen|matrix|all) ;;
+  checks|baseline|screen|matrix|all|v06|v06-components|v06-pairs|v06-screens|v06-blind) ;;
   *) echo "Unknown phase: $phase" >&2; exit 2 ;;
 esac
 
@@ -25,7 +25,8 @@ pilot() {
     return
   fi
   check_power
-  scripts/pilot_e2e.sh "$@"
+  if [[ $2 == v06-* ]]; then scripts/pilot_e2e.sh "$@" --wall-power
+  else scripts/pilot_e2e.sh "$@"; fi
 }
 if [[ $mode == --wall-power && ( "$phase" == checks || "$phase" == all ) ]]; then
   check_power
@@ -47,4 +48,20 @@ if [[ "$phase" == screen || "$phase" == all ]]; then
 fi
 if [[ "$phase" == matrix || "$phase" == all ]]; then
   pilot solo-9b policies
+fi
+
+if [[ $phase == v06 || $phase == v06-components ]]; then
+  pilot solo-9b v06-components
+fi
+if [[ $phase == v06 || $phase == v06-pairs ]]; then
+  pilot solo-9b v06-forward
+  pilot solo-9b v06-reverse
+fi
+if [[ $phase == v06 || $phase == v06-screens ]]; then
+  pilot solo-2b v06-screen
+  pilot solo-12b v06-screen
+fi
+if [[ $phase == v06-blind ]]; then
+  pilot solo-9b v06-blind
+  pilot solo-9b v06-blind-reverse
 fi

@@ -10,12 +10,15 @@
 use crate::blackboard::{self, Blackboard, RunSummaryRecord};
 use crate::cartographer::RepoGraph;
 use crate::config::SwarmConfig;
+use crate::context::Profile;
 use crate::custody::{self, AgentId, LeaseManager, LeaseMode};
 use crate::decision::{self, CandidateReport, DecisionEngine, MergeDecision};
 use crate::execution::{Execution, Strategy};
 use crate::finalize::{self, AuditOutcome, OracleKind, ProposedPatch};
+use crate::intelligence::fingerprint;
 use crate::json::JsonValue as J;
 use crate::lsp::HeadlessLsp;
+use crate::memory::MilestoneHandoff;
 use crate::memory::{RepoMemory, SharedScratchpad};
 use crate::mlx::TaskPlan;
 use crate::oracle;
@@ -69,6 +72,7 @@ pub fn execute_swarm(
     run.execution.event(
         "settings",
         J::from_pairs([
+            ("policies", cfg.policies.report()),
             ("deep_model", cfg.deep_model.as_str().into()),
             ("fast_model", cfg.fast_model.as_str().into()),
             ("workers", cfg.workers.into()),
@@ -112,6 +116,25 @@ pub fn execute_swarm(
             execute_single_stage(&run, task, &files, None, None)
         }
     })();
+    if let Ok(out) = &result {
+        run.execution.event(
+            "decision",
+            J::from_pairs([
+                ("approved", out.solved.into()),
+                ("applied", out.applied.into()),
+                (
+                    "diff_id",
+                    out.winning_diff
+                        .as_deref()
+                        .map(fingerprint)
+                        .map(J::from)
+                        .unwrap_or(J::Null),
+                ),
+                ("base_tree", out.base_tree_hash.as_str().into()),
+                ("audit", out.audit.label().into()),
+            ]),
+        );
+    }
     let id = result
         .as_ref()
         .map(|o| o.run_id.clone())
@@ -177,7 +200,8 @@ fn deep_stages(
 
     let graph = RepoGraph::cached(&repo_root)?;
     let initial_map = graph.render_map_for_task(task, explicit_files, cfg.repo_map_chars);
-    let router = SwarmRouter::from_config(cfg);
+    let mut router = SwarmRouter::from_config(cfg);
+    router.deep.stage = run_id.clone();
 
     let decomposer_id = AgentId::role(&run_id, "decomposer");
     println!("[swarm {run_id}] Meso Decomposer splitting task into sequential milestones...");
@@ -211,11 +235,16 @@ fn deep_stages(
             );
             ms
         }
+        Err(e) if cfg.policies.verified || e.starts_with("context_exhausted") => return Err(e),
         _ if !cfg.milestone_oracles.is_empty() => {
             return Err("could not plan required milestone checks".into())
         }
         Ok(_) => {
             println!("[swarm {run_id}] Task is atomic (1 milestone) — running standard swarm.");
+            cfg.execution.event(
+                "single_fallback",
+                J::from_pairs([("stage", "atomic".into())]),
+            );
             return execute_single_stage(cfg, task, explicit_files, None, None);
         }
         Err(e) => {
@@ -227,6 +256,10 @@ fn deep_stages(
                 None,
                 "fallback",
                 &e,
+            );
+            cfg.execution.event(
+                "single_fallback",
+                J::from_pairs([("stage", "decomposition_failure".into())]),
             );
             return execute_single_stage(cfg, task, explicit_files, None, None);
         }
@@ -243,7 +276,8 @@ fn deep_stages(
     let staging =
         WorktreeSandbox::create_at_ref(&repo_root, "staging-deep", &base_snap.commit_hash)?;
     let base_head = git_rev_parse_head(staging.dir())?;
-    let shared_handoff = Arc::new(SharedScratchpad::new());
+    let shared_handoff = (!cfg.policies.verified).then(|| Arc::new(SharedScratchpad::new()));
+    let mut handoffs = Vec::<MilestoneHandoff>::new();
 
     if !explicit_files.is_empty()
         && milestones
@@ -285,7 +319,7 @@ fn deep_stages(
         stage_cfg.challenge_cmd = None; // cross-milestone contracts are checked on the combined patch
         stage_cfg.enable_auditor = false; // Audit the full cumulative diff at the end
 
-        let m_task = format!(
+        let mut m_task = format!(
             "[Milestone {} of {}] {}\nAcceptance criteria: {}\nOverall objective: {}",
             m.id,
             milestones.len(),
@@ -293,6 +327,13 @@ fn deep_stages(
             m.acceptance_criteria,
             task
         );
+        for prior in &handoffs {
+            // Each staging checkpoint includes the effects of all predecessors.
+            m_task.push_str(&format!(
+                "\nVerified checkpoint: {}",
+                prior.evidence().to_json_string()
+            ));
+        }
         let m_files = if m.target_files.is_empty() {
             explicit_files.to_vec()
         } else {
@@ -315,7 +356,7 @@ fn deep_stages(
             &m_task,
             &m_files,
             Some(&m.id),
-            Some(Arc::clone(&shared_handoff)),
+            shared_handoff.clone(),
         )?;
         total_jev_cost += m_out.jev_cost_usd;
         total_repair_turns += m_out.candidates.iter().map(|c| c.attempts).sum::<usize>();
@@ -339,7 +380,7 @@ fn deep_stages(
                 &revised,
                 &m_files,
                 Some(&m.id),
-                Some(Arc::clone(&shared_handoff)),
+                shared_handoff.clone(),
             )?;
             total_jev_cost += m_out.jev_cost_usd;
             total_repair_turns += m_out.candidates.iter().map(|c| c.attempts).sum::<usize>();
@@ -367,12 +408,80 @@ fn deep_stages(
             "Completed {} ({}) affecting {:?}; oracle PASS.",
             m.id, m.goal, m_files
         );
-        shared_handoff.post(
-            None,
-            format!("{run_id}/{}", m.id),
-            "milestone_handoff",
-            &handoff_msg,
-        );
+        if let Some(shared_handoff) = &shared_handoff {
+            shared_handoff.post(
+                None,
+                format!("{run_id}/{}", m.id),
+                "milestone_handoff",
+                &handoff_msg,
+            );
+        } else {
+            let paths = git_changed_paths_range(staging.dir(), "HEAD^", "HEAD");
+            if paths.is_empty() {
+                return Err("missing checkpoint paths".into());
+            }
+            let tree = git_revision(staging.dir(), "HEAD^{tree}")?;
+            let mut symbols = Vec::new();
+            // Associate declarations with changed lines in their own file.
+            let mut added = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+            let mut file = "";
+            let mut line = 0;
+            for row in diff.lines() {
+                if row.starts_with("diff --git ") {
+                    file = "";
+                    line = 0;
+                } else if line == 0 && row.starts_with("+++ b/") {
+                    file = &row[6..];
+                } else if row.starts_with("@@ ") {
+                    line = row
+                        .split_whitespace()
+                        .nth(2)
+                        .and_then(|r| r.trim_start_matches('+').split(',').next()?.parse().ok())
+                        .unwrap_or(0);
+                } else if line > 0 && !file.is_empty() {
+                    if row.starts_with('+') || row.starts_with('-') {
+                        added.entry(file).or_default().push(line);
+                    }
+                    if row.starts_with('+') || row.starts_with(' ') {
+                        line += 1;
+                    }
+                }
+            }
+            for (path, body) in read_snapshots(staging.dir(), &paths)? {
+                if let Some(lang) = crate::cartographer::Language::from_path(Path::new(&path)) {
+                    let declarations = crate::cartographer::extract_structure(&body, lang).0;
+                    let Some(lines) = added.get(path.as_str()) else {
+                        continue;
+                    };
+                    for (i, sym) in declarations.iter().enumerate() {
+                        let next = declarations.get(i + 1).map_or(usize::MAX, |d| d.line);
+                        if symbols.len() < 8 && lines.iter().any(|n| *n >= sym.line && *n < next) {
+                            symbols.push(format!(
+                                "{path}:{} {}",
+                                sym.line,
+                                sym.signature.chars().take(120).collect::<String>()
+                            ));
+                        }
+                    }
+                }
+            }
+            let handoff = MilestoneHandoff {
+                id: m.id.clone(),
+                depends_on: m.depends_on.clone(),
+                tree,
+                paths,
+                symbols,
+                criteria: m.acceptance_criteria.clone(),
+                invariants: m_out.plan.invariants.clone(),
+                command_id: fingerprint(stage_cfg.oracle_cmd.as_deref().unwrap_or(&cmd)),
+                remaining: milestones[idx + 1..]
+                    .iter()
+                    .map(|m| format!("{}: {}", m.id, m.acceptance_criteria))
+                    .collect(),
+            };
+            cfg.execution.event("checkpoint", handoff.evidence());
+            handoffs.push(handoff);
+        }
         bb.log_audit(
             &run_id,
             &format!("{run_id}/{}", m.id),
@@ -488,6 +597,14 @@ fn deep_stages(
         AuditOutcome::Disabled
     };
 
+    cfg.execution.event(
+        "integration_review",
+        J::from_pairs([
+            ("audit", audit.label().into()),
+            ("diff_id", fingerprint(&cumulative_diff).into()),
+            ("pins_passed", verified_res.is_ok().into()),
+        ]),
+    );
     let out_dir = resolve_under(&repo_root, &cfg.patch_out_dir);
     let ppath = out_dir.join(format!("{run_id}-deep.patch"));
     let pinned_patch = finalize::format_pinned_patch(&base_snap.tree_hash, &cumulative_diff);
@@ -690,7 +807,12 @@ fn execute_single_stage(
         }
     };
 
-    let router = Arc::new(SwarmRouter::from_config(cfg));
+    let mut router = SwarmRouter::from_config(cfg);
+    router.deep.stage = run_id.clone();
+    router.fast.stage = run_id.clone();
+    router.deep.milestone = milestone_tag.map(str::to_owned);
+    router.fast.milestone = router.deep.milestone.clone();
+    let router = Arc::new(router);
     let judge: Arc<Box<dyn DecisionEngine>> = Arc::new(decision::build_decision_engine(cfg));
 
     // Dynamic Auto-Tier Routing via Jev 1.16 / Deterministic router
@@ -776,6 +898,7 @@ fn execute_single_stage(
                 );
                 p
             }
+            Err(e) if e.starts_with("context_exhausted") => return Err(e),
             Err(e) => {
                 println!("[swarm {run_id}] Architect planner fallback ({e})");
                 bb.log_event(&run_id, None, "planner", "fallback", &e);
@@ -879,13 +1002,9 @@ fn execute_single_stage(
         let ops = if cfg.caller_check {
             let probe = verification::caller_probe(&plan.target_files)?;
             let generate = |feedback: Option<&str>| {
-                router.deep.write_caller_check(
-                    task,
-                    &snapshots,
-                    &probe,
-                    cfg.max_tokens_patch,
-                    feedback,
-                )
+                let mut caller = router.deep.clone();
+                caller.attempt = if feedback.is_some() { 2 } else { 1 };
+                caller.write_caller_check(task, &snapshots, &probe, cfg.max_tokens_patch, feedback)
             };
             let fixed_input = matches!(
                 verification::AssertionFrame::infer(&snapshots),
@@ -1003,6 +1122,12 @@ fn execute_single_stage(
                 J::from_pairs([
                     ("stage", run_id.as_str().into()),
                     ("worker", c.id.into()),
+                    ("base_tree", base_snap.tree_hash.as_str().into()),
+                    ("diff_id", fingerprint(&c.diff).into()),
+                    (
+                        "diagnostic_id",
+                        fingerprint(&search::normalize(&c.oracle_summary)).into(),
+                    ),
                     ("attempts", c.attempts.into()),
                     ("passed", c.passed_oracle.into()),
                     (
@@ -1028,9 +1153,12 @@ fn execute_single_stage(
         let passed = passing_counter.load(Ordering::Relaxed);
         if (passed > 0 && (adaptive || ladder || (cfg.quorum > 0 && passed >= cfg.quorum)))
             || (adaptive
-                && candidates
-                    .last()
-                    .is_some_and(|c| search::failure(&c.oracle_summary) == "infrastructure"))
+                && candidates.last().is_some_and(|c| {
+                    matches!(
+                        search::failure(&c.oracle_summary),
+                        "infrastructure" | "capacity"
+                    )
+                }))
         {
             break;
         }
@@ -1127,7 +1255,9 @@ fn execute_single_stage(
             "[swarm {run_id}] Stage 5: Adversarial Auditor ({auditor_id}) reviewing worker {} diff...",
             cand.id
         );
-        match router.deep.audit_diff(
+        let mut reviewer = router.deep.clone();
+        reviewer.worker = Some(cand.id);
+        match reviewer.audit_diff(
             task,
             &plan.invariants,
             &cand.diff,
@@ -1209,6 +1339,14 @@ fn execute_single_stage(
                 .filter(|_| !matches!(cfg.audit_policy(), "gate" | "observe"))
         {
             post_audit_repair_turns = 1;
+            cfg.execution.event(
+                "repair_started",
+                J::from_pairs([
+                    ("worker", cand.id.into()),
+                    ("prior_diff_id", fingerprint(&cand.diff).into()),
+                    ("base_tree", base_snap.tree_hash.as_str().into()),
+                ]),
+            );
             let repair_id = AgentId::role(&run_id, "audit-repair");
             println!(
                 "[swarm {run_id}] Stage 5.5: Post-gate Deep repair ({repair_id}) addressing veto/reject findings..."
@@ -1256,7 +1394,10 @@ fn execute_single_stage(
                                 println!(
                                     "[swarm {run_id}] Stage 5.5: Re-auditing repaired diff ({auditor_id})..."
                                 );
-                                match router.deep.audit_diff(
+                                let mut reviewer = router.deep.clone();
+                                reviewer.attempt = 2;
+                                reviewer.worker = Some(repaired_cand.id);
+                                match reviewer.audit_diff(
                                     task,
                                     &plan.invariants,
                                     &repaired_cand.diff,
@@ -1335,6 +1476,7 @@ fn execute_single_stage(
                                 "post_audit_repair",
                                 J::from_pairs([
                                     ("worker", repaired_cand.id.into()),
+                                    ("diff_id", fingerprint(&repaired_cand.diff).into()),
                                     ("audit", repaired_audit.label().into()),
                                     ("passed", repaired_cand.passed_oracle.into()),
                                 ]),
@@ -1359,6 +1501,13 @@ fn execute_single_stage(
                                 .iter()
                                 .map(|v| format!("[{}] {}", v.pin, v.detail))
                                 .collect();
+                            cfg.execution.event(
+                                "repair_rejected",
+                                J::from_pairs([
+                                    ("worker", cand.id.into()),
+                                    ("reason", "pin_rejected".into()),
+                                ]),
+                            );
                             println!(
                                 "[swarm {run_id}] Stage 5.5: Repaired patch violated mechanical pins ({:?}) — keeping fail-closed state.",
                                 msgs
@@ -1377,6 +1526,13 @@ fn execute_single_stage(
                 Err(e) => {
                     println!(
                         "[swarm {run_id}] Stage 5.5: Post-gate repair unsuccessful ({e}) — keeping fail-closed state."
+                    );
+                    cfg.execution.event(
+                        "repair_rejected",
+                        J::from_pairs([
+                            ("worker", cand.id.into()),
+                            ("reason", e.chars().take(400).collect::<String>().into()),
+                        ]),
                     );
                     bb.log_event(&run_id, Some(cand.id), "audit_repair", "failed", &e);
                     bb.log_audit(
@@ -1601,6 +1757,7 @@ fn run_worker_wave(
     let oracle_arc = Arc::new(oracle_cmd.to_string());
     let run_id_arc = Arc::new(run_id.to_string());
     let base_commit_arc = Arc::new(base_snap.commit_hash.clone());
+    let base_tree = &base_snap.tree_hash;
     let quorum = cfg.quorum;
     let milestone_owned = milestone_tag.map(|s| s.to_string());
 
@@ -1608,6 +1765,7 @@ fn run_worker_wave(
     for worker_id in worker_ids {
         let repo = repo_root.to_path_buf();
         let base_commit = Arc::clone(&base_commit_arc);
+        let base_tree = base_tree.clone();
         let router = Arc::clone(router);
         let judge = Arc::clone(judge);
         let bb = Arc::clone(bb);
@@ -1634,30 +1792,32 @@ fn run_worker_wave(
         let feedback = feedback.clone();
         let initial = WORKER_STRATEGIES[worker_id % WORKER_STRATEGIES.len()];
 
-        handles.push(thread::spawn(move || -> CandidateReport {
+        let worker = move || -> CandidateReport {
             let agent_id = AgentId::worker(run_s.as_str(), worker_id, m_tag.as_deref());
             let agent_str = agent_id.canonical();
 
-            let sandbox = match WorktreeSandbox::create_at_ref(&repo, &format!("w{worker_id}"), &base_commit) {
-                Ok(sb) => sb,
-                Err(e) => {
-                    bb.log_audit(&run_s, &agent_str, "worktree_create", None, "error", &e);
-                    return CandidateReport {
-                        id: worker_id,
-                        temperature: temp,
-                        attempts: 0,
-                        passed_oracle: false,
-                        oracle_kind: OracleKind::Unchecked,
-                        test_count: None,
-                        warning_count: 0,
-                        error_count: 1,
-                        changed_paths: Vec::new(),
-                        diff: String::new(),
-                        oracle_summary: format!("worktree create failed: {e}"),
-                        pruned_reason: Some("worktree_error".to_string()),
-                    };
-                }
-            };
+            let sandbox =
+                match WorktreeSandbox::create_at_ref(&repo, &format!("w{worker_id}"), &base_commit)
+                {
+                    Ok(sb) => sb,
+                    Err(e) => {
+                        bb.log_audit(&run_s, &agent_str, "worktree_create", None, "error", &e);
+                        return CandidateReport {
+                            id: worker_id,
+                            temperature: temp,
+                            attempts: 0,
+                            passed_oracle: false,
+                            oracle_kind: OracleKind::Unchecked,
+                            test_count: None,
+                            warning_count: 0,
+                            error_count: 1,
+                            changed_paths: Vec::new(),
+                            diff: String::new(),
+                            oracle_summary: format!("worktree create failed: {e}"),
+                            pruned_reason: Some("worktree_error".to_string()),
+                        };
+                    }
+                };
 
             let _wt_lease = leases.acquire(
                 format!("worktree:{}", sandbox.dir().display()),
@@ -1667,6 +1827,21 @@ fn run_worker_wave(
 
             let mut last_error: Option<String> = if adaptive { feedback } else { None };
             let mut progress = search::Progress::default();
+            let bounded = worker_cfg.policies.recovery;
+            let mut recovery = search::Recovery::default();
+            let mut force_deep = false;
+
+            let stop = |attempt: usize, reason: &str| {
+                bb.log_event(&run_s, Some(worker_id), "recovery", "stop", reason);
+                worker_cfg.execution.event(
+                    "recovery_stop",
+                    J::from_pairs([
+                        ("agent", agent_str.as_str().into()),
+                        ("attempt", attempt.into()),
+                        ("reason", reason.into()),
+                    ]),
+                );
+            };
             let mut last_diff: Option<String> = None;
             let mut prev_raw_error: Option<String> = None;
             let mut report = CandidateReport {
@@ -1695,13 +1870,16 @@ fn run_worker_wave(
                 // Only worker 0 (low temperature) uses the 2B fast tier; higher-temperature
                 // exploratory workers (worker_id > 0) run directly on Deep to prevent 2B loops.
                 let (impl_client, fast) = router.implementer(
-                    use_fast_implementer && worker_id == 0, fast_attempts, max_repairs, attempt,
+                    use_fast_implementer && worker_id == 0 && !force_deep,
+                    fast_attempts,
+                    max_repairs,
+                    attempt,
                 );
                 let tier = if fast { "FAST" } else { "DEEP" };
                 println!("  [{agent_str}] attempt {attempt}/{max_repairs} tier={tier}");
                 report.attempts = attempt;
-                if let Err(e)=worker_cfg.execution.timeout(worker_cfg.http_timeout_s) {
-                    report.oracle_summary=e;
+                if let Err(e) = worker_cfg.execution.timeout(worker_cfg.http_timeout_s) {
+                    report.oracle_summary = e;
                     break;
                 }
                 if let Err(e) = sandbox.reset_hard() {
@@ -1710,80 +1888,122 @@ fn run_worker_wave(
                 }
 
                 let snapshots = match read_snapshots(sandbox.dir(), &plan.target_files) {
-                    Ok(x)=>x,
-                    Err(e)=>{report.oracle_summary=e;break;}
+                    Ok(x) => x,
+                    Err(e) => {
+                        report.oracle_summary = e;
+                        break;
+                    }
                 };
                 let peer_notes = scratchpad.render_for_worker(worker_id, 900);
 
                 let mut resolved = edit_mode.for_targets(&snapshots, max_tokens_patch);
-                let reason = last_error.as_deref().map(search::failure).unwrap_or("initial");
-                let strategy = if adaptive && last_error.is_some() {
-                    if edit_mode==EditMode::Auto {resolved=search::retry_mode(resolved,snapshots.len(),reason);}
-                    search::hypothesis(reason,worker_id+attempt-1)
-                } else { initial };
-                // Reserve less for tiny edits. A format retry can use the full allowance.
-                let max_tokens_patch = if adaptive && resolved==EditMode::WholeFile && reason!="format" && worker_thinking==Some(false) {
-                    max_tokens_patch.min(384 + snapshots.iter().map(|(_,body)|body.len()/2).sum::<usize>())
-                } else {max_tokens_patch};
-                worker_cfg.execution.event("attempt",J::from_pairs([
-                    ("agent",agent_str.as_str().into()),("attempt",attempt.into()),("tier",tier.into()),
-                    ("reason",reason.into()),("strategy",strategy.into()),("edit",format!("{resolved:?}").into()),
-                ]));
-                let patch = || impl_client.generate_patch(
-                    &task_s,
-                    &plan,
-                    &snapshots,
-                    &focused_map,
-                    if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                    lsp_ctx.as_deref(),
-                    if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                    last_diff.as_deref(),
-                    last_error.as_deref(),
-                    strategy,
-                    temp,
-                    max_tokens_patch,
-                    worker_thinking,
-                );
-                let gen_res = match resolved {
-                    EditMode::WholeFile => impl_client.generate_whole_file(
-                        &task_s,
-                        &plan,
-                        &snapshots,
-                        &focused_map,
-                        if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                        lsp_ctx.as_deref(),
-                        if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                        last_diff.as_deref(),
-                        last_error.as_deref(),
-                        strategy,
-                        temp,
-                        max_tokens_patch,
-                        worker_thinking,
-                    ),
-                    EditMode::Region => {
-                        let (target_path, base_body) = &snapshots[0];
-                        match region::task_region(target_path,base_body,&task_s,last_error.as_deref(),max_tokens_patch) {
-                            Ok(reg) => impl_client.generate_region_edit(
-                                base_body,
-                                &reg,
-                                &task_s,
-                                &plan,
-                                &focused_map,
-                                if repo_lessons.is_empty() { None } else { Some(&repo_lessons) },
-                                lsp_ctx.as_deref(),
-                                if peer_notes.is_empty() { None } else { Some(&peer_notes) },
-                                last_diff.as_deref(),
-                                last_error.as_deref(),
-                                strategy,
-                                temp,
-                                max_tokens_patch,
-                                worker_thinking,
-                            ),
-                            Err(_) => patch(),
-                        }
+                let reason = last_error
+                    .as_deref()
+                    .map(search::failure)
+                    .unwrap_or("initial");
+                if bounded && attempt > 1 && reason == "format" && !recovery.allow_format() {
+                    stop(attempt - 1, "format retry exhausted");
+                    report.attempts = attempt - 1;
+                    report.pruned_reason = Some("format retry exhausted".into());
+                    break;
+                }
+                let strategy = if (adaptive || bounded) && last_error.is_some() {
+                    if edit_mode == EditMode::Auto {
+                        resolved = search::retry_mode(resolved, snapshots.len(), reason);
                     }
-                    EditMode::SearchReplace | EditMode::Auto => patch(),
+                    search::hypothesis(reason, worker_id + attempt - 1)
+                } else {
+                    initial
                 };
+                // Reserve less for tiny edits. A format retry can use the full allowance.
+                let max_tokens_patch = if adaptive
+                    && resolved == EditMode::WholeFile
+                    && reason != "format"
+                    && worker_thinking == Some(false)
+                {
+                    max_tokens_patch.min(
+                        384 + snapshots
+                            .iter()
+                            .map(|(_, body)| body.len() / 2)
+                            .sum::<usize>(),
+                    )
+                } else {
+                    max_tokens_patch
+                };
+                worker_cfg.execution.event(
+                    "attempt",
+                    J::from_pairs([
+                        ("agent", agent_str.as_str().into()),
+                        ("attempt", attempt.into()),
+                        ("tier", tier.into()),
+                        ("reason", reason.into()),
+                        ("strategy", strategy.into()),
+                        ("edit", format!("{resolved:?}").into()),
+                    ]),
+                );
+                let revised;
+                let map = if bounded && matches!(reason, "context" | "compile") {
+                    let query = format!("{task_s} {}", last_error.as_deref().unwrap_or(""));
+                    revised = RepoGraph::index(sandbox.dir())
+                        .map(|g| {
+                            g.evidence(
+                                sandbox.dir(),
+                                &query,
+                                &plan.target_files,
+                                worker_cfg.repo_map_chars,
+                            )
+                        })
+                        .unwrap_or_default();
+                    if revised.is_empty() {
+                        focused_map.as_str()
+                    } else {
+                        &revised
+                    }
+                } else {
+                    focused_map.as_str()
+                };
+                let request = EditRequest {
+                    task: &task_s,
+                    plan: &plan,
+                    snapshots: &snapshots,
+                    map,
+                    lessons: Some(&repo_lessons),
+                    lsp: lsp_ctx.as_deref(),
+                    notes: Some(&peer_notes),
+                    diff: last_diff.as_deref(),
+                    error: last_error.as_deref(),
+                    strategy,
+                    temperature: temp,
+                    tokens: max_tokens_patch,
+                    thinking: worker_thinking,
+                };
+                let generate = |mut client: crate::mlx::MlxClient| {
+                    client.worker = Some(worker_id);
+                    client.attempt = attempt;
+                    request.generate(&client, resolved)
+                };
+                let mut gen_res = generate(impl_client.clone());
+                let mut fast = fast;
+                if fast
+                    && gen_res
+                        .as_ref()
+                        .is_err_and(|e| search::failure(e) == "capacity")
+                {
+                    worker_cfg.execution.event(
+                        "escalate",
+                        J::from_pairs([
+                            ("agent", agent_str.as_str().into()),
+                            ("attempt", attempt.into()),
+                            ("reason", "capacity".into()),
+                        ]),
+                    );
+                    fast = false;
+                    force_deep = true;
+                    gen_res = generate(router.deep.clone());
+                }
+                // After one Fast generation, bounded recovery moves to Deep.
+                force_deep |= bounded && fast;
+                let tier = if fast { "FAST" } else { "DEEP" };
 
                 // Only pair a failed diff with diagnostics from that same attempt.
                 last_diff = None;
@@ -1814,7 +2034,15 @@ fn run_worker_wave(
                                     &format!("attempt={attempt} ops={}", ops.len()),
                                 );
                                 // F5: Capture diff strictly from touched paths BEFORE or AFTER oracle (never sweeping build artifacts)
-                                match verification::candidate(&worker_cfg, &sandbox, &repo, &base_commit, &oracle_s, &touched, tdd_ops.as_deref()) {
+                                match verification::candidate(
+                                    &worker_cfg,
+                                    &sandbox,
+                                    &repo,
+                                    &base_commit,
+                                    &oracle_s,
+                                    &touched,
+                                    tdd_ops.as_deref(),
+                                ) {
                                     Ok((diff, ores)) => {
                                         report.passed_oracle = ores.passed;
                                         report.oracle_kind = ores.oracle_kind.clone();
@@ -1841,11 +2069,67 @@ fn run_worker_wave(
                                             &ores.summary,
                                         );
 
-                                        worker_cfg.execution.event("attempt_result",J::from_pairs([
-                                            ("agent",agent_str.as_str().into()),("attempt",attempt.into()),
-                                            ("changed_lines",report.diff_lines_changed().into()),("passed",ores.passed.into()),
-                                            ("errors",ores.error_count.into()),("diagnostic",ores.summary.chars().take(500).collect::<String>().into()),
-                                        ]));
+                                        let diagnostic = if ores.passed {
+                                            String::new()
+                                        } else {
+                                            router.compress_diagnostic(&ores.raw_output)
+                                        };
+                                        let (improved, prune) = if !ores.passed {
+                                            recovery.record(
+                                                &diff,
+                                                &diagnostic,
+                                                ores.error_count,
+                                                ores.test_count.unwrap_or_default(),
+                                                fast,
+                                            )
+                                        } else {
+                                            (None, None)
+                                        };
+                                        worker_cfg.execution.event(
+                                            "attempt_result",
+                                            J::from_pairs([
+                                                ("tier", tier.into()),
+                                                ("base_tree", base_tree.as_str().into()),
+                                                ("diff_id", fingerprint(&diff).into()),
+                                                (
+                                                    "diagnostic_id",
+                                                    fingerprint(&search::normalize(&diagnostic))
+                                                        .into(),
+                                                ),
+                                                (
+                                                    "improved",
+                                                    if ores.passed && attempt > 1 {
+                                                        true.into()
+                                                    } else {
+                                                        improved.map(J::from).unwrap_or(J::Null)
+                                                    },
+                                                ),
+                                                (
+                                                    "failure",
+                                                    if ores.passed {
+                                                        J::Null
+                                                    } else {
+                                                        search::failure(&diagnostic).into()
+                                                    },
+                                                ),
+                                                ("agent", agent_str.as_str().into()),
+                                                ("attempt", attempt.into()),
+                                                (
+                                                    "changed_lines",
+                                                    report.diff_lines_changed().into(),
+                                                ),
+                                                ("passed", ores.passed.into()),
+                                                ("errors", ores.error_count.into()),
+                                                (
+                                                    "diagnostic",
+                                                    ores.summary
+                                                        .chars()
+                                                        .take(500)
+                                                        .collect::<String>()
+                                                        .into(),
+                                                ),
+                                            ]),
+                                        );
                                         if ores.passed {
                                             passing_counter.fetch_add(1, Ordering::Relaxed);
                                             scratchpad.post(
@@ -1864,7 +2148,8 @@ fn run_worker_wave(
                                             break;
                                         }
 
-                                        let short_err: String = ores.summary.chars().take(180).collect();
+                                        let short_err: String =
+                                            ores.summary.chars().take(180).collect();
                                         scratchpad.post(
                                             Some(worker_id),
                                             &agent_str,
@@ -1876,16 +2161,41 @@ fn run_worker_wave(
                                             ores.error_count, comp.cached_tokens
                                         );
 
+                                        if bounded {
+                                            let reason = if matches!(
+                                                ores.exit_code,
+                                                -1 | 124..=127 | 137 | 143
+                                            ) {
+                                                Some("oracle infrastructure failure")
+                                            } else {
+                                                prune
+                                            };
+                                            if let Some(reason) = reason {
+                                                stop(attempt, reason);
+                                                report.pruned_reason = Some(reason.into());
+                                                break;
+                                            }
+                                            if let Some((best, why)) = recovery.backtrack() {
+                                                last_diff = Some(best);
+                                                last_error = Some(why);
+                                            }
+                                            continue;
+                                        }
                                         if attempt < max_repairs {
                                             if adaptive {
-                                                let diagnostic=router.compress_diagnostic(&ores.raw_output);
-                                                if !progress.record(&diff,&diagnostic,ores.error_count) && !fast {
-                                                    report.pruned_reason=Some("repeated diff and diagnostic".into());
+                                                if !progress.record(
+                                                    &diff,
+                                                    &diagnostic,
+                                                    ores.error_count,
+                                                ) && !fast
+                                                {
+                                                    report.pruned_reason =
+                                                        Some("repeated diff and diagnostic".into());
                                                     break;
                                                 }
-                                                if let Some((best,why))=progress.backtrack() {
-                                                    last_diff=Some(best);
-                                                    last_error=Some(why);
+                                                if let Some((best, why)) = progress.backtrack() {
+                                                    last_diff = Some(best);
+                                                    last_error = Some(why);
                                                 }
                                                 continue;
                                             }
@@ -1921,17 +2231,38 @@ fn run_worker_wave(
                                             // Repeated Fast errors must never prune the Deep repair.
                                             prev_raw_error = (!fast).then(|| ores.summary.clone());
                                             last_diff = Some(diff);
-                                            last_error =
-                                                Some(router.compress_diagnostic(&ores.raw_output));
+                                            last_error = Some(diagnostic);
                                         }
                                     }
                                     Err(e) => {
                                         report.oracle_summary = format!("oracle exec error: {e}");
+                                        worker_cfg.execution.event(
+                                            "candidate_failure",
+                                            J::from_pairs([
+                                                ("agent", agent_str.as_str().into()),
+                                                ("attempt", attempt.into()),
+                                                ("failure", search::failure(&e).into()),
+                                            ]),
+                                        );
+                                        if bounded && !e.contains("no source change") {
+                                            stop(attempt, "oracle execution failure");
+                                            report.pruned_reason =
+                                                Some("oracle execution failure".into());
+                                            break;
+                                        }
                                         last_error = Some(e);
                                     }
                                 }
                             }
                             Err(e) => {
+                                worker_cfg.execution.event(
+                                    "patch_failure",
+                                    J::from_pairs([
+                                        ("agent", agent_str.as_str().into()),
+                                        ("attempt", attempt.into()),
+                                        ("failure", search::failure(&e).into()),
+                                    ]),
+                                );
                                 println!(
                                     "  [{agent_str}] patch apply failed attempt {attempt}: {e}"
                                 );
@@ -1941,28 +2272,58 @@ fn run_worker_wave(
                                     Some(worker_id),
                                     &agent_str,
                                     "dead_end",
-                                    format!("Patch mismatch: {}", e.chars().take(160).collect::<String>()),
+                                    format!(
+                                        "Patch mismatch: {}",
+                                        e.chars().take(160).collect::<String>()
+                                    ),
                                 );
                                 report.oracle_summary = e.clone();
-                                last_error = Some(e);
+                                last_error = Some(if bounded {
+                                    format!("patch format mismatch: {e}")
+                                } else {
+                                    e
+                                });
                             }
                         }
                     }
                     Err(e) => {
                         println!("  [{agent_str}] generation failed attempt {attempt}: {e}");
-                        worker_cfg.execution.event("generation_failure",J::from_pairs([("agent",agent_str.as_str().into()),("error",e.chars().take(400).collect::<String>().into())]));
+                        worker_cfg.execution.event(
+                            "generation_failure",
+                            J::from_pairs([
+                                ("agent", agent_str.as_str().into()),
+                                ("attempt", attempt.into()),
+                                ("failure", search::failure(&e).into()),
+                                ("error", e.chars().take(400).collect::<String>().into()),
+                            ]),
+                        );
                         bb.log_event(&run_s, Some(worker_id), "implementer", "gen_fail", &e);
                         bb.log_audit(&run_s, &agent_str, "generate_patch", None, "fail", &e);
                         report.oracle_summary = e.clone();
-                        if search::failure(&e)=="infrastructure" && !fast {break;}
+                        if search::failure(&e) == "capacity"
+                            || (search::failure(&e) == "infrastructure" && (!fast || bounded))
+                        {
+                            stop(attempt, search::failure(&e));
+                            report.pruned_reason = Some(search::failure(&e).into());
+                            break;
+                        }
                         last_error = Some(e);
                     }
                 }
             }
 
+            if bounded
+                && !report.passed_oracle
+                && report.pruned_reason.is_none()
+                && report.attempts == max_repairs
+            {
+                stop(max_repairs, "attempt limit");
+                report.pruned_reason = Some("attempt limit".into());
+            }
             sandbox.cleanup();
             report
-        }));
+        };
+        handles.push(thread::spawn(worker));
     }
 
     let mut out = Vec::with_capacity(handles.len());
@@ -2016,6 +2377,107 @@ pub fn format_post_audit_feedback(
     }
 }
 
+/// Both worker edits and post-veto repairs use the same admission and
+/// representation rules. A rejected admission never consumes an inference.
+struct EditRequest<'a> {
+    task: &'a str,
+    plan: &'a TaskPlan,
+    snapshots: &'a [(String, String)],
+    map: &'a str,
+    lessons: Option<&'a str>,
+    lsp: Option<&'a str>,
+    notes: Option<&'a str>,
+    diff: Option<&'a str>,
+    error: Option<&'a str>,
+    strategy: &'a str,
+    temperature: f32,
+    tokens: usize,
+    thinking: Option<bool>,
+}
+
+impl EditRequest<'_> {
+    fn generate(
+        &self,
+        client: &crate::mlx::MlxClient,
+        mode: EditMode,
+    ) -> Result<(Vec<crate::patch::PatchOp>, crate::mlx::ChatCompletion), String> {
+        let patch = || {
+            client.generate_patch(
+                self.task,
+                self.plan,
+                self.snapshots,
+                self.map,
+                self.lessons,
+                self.lsp,
+                self.notes,
+                self.diff,
+                self.error,
+                self.strategy,
+                self.temperature,
+                self.tokens,
+                self.thinking,
+            )
+        };
+        let region = || {
+            let [(path, body)] = self.snapshots else {
+                return None;
+            };
+            let reg = region::task_region(path, body, self.task, self.error, self.tokens).ok()?;
+            Some(client.generate_region_edit(
+                body,
+                &reg,
+                self.task,
+                self.plan,
+                self.map,
+                self.lessons,
+                self.lsp,
+                self.notes,
+                self.diff,
+                self.error,
+                self.strategy,
+                self.temperature,
+                self.tokens,
+                self.thinking,
+            ))
+        };
+        if client.policy.profile == Profile::Compact
+            && self.snapshots.len() > 1
+            && mode != EditMode::WholeFile
+        {
+            return Err(
+                "unsupported_profile: complex multi-file edit requires standard profile".into(),
+            );
+        }
+        let result = match mode {
+            EditMode::WholeFile => client.generate_whole_file(
+                self.task,
+                self.plan,
+                self.snapshots,
+                self.map,
+                self.lessons,
+                self.lsp,
+                self.notes,
+                self.diff,
+                self.error,
+                self.strategy,
+                self.temperature,
+                self.tokens,
+                self.thinking,
+            ),
+            EditMode::Region if self.snapshots.len() == 1 => return region().unwrap_or_else(patch),
+            _ => patch(),
+        };
+        if self.snapshots.len() == 1
+            && result
+                .as_ref()
+                .is_err_and(|e| e.starts_with("context_exhausted"))
+        {
+            return region().unwrap_or(result);
+        }
+        result
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_post_audit_repair(
     cfg: &SwarmConfig,
@@ -2050,81 +2512,25 @@ fn run_post_audit_repair(
     let temp = 0.15;
     let resolved = cfg.edit_mode.for_targets(&snapshots, cfg.max_tokens_patch);
 
-    let patch = || {
-        router.deep.generate_patch(
-            task,
-            plan,
-            &snapshots,
-            focused_map,
-            if repo_lessons.is_empty() {
-                None
-            } else {
-                Some(repo_lessons.as_str())
-            },
-            lsp_context.as_deref(),
-            None,
-            Some(&original_cand.diff),
-            Some(feedback),
-            strategy,
-            temp,
-            cfg.max_tokens_patch,
-            cfg.worker_thinking,
-        )
-    };
-    let (ops, comp) = match resolved {
-        EditMode::WholeFile => router.deep.generate_whole_file(
-            task,
-            plan,
-            &snapshots,
-            focused_map,
-            if repo_lessons.is_empty() {
-                None
-            } else {
-                Some(repo_lessons.as_str())
-            },
-            lsp_context.as_deref(),
-            None,
-            Some(&original_cand.diff),
-            Some(feedback),
-            strategy,
-            temp,
-            cfg.max_tokens_patch,
-            cfg.worker_thinking,
-        )?,
-        EditMode::Region => {
-            let (target_path, base_body) = &snapshots[0];
-            match region::task_region(
-                target_path,
-                base_body,
-                task,
-                Some(feedback),
-                cfg.max_tokens_patch,
-            ) {
-                Ok(reg) => router.deep.generate_region_edit(
-                    base_body,
-                    &reg,
-                    task,
-                    plan,
-                    focused_map,
-                    if repo_lessons.is_empty() {
-                        None
-                    } else {
-                        Some(repo_lessons.as_str())
-                    },
-                    lsp_context.as_deref(),
-                    None,
-                    Some(&original_cand.diff),
-                    Some(feedback),
-                    strategy,
-                    temp,
-                    cfg.max_tokens_patch,
-                    cfg.worker_thinking,
-                )?,
-                Err(_) => patch()?,
-            }
-        }
-        EditMode::SearchReplace | EditMode::Auto => patch()?,
-    };
+    let mut client = router.deep.clone();
+    client.repair = true;
+    client.worker = Some(original_cand.id);
+    let (ops, comp) = EditRequest {
+        task,
+        plan,
+        snapshots: &snapshots,
+        map: focused_map,
+        lessons: Some(repo_lessons),
+        lsp: lsp_context.as_deref(),
+        notes: None,
+        diff: Some(&original_cand.diff),
+        error: Some(feedback),
+        strategy,
+        temperature: temp,
+        tokens: cfg.max_tokens_patch,
+        thinking: cfg.worker_thinking,
+    }
+    .generate(&client, resolved)?;
 
     bb.log_event(
         run_id,
@@ -2142,6 +2548,19 @@ fn run_post_audit_repair(
     );
 
     let touched = sandbox.apply_ops(&ops)?;
+    // A second stochastic opinion cannot rehabilitate the exact same patch.
+    let repair_diff = sandbox.diff_paths(&touched)?;
+    cfg.execution.event(
+        "repair_candidate",
+        J::from_pairs([
+            ("worker", original_cand.id.into()),
+            ("base_tree", base_snap.tree_hash.as_str().into()),
+            ("diff_id", fingerprint(&repair_diff).into()),
+        ]),
+    );
+    if repair_diff == original_cand.diff {
+        return Err("unchanged vetoed patch".into());
+    }
     let (diff, ores) = verification::candidate(
         cfg,
         &sandbox,
@@ -2151,6 +2570,9 @@ fn run_post_audit_repair(
         &touched,
         tdd_ops.as_deref(),
     )?;
+    if diff != repair_diff {
+        return Err("repair diff changed before verification".into());
+    }
     sandbox.cleanup();
 
     bb.log_audit(
@@ -2216,8 +2638,11 @@ fn resolve_under(repo_root: &Path, path: &Path) -> PathBuf {
 }
 
 fn git_rev_parse_head(dir: &Path) -> Result<String, String> {
+    git_revision(dir, "HEAD")
+}
+fn git_revision(dir: &Path, revision: &str) -> Result<String, String> {
     let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
+        .args(["rev-parse", revision])
         .current_dir(dir)
         .output()
         .map_err(|e| format!("git rev-parse failed: {e}"))?;

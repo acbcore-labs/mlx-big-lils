@@ -1,4 +1,4 @@
-# `mlx-swarm` Usage Guide & Cookbook (`v0.5.0`)
+# `mlx-swarm` Usage Guide & Cookbook (`v0.6.0`)
 
 This guide breaks down every subcommand, flag, configuration layer, and workflow pattern so you can get maximum accuracy and throughput out of `mlx-swarm` on a **16 GB Apple Silicon Mac**.
 
@@ -256,3 +256,33 @@ Every run writes:
 3. **Use `--quorum 1` with `--workers 3..4`**: On single-GPU Apple Silicon, MLX serializes requests across workers. `--quorum 1` cancels remaining workers the instant one passes the oracle, cutting wall-clock time dramatically.
 4. **Bound KV Cache RAM**: `scripts/start_servers.sh` defaults to `MLX_PROMPT_CACHE_SIZE=4`. If you are tight on RAM, launch with `MLX_PROMPT_CACHE_SIZE=2 ./scripts/start_servers.sh wifi-12b`.
 5. **Pass `--file` + `--no-planner` When You Already Know the Target**: Saves one full Deep-tier round-trip (5–10s) and activates Mechanical Pin #2 (strict scope lock).
+
+## Bounded context and recovery
+
+For an already running solo 9B or 12B server, start with a reviewable patch in a trusted Git checkout.
+
+```sh
+./mlx-swarm/target/release/mlx-swarm run \
+  --config config/bounded.example.json --offline \
+  --repo /path/to/repo --file src/parser.rs \
+  --task 'Fix parsing when the last record has no newline' \
+  --oracle 'cargo test --offline'
+```
+
+For a solo 2B server on the Deep endpoint add `--deep-profile compact --deep-context-tokens 8192`. Add `--deep` to request milestone decomposition. The example uses one worker and one server. Use `--strategy adaptive` for the optional one-time milestone replan. Pass `--apply` only when an approved change should be applied. Worktrees isolate edits. Verification commands execute with your local permissions.
+
+| CLI option | JSON field | Default | Choices |
+|---|---|---|---|
+| `--context-policy` | `context_policy` | legacy | legacy, bounded |
+| `--recovery-policy` | `recovery_policy` | legacy | legacy, bounded |
+| `--handoff-policy` | `handoff_policy` | legacy | legacy, verified |
+| `--fast-profile` | `fast_profile` | auto | auto, legacy, compact, standard |
+| `--deep-profile` | `deep_profile` | auto | auto, legacy, compact, standard |
+| `--fast-context-tokens` | `fast_context_tokens` | 8192 | Integer above 512 |
+| `--deep-context-tokens` | `deep_context_tokens` | 16384 | Integer above 512 |
+
+CLI values override the config. Under bounded admission, `auto` recognizes the supported Qwen3.5 2B and 9B and Gemma 4 12B model identifiers. Unknown identifiers, including `default_model`, retain legacy capability selection. Select the profile explicitly when using an alias. Endpoint windows must fit the actual model. They are separate from `--budget-tokens`, which limits run-wide completion tokens.
+
+Compact profiles limit map, LSP and peer sections to 1,200, 384 and 240 bytes. They accept small labeled whole-file sets and route complex multi-file patch requests to a standard Deep client when available. A solo compact client can return `unsupported_profile`. For `context_exhausted`, inspect `admission_rejected` in the run report, narrow the requested files or use a validated larger window. Never remove required checks to make the prompt fit.
+
+Omit the example configuration to restore defaults. See [offline checks, evaluation and release decisions](V06_QUALIFICATION.md).

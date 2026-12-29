@@ -19,6 +19,7 @@ pub fn check(
         "verification",
         J::from_pairs([
             ("phase", phase.into()),
+            ("command_id", crate::intelligence::fingerprint(cmd).into()),
             ("exit", (result.exit_code as i64).into()),
             ("kind", format!("{:?}", result.oracle_kind).into()),
             ("tests", result.test_count.map(J::from).unwrap_or(J::Null)),

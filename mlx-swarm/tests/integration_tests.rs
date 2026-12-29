@@ -562,8 +562,7 @@ fn try_start_mock_mlx_server(
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            eprintln!("skipping live HTTP mock server test inside socket-restricted sandbox");
-            return None;
+            panic!("mandatory HTTP mock cannot bind loopback: {e}")
         }
         Err(e) => panic!("unexpected bind error: {e}"),
     };
@@ -660,7 +659,34 @@ fn handle_chat_completion(body: &str, patch_calls: &AtomicUsize) -> String {
         .and_then(|t| t.as_f64())
         .unwrap_or(0.2);
 
-    let content = if sys.contains("principal systems architect") && sys.contains("milestones") {
+    let content = if sys.contains("adversarial code auditor") && user.contains("review fixture") {
+        if user.contains("bad review") {
+            "invalid".into()
+        } else if user.contains("+def value(): return 2") && !user.contains("veto twice") {
+            r#"{"approved":true,"risk_level":"low","findings":[]}"#.into()
+        } else {
+            r#"{"approved":false,"risk_level":"high","findings":["Use two"]}"#.into()
+        }
+    } else if sys.contains("review fixture") && user.contains("ADVERSARIAL AUDITOR VETO") {
+        if sys.contains("review fixture unchanged") {
+            "```python\ndef value(): return 1\n```".into()
+        } else if sys.contains("broken repair") {
+            "```python\ndef value(): return missing\n```".into()
+        } else {
+            "```python\ndef value(): return 2\n```".into()
+        }
+    } else if sys.contains("=== FILE: b.py") && sys.contains("isolation fixture") {
+        let should_retry = sys.contains("retry milestone") && !sys.contains("Revise your approach");
+        if !sys.contains("Verified checkpoint:")
+            || user.contains("Live notes from peer")
+            || should_retry
+            || sys.contains("blocked milestone")
+        {
+            "```python\ndef value(): return missing\n```".into()
+        } else {
+            "```python\ndef value(): return 2\n```".into()
+        }
+    } else if sys.contains("principal systems architect") && sys.contains("milestones") {
         r#"{"milestones":[{"id":"B","depends_on":["A"],"goal":"Step B","target_files":["b.py"],"acceptance_criteria":"b returns 2"},{"id":"A","goal":"Step A","target_files":["a.py"],"acceptance_criteria":"a returns 1"}]}"#.to_string()
     } else if sys.contains("red-team test engineer") && sys.contains("outermost caller") {
         let assertion = if user.contains("unreachable") {
@@ -808,6 +834,10 @@ fn single_worker_repairs_fast_compiler_error_on_deep() {
         offline_only: true,
         ..SwarmConfig::default()
     };
+    let mut cfg = cfg;
+    cfg.policies.bounded = true;
+    cfg.policies.recovery = true;
+    cfg.policies.fast = mlx_swarm::context::Profile::Compact;
     let result = swarm::execute_swarm(&cfg, "Fix sum_to_n", &["main.cpp".into()]);
     fast_stop.store(true, Ordering::Relaxed);
     deep_stop.store(true, Ordering::Relaxed);
@@ -893,8 +923,7 @@ fn auditor_veto_triggers_one_turn_deep_repair_and_recovers() {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            eprintln!("skipping auditor-repair HTTP mock test inside socket-restricted sandbox");
-            return;
+            panic!("mandatory HTTP mock cannot bind loopback: {e}")
         }
         Err(e) => panic!("unexpected bind error: {e}"),
     };
@@ -1354,4 +1383,196 @@ fn standalone_check_runs_without_discovery_and_blocks_bad_patches_and_invalid_te
     }
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
+}
+
+#[test]
+fn bounded_review_fixtures_enforce_single_distinct_repair() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    for (case, policy, approved, audits, repairs) in [
+        ("recover", "repair", true, 2, 1),
+        ("unchanged", "repair", false, 1, 1),
+        ("veto twice", "repair", false, 2, 1),
+        ("broken repair", "repair", false, 1, 1),
+        ("gate", "gate", false, 1, 0),
+        ("bad review", "repair", false, 1, 0),
+    ] {
+        let mut cfg = python_run_config("bounded-review", url.clone());
+        cfg.policies.bounded = true;
+        cfg.workers = 1;
+        cfg.set_audit_policy(policy).unwrap();
+        let out = swarm::execute_swarm(&cfg, &format!("review fixture {case}"), &["a.py".into()])
+            .unwrap();
+        let report = fs::read_to_string(
+            cfg.repo_root
+                .join(format!(".mlx-swarm/reports/{}.json", out.run_id)),
+        )
+        .unwrap();
+        let data = json::parse(&report).unwrap();
+        let events = data.get("events").unwrap().as_array().unwrap();
+        let count = |role: &str| {
+            events
+                .iter()
+                .filter(|e| e.get("role").and_then(|v| v.as_str()) == Some(role))
+                .count()
+        };
+        assert_eq!(out.applied, approved, "{case}: {report}");
+        assert_eq!(count("audit"), audits, "{case}");
+        assert_eq!(count("audit_repair"), repairs, "{case}");
+        if case == "unchanged" {
+            assert!(report.contains("unchanged vetoed patch"));
+        }
+        let src = fs::read_to_string(cfg.repo_root.join("a.py")).unwrap();
+        assert!(src.contains(if approved { "return 2" } else { "return 0" }));
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn verified_milestone_fixtures_isolate_and_replay() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    for case in [
+        "normal",
+        "retry milestone",
+        "blocked milestone",
+        "integration failure",
+        "scope",
+        "budget",
+    ] {
+        let mut cfg = python_run_config("verified-steps", url.clone());
+        cfg.deep_decompose = true;
+        cfg.workers = 1;
+        cfg.policies.bounded = true;
+        cfg.policies.verified = true;
+        cfg.policies.recovery = true;
+        let paths = ["a.py".into(), "b.py".into()];
+        if case == "budget" {
+            cfg.limits.tokens = 90;
+        }
+        if case == "integration failure" {
+            cfg.challenge_cmd = Some("python3 -c 'assert False'".into());
+        }
+        let result = swarm::execute_swarm(
+            &cfg,
+            &format!("isolation fixture {case}"),
+            if case == "scope" { &paths[..1] } else { &paths },
+        );
+        let ok = matches!(case, "normal" | "retry milestone");
+        if ok {
+            let out = result.unwrap();
+            assert!(out.applied);
+            let report = fs::read_to_string(
+                cfg.repo_root
+                    .join(format!(".mlx-swarm/reports/{}.json", out.run_id)),
+            )
+            .unwrap();
+            assert_eq!(report.matches("\"checkpoint\"").count(), 2);
+            assert_eq!(report.contains("\"replan\""), case == "retry milestone");
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+        for (path, expected) in paths.iter().zip([1, 2]) {
+            let body = fs::read_to_string(cfg.repo_root.join(path)).unwrap();
+            assert!(
+                body.contains(&format!("return {}", if ok { expected } else { 0 })),
+                "{case} {body}"
+            );
+        }
+        if !ok {
+            assert!(!cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists());
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn cli_context_rejection_has_no_inference_charge_and_preserves_source() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cfg = python_run_config("admission", url.clone());
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config/bounded.example.json");
+    assert!(SwarmConfig::load(Some(&example)).unwrap().policies.verified);
+    let result = Command::new(env!("CARGO_BIN_EXE_mlx-swarm"))
+        .args(["run", "--config"])
+        .arg(example)
+        .arg("--repo")
+        .arg(&cfg.repo_root)
+        .args([
+            "--no-planner",
+            "--offline",
+            "--file",
+            "a.py",
+            "--task",
+            "fix value",
+            "--deep-url",
+            &url,
+            "--fast-url",
+            &url,
+            "--deep-context-tokens",
+            "1024",
+            "--deep-profile",
+            "compact",
+            "--memory-mb",
+            "0",
+            "--oracle",
+            "python3 -m unittest discover",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let path = fs::read_dir(cfg.repo_root.join(".mlx-swarm/reports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report = fs::read_to_string(path).unwrap();
+    assert!(
+        report.contains("context_exhausted") && report.contains("compact"),
+        "{report}"
+    );
+    assert_eq!(
+        json::parse(&report)
+            .unwrap()
+            .get("charged_tokens")
+            .unwrap()
+            .as_usize(),
+        Some(0)
+    );
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(fs::read_to_string(cfg.repo_root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn capacity_escalation_uses_deep_before_spending_fast_tokens() {
+    let (fast, stop_fast, server_fast) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let (deep, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let mut cfg = python_run_config("capacity", deep);
+    cfg.fast_url = fast;
+    cfg.workers = 1;
+    cfg.policies.bounded = true;
+    cfg.policies.fast_window = 1024;
+    cfg.policies.fast = mlx_swarm::context::Profile::Compact;
+    cfg.policies.deep = mlx_swarm::context::Profile::Standard;
+    let out = swarm::execute_swarm(&cfg, "fix value", &["a.py".into()]).unwrap();
+    stop_fast.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    server_fast.join().unwrap();
+    server.join().unwrap();
+    let report = fs::read_to_string(
+        cfg.repo_root
+            .join(format!(".mlx-swarm/reports/{}.json", out.run_id)),
+    )
+    .unwrap();
+    assert!(out.applied && report.contains("\"escalate\""), "{report}");
+    assert_eq!(report.matches("\"inference\"").count(), 1);
+    fs::remove_dir_all(cfg.repo_root).unwrap();
 }

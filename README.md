@@ -1,8 +1,12 @@
-# mlx-big-lils — Local Apple Silicon MLX Coding Swarm (`mlx-swarm v0.5.0`)
+# mlx-big-lils — Local Apple Silicon MLX Coding Swarm (`mlx-swarm v0.6.0`)
 
 A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to push 2B–12B local MLX models on a **16 GB Apple Silicon MacBook Pro (M1 Pro)** far above their stock weight class—with **fail-closed mechanical & adversarial verification**, **1-turn post-veto Deep self-repair**, optional **TypeSafe Jev 1.16** decision routing (~$0.00005/call), and **100% offline fallback**.
 
 ---
+
+## v0.6.0 experimental policies
+
+[Bounded context and recovery](docs/USAGE_GUIDE.md#bounded-context-and-recovery) are available through [an opt-in configuration](config/bounded.example.json). Existing scheduling defaults remain in place. An unchanged post-veto repair is now rejected before another audit. See the [qualification record and stopping rules](docs/V06_QUALIFICATION.md) for offline evidence, manual wall-power trials and release criteria.
 
 ## Adaptive coding and evaluation
 
@@ -13,7 +17,7 @@ For a complete offline comparison with one cached model, run `scripts/pilot_e2e.
 Pilot-24 contains eight tasks per language and normally supplies the edit paths. All 24 tasks have been exposed during development. The earlier two-tier **21/24** Gemma figure combined 16 successes in one run with five additional successes in a targeted six-task rerun. The earlier Qwen 9B run scored 17/24. See the [fresh local measurements](benchmarks/pilot-24/MEASUREMENTS.md) for separate complete runs and their limits.
 
 *Highlights:*
-- **KV Prefix Caching**: System-message prefix alignment cuts repair-turn prompt prefill from **6.16s to 0.16s** (`Prompt processing progress: 1/1`).
+- **KV Prefix Caching**: An earlier run with system-message prefix alignment reduced repair-turn prompt prefill from **6.16s to 0.16s** (`Prompt processing progress: 1/1`).
 - **Fail-Closed Safety**: On live 4-worker + Jev 1.16 runs (`rs_04`, `rs_07`), the Adversarial Auditor and Jev 1.16 caught subtle 3/4-byte UTF-8 and fail-open state bugs that passed visible tests and blocked `--apply` before any bad diff touched the working tree. `v0.5.0` adds **Stage 5.5 Post-Audit / Post-Jev-Reject 1-Turn Deep Repair** so those caught findings automatically trigger a targeted Deep-tier fix and full re-verification.
 
 ---

@@ -119,33 +119,40 @@ pub fn detect_default_oracle(
 }
 
 fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
+    // Keep draining both pipes through EOF. Retain the first and last bytes
+    // without allowing verbose output to allocate unbounded storage.
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::<u8>::new();
+    let mut chunk = [0; 8192];
     let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < limit {
-                    let take = n.min(limit - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let take = (limit / 2 - head.len()).min(n);
+        head.extend_from_slice(&chunk[..take]);
+        tail.extend(&chunk[take..n]);
+        let over = tail.len().saturating_sub(limit - head.len());
+        if over > 0 {
+            tail.drain(..over);
+            truncated = true;
         }
     }
     if truncated {
-        buf.extend_from_slice(b"\n...[oracle output capped at 256KB]...\n");
+        let marker = b"\n...[oracle output capped]...\n";
+        let size = marker.len().min(tail.len());
+        head.extend_from_slice(&marker[..size]);
+        tail.drain(..size);
     }
-    buf
+    head.extend(tail);
+    head
 }
 
-pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<OracleResult, String> {
+pub fn run_oracle(
+    worktree_dir: &Path,
+    cmd_str: &str,
+    timeout_s: u64,
+) -> Result<OracleResult, String> {
     let oracle_kind = classify_oracle_kind(cmd_str);
     if oracle_kind == OracleKind::Unchecked {
         return Err(format!(
@@ -195,13 +202,15 @@ pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<
                 // An exited shell may leave descendants holding both pipe ends.
                 // Deadline still applies until the readers have observed EOF.
                 while !out_handle.is_finished() || !err_handle.is_finished() {
-                    if t0.elapsed()>=timeout {
-                        unsafe { let _ = kill(-pgid,SIGKILL); }
+                    if t0.elapsed() >= timeout {
+                        unsafe {
+                            let _ = kill(-pgid, SIGKILL);
+                        }
                         break;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
-                break t0.elapsed()>=timeout;
+                break t0.elapsed() >= timeout;
             }
             Ok(None) => {
                 if t0.elapsed() >= timeout {
@@ -262,7 +271,7 @@ pub fn run_oracle(worktree_dir: &Path, cmd_str: &str, timeout_s: u64) -> Result<
         error_count,
         test_count,
         oracle_kind,
-        raw_output: truncate_tail(&combined, 6000),
+        raw_output: combined,
         summary,
         command: cmd_str.to_string(),
     })
@@ -278,7 +287,10 @@ pub fn extract_test_count(text: &str) -> Option<usize> {
         if let Some(idx) = lower.find(" passed") {
             let prefix = &lower[..idx];
             if let Some(num_str) = prefix.split_whitespace().last() {
-                if let Ok(n) = num_str.trim_matches(|c: char| !c.is_ascii_digit()).parse::<usize>() {
+                if let Ok(n) = num_str
+                    .trim_matches(|c: char| !c.is_ascii_digit())
+                    .parse::<usize>()
+                {
                     total += n;
                     found = true;
                 }
@@ -293,7 +305,11 @@ pub fn extract_test_count(text: &str) -> Option<usize> {
             }
         }
     }
-    if found { Some(total) } else { None }
+    if found {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 /// Deterministic structured error extraction for repair prompts (replaces noisy LLM compression).
@@ -304,6 +320,7 @@ pub fn extract_repair_diagnostic(raw: &str, max_chars: usize) -> String {
         return raw.trim().to_string();
     }
     let mut picked: Vec<&str> = Vec::new();
+    let mut source_lines = 0usize;
     for line in raw.lines() {
         let lower = line.to_ascii_lowercase();
         if lower.contains("error")
@@ -317,19 +334,36 @@ pub fn extract_repair_diagnostic(raw: &str, max_chars: usize) -> String {
             || lower.contains("timeout")
             || lower.contains("undefinedbehavior")
             || lower.contains("addresssanitizer")
+            || (source_lines > 0 && line.contains('|'))
             || line.trim_start().starts_with("-->")
             || line.trim_start().starts_with("File \"")
         {
-            picked.push(line.trim_end());
-            if picked.len() >= 24 {
-                break;
+            if lower.contains("error") || line.trim_start().starts_with("-->") {
+                source_lines = 3;
             }
+            picked.push(line.trim_end());
         }
+        source_lines = source_lines.saturating_sub(1usize);
     }
     if picked.is_empty() {
         truncate_tail(raw, max_chars)
     } else {
-        truncate_tail(&picked.join("\n"), max_chars)
+        let selected = picked.join("\n");
+        if selected.chars().count() <= max_chars {
+            return selected;
+        }
+        let marker = "\n...[reduced]...\n";
+        let remaining = max_chars.saturating_sub(marker.len());
+        let head = selected.chars().take(remaining / 2).collect::<String>();
+        let end = selected
+            .chars()
+            .rev()
+            .take(remaining - remaining / 2)
+            .collect::<String>();
+        format!("{head}{marker}{}", end.chars().rev().collect::<String>())
+            .chars()
+            .take(max_chars)
+            .collect()
     }
 }
 
@@ -362,7 +396,7 @@ fn analyze_diagnostics(text: &str, passed: bool) -> (usize, usize, String) {
     let summary = if passed {
         format!("PASS (warnings={warnings})")
     } else if !key_lines.is_empty() {
-        key_lines.join("\n")
+        extract_repair_diagnostic(&key_lines.join("\n"), 1600)
     } else {
         truncate_tail(text, 1200)
     };
@@ -375,9 +409,13 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return s.to_string();
     }
-    let skip = total - max_chars;
-    let tail: String = s.chars().skip(skip).collect();
-    format!("...[truncated {skip} chars]...\n{tail}")
+    let marker = "...[truncated]...\n";
+    let skip = total - max_chars.saturating_sub(marker.len());
+    marker
+        .chars()
+        .take(max_chars)
+        .chain(s.chars().skip(skip))
+        .collect()
 }
 
 #[cfg(test)]
@@ -385,10 +423,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserves_both_ends_and_caps_markers() {
+        let noisy = format!(
+            "error: start\n{}left: 90\nright: 10",
+            "💡".repeat(200000) + "\n"
+        );
+        let capture = read_bounded(noisy.as_bytes(), 256);
+        assert_eq!(capture.len(), 256);
+        let diag = extract_repair_diagnostic(&String::from_utf8_lossy(&capture), 80);
+        assert!(diag.contains("error: start") && diag.contains("right: 10"));
+        for n in 0..30 {
+            assert!(extract_repair_diagnostic(&noisy[..13], n).chars().count() <= n);
+        }
+    }
+    #[test]
     fn repair_feedback_keeps_source_and_assertion_values() {
         let cpp = "a.hpp:4: error: invalid conversion\n  4 | return v;\n    |        ^";
         assert_eq!(extract_repair_diagnostic(cpp, 1600), cpp);
-        let rust = format!("{}\nassertion failed\n left: 10\n right: 5", "noise\n".repeat(500));
-        assert_eq!(extract_repair_diagnostic(&rust, 1600), "assertion failed\n left: 10\n right: 5");
+        let rust = format!(
+            "{}\nassertion failed\n left: 10\n right: 5",
+            "noise\n".repeat(500)
+        );
+        assert_eq!(
+            extract_repair_diagnostic(&rust, 1600),
+            "assertion failed\n left: 10\n right: 5"
+        );
     }
 }

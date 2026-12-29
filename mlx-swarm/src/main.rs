@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "mlx-swarm v0.5.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
+        "mlx-swarm v0.6.0 — Local MLX Macro-Meso-Micro Coding Swarm Orchestrator\n\n\
          USAGE:\n\
          \x20 mlx-swarm run --task <DESC> [OPTIONS]\n\
          \x20 mlx-swarm plan --task <DESC> [--repo <DIR>] [--file <REL>] [--config <FILE>]\n\
@@ -40,6 +40,10 @@ fn print_usage() {
          \x20 --oracle <CMD>        Verification command (default: auto-detected; fails if none)\n\
          \x20 --edit-mode <MODE>    auto | whole | region | patch (default: auto)\n\
          \x20 --thinking <on|off>   Control worker reasoning tokens (default: off)\n\
+         \x20 --context-policy / --recovery-policy <legacy|bounded>\n\
+         \x20 --handoff-policy <legacy|verified>\n\
+         \x20 --fast-profile / --deep-profile <auto|legacy|compact|standard>\n\
+         \x20 --fast-context-tokens / --deep-context-tokens <N> (8192 / 16384)\n\
          \x20 --strategy <MODE>     legacy (default), single, fixed or adaptive\n\
          \x20 --budget-seconds <N>  Run-wide scheduling deadline\n\
          \x20 --budget-tokens <N>   Shared MLX completion token limit\n\
@@ -118,6 +122,7 @@ struct ParsedArgs {
     oracle: Option<String>,
     edit_mode: Option<EditMode>,
     thinking: Option<bool>,
+    policies: Vec<(String, String)>,
     strategy: Option<mlx_swarm::execution::Strategy>,
     seconds: Option<u64>,
     tokens: Option<usize>,
@@ -166,6 +171,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         oracle: None,
         edit_mode: None,
         thinking: None,
+        policies: Vec::new(),
         strategy: None,
         seconds: None,
         tokens: None,
@@ -232,6 +238,16 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
                     "off" | "false" | "0" => Some(false),
                     other => return Err(format!("invalid --thinking `{other}` (use on|off)")),
                 };
+            }
+            "--context-policy"
+            | "--recovery-policy"
+            | "--handoff-policy"
+            | "--deep-profile"
+            | "--fast-profile"
+            | "--deep-context-tokens"
+            | "--fast-context-tokens" => {
+                p.policies
+                    .push((flag[2..].replace('-', "_"), next_val(&mut i, flag)?));
             }
             "--strategy" => p.strategy = Some(next_val(&mut i, "--strategy")?.parse()?),
             "--budget-seconds" => {
@@ -339,6 +355,9 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
 
 fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     let mut cfg = SwarmConfig::load_with_env_file(p.config_file.as_deref(), p.env_file.as_deref())?;
+    for (key, value) in &p.policies {
+        cfg.policies.set(key, value)?;
+    }
     if let Some(ref r) = p.repo {
         cfg.repo_root = r.clone();
     }
@@ -770,7 +789,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
     let router = SwarmRouter::from_config(&cfg);
-    println!("mlx-swarm v0.5.0 doctor:");
+    println!("mlx-swarm v0.6.0 doctor:");
     println!(
         "  Deep MLX ({}) : {} (request_model={})",
         router.deep.base_url,

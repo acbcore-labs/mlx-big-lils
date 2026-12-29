@@ -14,6 +14,38 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Transient evidence from a committed, verified staging checkpoint.
+/// No scratch notes or model transcript are serialized here.
+pub(crate) struct MilestoneHandoff {
+    pub id: String,
+    pub depends_on: Vec<String>,
+    pub tree: String,
+    pub paths: Vec<String>,
+    pub symbols: Vec<String>,
+    pub criteria: String,
+    pub invariants: Vec<String>,
+    pub command_id: String,
+    pub remaining: Vec<String>,
+}
+impl MilestoneHandoff {
+    pub fn evidence(&self) -> JsonValue {
+        let strings =
+            |v: &[String]| JsonValue::array(v.iter().cloned().map(JsonValue::from).collect());
+        JsonValue::from_pairs([
+            ("id", self.id.as_str().into()),
+            ("depends_on", strings(&self.depends_on)),
+            ("tree", self.tree.as_str().into()),
+            ("paths", strings(&self.paths)),
+            ("symbols", strings(&self.symbols)),
+            ("criteria", self.criteria.as_str().into()),
+            ("invariants", strings(&self.invariants)),
+            ("oracle_id", self.command_id.as_str().into()),
+            ("oracle_passed", true.into()),
+            ("remaining", strings(&self.remaining)),
+        ])
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScratchNote {
     pub worker_id: Option<usize>,

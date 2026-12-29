@@ -41,6 +41,9 @@ struct Usage {
     cached: u64,
     peak_mb: Option<u64>,
     events: Vec<J>,
+    missing_prompt: bool,
+    missing_cached: bool,
+    missing_completion: bool,
 }
 
 #[derive(Debug)]
@@ -120,6 +123,15 @@ impl Execution {
     pub fn settle(&self, reserved: usize, usage: Option<&J>) -> Result<(), String> {
         let read = |key| usage?.get(key)?.as_u64();
         let mut u = self.usage.lock().unwrap();
+        u.missing_prompt |= read("prompt_tokens").is_none();
+        u.missing_cached |= usage
+            .and_then(|v| {
+                v.get("prompt_tokens_details")?
+                    .get("cached_tokens")?
+                    .as_u64()
+            })
+            .is_none();
+        u.missing_completion |= read("completion_tokens").is_none();
         u.prompt += read("prompt_tokens").unwrap_or(0);
         u.cached += usage
             .and_then(|v| {
@@ -158,6 +170,10 @@ impl Execution {
                     ("memory_mb", self.limits.memory_mb.into()),
                 ]),
             ),
+            ("schema", 2usize.into()),
+            ("prompt_complete", (!u.missing_prompt).into()),
+            ("cache_complete", (!u.missing_cached).into()),
+            ("completion_complete", (!u.missing_completion).into()),
             ("prompt_tokens", u.prompt.into()),
             ("cached_tokens", u.cached.into()),
             ("completion_tokens", u.completion.into()),

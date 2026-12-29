@@ -1,6 +1,7 @@
 pub mod blackboard;
 pub mod cartographer;
 pub mod config;
+pub mod context;
 pub mod custody;
 pub mod daemon;
 pub mod decision;

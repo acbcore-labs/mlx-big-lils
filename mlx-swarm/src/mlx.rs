@@ -5,6 +5,7 @@
 //!   3. Surgical Implementer (WholeFile / Region / SEARCH-REPLACE with system-message KV prefix)
 //!   4. Adversarial Auditor (reviews passing git diff against invariants with veto power)
 
+use crate::context::{ContextPolicy, ContextSection as Section, PreparedPrompt};
 use crate::finalize::AuditVerdict;
 use crate::http;
 use crate::json::{self, JsonValue};
@@ -44,6 +45,13 @@ pub struct Milestone {
 
 #[derive(Debug, Clone)]
 pub struct MlxClient {
+    pub(crate) policy: ContextPolicy,
+    pub(crate) tier: &'static str,
+    pub(crate) stage: String,
+    pub(crate) milestone: Option<String>,
+    pub(crate) worker: Option<usize>,
+    pub(crate) attempt: usize,
+    pub(crate) repair: bool,
     pub base_url: String,
     pub model: String,
     pub timeout_s: u64,
@@ -55,6 +63,13 @@ pub struct MlxClient {
 impl MlxClient {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>, timeout_s: u64) -> Self {
         Self {
+            policy: Default::default(),
+            tier: "deep",
+            stage: String::new(),
+            milestone: None,
+            worker: None,
+            attempt: 1,
+            repair: false,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             timeout_s,
@@ -85,7 +100,87 @@ impl MlxClient {
         max_tokens: usize,
         enable_thinking: Option<bool>,
     ) -> Result<ChatCompletion, String> {
+        self.role_chat(
+            "chat",
+            system,
+            user,
+            temperature,
+            max_tokens,
+            enable_thinking,
+        )
+    }
+
+    fn role_chat(
+        &self,
+        role: &str,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        max_tokens: usize,
+        thinking: Option<bool>,
+    ) -> Result<ChatCompletion, String> {
+        let prompt = self.policy.prepare(
+            vec![
+                Section::system("instructions", system, 0),
+                Section::user("input", user, 0),
+            ],
+            max_tokens,
+        );
+        self.dispatch(role, prompt, temperature, max_tokens, thinking)
+    }
+
+    fn dispatch(
+        &self,
+        role: &str,
+        prompt: PreparedPrompt,
+        temperature: f32,
+        max_tokens: usize,
+        enable_thinking: Option<bool>,
+    ) -> Result<ChatCompletion, String> {
         let t0 = Instant::now();
+        let system = prompt.system.as_str();
+        let user = prompt.user.as_str();
+        let mut event = JsonValue::from_pairs([
+            (
+                "role",
+                if self.repair { "audit_repair" } else { role }.into(),
+            ),
+            ("tier", self.tier.into()),
+            ("stage", self.stage.as_str().into()),
+            ("model", self.model.as_str().into()),
+            (
+                "milestone",
+                self.milestone
+                    .as_deref()
+                    .map(JsonValue::from)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "worker",
+                self.worker.map(JsonValue::from).unwrap_or(JsonValue::Null),
+            ),
+            ("attempt", self.attempt.into()),
+            ("requested", max_tokens.into()),
+            (
+                "profile",
+                format!("{:?}", self.policy.profile).to_lowercase().into(),
+            ),
+            ("system_id", crate::intelligence::fingerprint(system).into()),
+            ("user_id", crate::intelligence::fingerprint(user).into()),
+            ("temperature", temperature.into()),
+            ("estimated_tokens", prompt.estimate().into()),
+        ]);
+        if let Some(b) = prompt.budget {
+            event.insert("window", b.window.into());
+            event.insert("safety_reserve", b.reserve.into());
+        }
+        let fits = prompt.fits();
+        event.insert("sections", JsonValue::array(prompt.sections));
+        if !fits {
+            event.insert("reason", "context_exhausted".into());
+            self.execution.event("admission_rejected", event);
+            return Err(format!("context_exhausted: {role} requires {} input bytes plus {max_tokens} output tokens and framing",system.len()+user.len()));
+        }
         let url = format!("{}/v1/chat/completions", self.base_url);
 
         let messages = JsonValue::array(vec![
@@ -118,25 +213,48 @@ impl MlxClient {
                 .request_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let timeout = self.execution.timeout(self.timeout_s)?;
-            max_tokens_reserved = self.execution.reserve(max_tokens)?;
-            payload.insert("max_tokens", max_tokens_reserved.into());
+            let (timeout, reserved) = match self
+                .execution
+                .timeout(self.timeout_s)
+                .and_then(|t| self.execution.reserve(max_tokens).map(|n| (t, n)))
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    event.insert("reason", e.clone().into());
+                    self.execution.event("admission_rejected", event);
+                    return Err(e);
+                }
+            };
+            max_tokens_reserved = reserved;
+            payload.insert("max_tokens", reserved.into());
             let result = http::post_json(&url, &payload, None, timeout);
             let usage = result.as_ref().ok().and_then(|v| v.get("usage"));
-            self.execution.event(
-                "inference",
-                JsonValue::from_pairs([
-                    ("model", self.model.as_str().into()),
-                    ("reserved", max_tokens_reserved.into()),
-                    ("temperature", temperature.into()),
-                    ("system_id", crate::intelligence::fingerprint(system).into()),
-                    ("user_id", crate::intelligence::fingerprint(user).into()),
-                    ("ok", result.is_ok().into()),
-                    ("usage", usage.cloned().unwrap_or(JsonValue::Null)),
-                    ("elapsed_ms", (t0.elapsed().as_millis() as u64).into()),
-                ]),
-            );
+            event.insert("reserved", reserved.into());
+            let overflow = prompt.budget.is_some_and(|b| {
+                usage
+                    .and_then(|u| u.get("prompt_tokens")?.as_usize())
+                    .is_some_and(|n| n > b.window.saturating_sub(reserved))
+            });
+            event.insert("overflow", overflow.into());
+            event.insert("ok", (result.is_ok() && !overflow).into());
+            event.insert("usage", usage.cloned().unwrap_or(JsonValue::Null));
+            event.insert("elapsed_ms", (t0.elapsed().as_millis() as u64).into());
+            let finish = result
+                .as_ref()
+                .ok()
+                .and_then(|v| {
+                    v.get("choices")?
+                        .get_index(0)?
+                        .get("finish_reason")?
+                        .as_str()
+                })
+                .unwrap_or("error");
+            event.insert("finish", finish.into());
+            self.execution.event("inference", event);
             self.execution.settle(max_tokens_reserved, usage)?;
+            if overflow {
+                return Err("server reported context window overflow".into());
+            }
             result?
         };
         let max_tokens = max_tokens_reserved;
@@ -239,14 +357,29 @@ impl MlxClient {
         if !explicit_files.is_empty() {
             user.push_str(&format!("\nFocus files: {}\n", explicit_files.join(", ")));
         }
-        if let Some(lessons) = repo_lessons {
-            if !lessons.trim().is_empty() {
-                user.push_str(&format!("\nRepository institutional memory:\n{lessons}\n"));
-            }
+        let mut sections = vec![
+            Section::system("instructions", sys, 0),
+            Section::user("task", user, 0),
+        ];
+        if let Some(lessons) = repo_lessons.filter(|s| !s.trim().is_empty()) {
+            sections.push(Section::user(
+                "lessons",
+                format!("\nRepository institutional memory:\n{lessons}\n"),
+                4,
+            ));
         }
-        user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
-
-        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
+        sections.push(Section::user(
+            "map",
+            format!("\nRepository symbol map:\n{repo_map}"),
+            3,
+        ));
+        let comp = self.dispatch(
+            "decomposer",
+            self.policy.prepare(sections, max_tokens),
+            0.1,
+            max_tokens,
+            Some(false),
+        )?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Meso decomposer did not return valid JSON: {e}"))?;
 
@@ -338,14 +471,29 @@ impl MlxClient {
                 explicit_files.join(", ")
             ));
         }
-        if let Some(lessons) = repo_lessons {
-            if !lessons.trim().is_empty() {
-                user.push_str(&format!("\nRepository institutional memory:\n{lessons}\n"));
-            }
+        let mut sections = vec![
+            Section::system("instructions", sys, 0),
+            Section::user("task", user, 0),
+        ];
+        if let Some(lessons) = repo_lessons.filter(|s| !s.trim().is_empty()) {
+            sections.push(Section::user(
+                "lessons",
+                format!("\nRepository institutional memory:\n{lessons}\n"),
+                4,
+            ));
         }
-        user.push_str(&format!("\nRepository symbol map:\n{repo_map}"));
-
-        let comp = self.chat_with_thinking(sys, &user, 0.1, max_tokens, Some(false))?;
+        sections.push(Section::user(
+            "map",
+            format!("\nRepository symbol map:\n{repo_map}"),
+            3,
+        ));
+        let comp = self.dispatch(
+            "planner",
+            self.policy.prepare(sections, max_tokens),
+            0.1,
+            max_tokens,
+            Some(false),
+        )?;
         let parsed = json::parse_first_object(&comp.content)
             .map_err(|e| format!("Architect planner did not return valid JSON: {e}"))?;
 
@@ -440,7 +588,14 @@ impl MlxClient {
         if let Some(detail) = feedback {
             user.push_str(&format!("Previous test and base result:\n{detail}\nCorrect the test so it runs and fails by assertion alone. Repeat the required answer format."));
         }
-        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens.min(384), Some(false))?;
+        let comp = self.role_chat(
+            "caller_check",
+            sys,
+            &user,
+            0.0,
+            max_tokens.min(384),
+            Some(false),
+        )?;
         if comp.finish_reason == "length" {
             return Err("caller check generation truncated".into());
         }
@@ -481,7 +636,7 @@ impl MlxClient {
             user.push_str(&format!("\n--- {path} ---\n```\n{body}\n```\n"));
         }
 
-        let comp = self.chat_with_thinking(sys, &user, 0.2, max_tokens, Some(false))?;
+        let comp = self.role_chat("red_team", sys, &user, 0.2, max_tokens, Some(false))?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
         patch::parse_patches(&comp.content, default_file)
     }
@@ -498,7 +653,7 @@ impl MlxClient {
         repo_map: &str,
         repo_lessons: Option<&str>,
         lsp_context: Option<&str>,
-    ) -> String {
+    ) -> Vec<Section> {
         let mut sys = format!("{role_header}\n\nTask:\n{task}\n");
         if file_snapshots.len() > 1 {
             sys.push_str(
@@ -513,56 +668,69 @@ impl MlxClient {
                 sys.push_str(&format!("- {inv}\n"));
             }
         }
+        let mut sections = vec![Section::system("contract", sys, 0)];
         if let Some(lessons) = repo_lessons {
             if !lessons.trim().is_empty() {
-                sys.push_str(&format!("\nRepository institutional memory:\n{lessons}\n"));
+                sections.push(Section::system(
+                    "lessons",
+                    format!("\nRepository institutional memory:\n{lessons}\n"),
+                    4,
+                ));
             }
         }
         if !repo_map.trim().is_empty() {
-            sys.push_str(&format!("\nRepository dependency map:\n{repo_map}\n"));
+            sections.push(Section::system(
+                "map",
+                format!("\nRepository dependency map:\n{repo_map}\n"),
+                3,
+            ));
         }
         if let Some(lsp) = lsp_context {
             if !lsp.trim().is_empty() {
-                sys.push_str(&format!("\nLSP type grounding:\n{lsp}\n"));
+                sections.push(Section::system(
+                    "lsp",
+                    format!("\nLSP type grounding:\n{lsp}\n"),
+                    3,
+                ));
             }
         }
-        sys.push_str("\nCurrent target files:\n");
+        let mut sys = String::from("\nCurrent target files:\n");
         for (path, body) in file_snapshots {
             sys.push_str(&format!("\n=== FILE: {path} ===\n```\n{body}\n```\n"));
         }
-        sys
+        sections.push(Section::system("source", sys, 1));
+        sections
     }
 
     fn build_dynamic_user_prompt(
+        &self,
         strategy_hint: &str,
         peer_notes: Option<&str>,
         prior_diff: Option<&str>,
         prior_error: Option<&str>,
         closing_instruction: &str,
-    ) -> String {
-        let mut user = format!("Strategy focus: {strategy_hint}\n");
-        if let Some(notes) = peer_notes {
-            if !notes.trim().is_empty() {
-                user.push_str(&format!(
-                    "\nLive notes from peer workers (avoid these dead-ends & use these discoveries):\n{notes}\n"
-                ));
-            }
+    ) -> Vec<Section> {
+        let mut sections = vec![Section::user(
+            "strategy",
+            format!("Strategy focus: {strategy_hint}\n"),
+            0,
+        )];
+        if let Some(notes) = peer_notes.filter(|n| !n.trim().is_empty()) {
+            sections.push(Section::user("peers",format!("\nLive notes from peer workers (avoid these dead-ends & use these discoveries):\n{notes}\n"),5));
         }
-        if let Some(diff) = prior_diff {
-            if !diff.trim().is_empty() {
-                let clipped: String = diff.chars().take(1800).collect();
-                user.push_str(&format!(
-                    "\nYour previous patch attempt (which was reverted):\n```diff\n{clipped}\n```\n"
-                ));
-            }
+        if let Some(diff) = prior_diff.filter(|s| !s.trim().is_empty()) {
+            let clipped = if self.policy.window.is_some() {
+                crate::context::prior_hunks(diff, prior_error.unwrap_or(""), 1800)
+            } else {
+                diff.chars().take(1800).collect()
+            };
+            sections.push(Section::user("prior_diff",format!("\nYour previous patch attempt (which was reverted):\n```diff\n{clipped}\n```\n"),2));
         }
         if let Some(err) = prior_error {
-            user.push_str(&format!(
-                "\nPrevious attempt failed verification:\n```\n{err}\n```\nFix the failure against the original files above. Include all necessary changes again. Preserve tests.\n"
-            ));
+            sections.push(Section::user("diagnostic",format!("\nPrevious attempt failed verification:\n```\n{err}\n```\nFix the failure against the original files above. Include all necessary changes again. Preserve tests.\n"),2));
         }
-        user.push_str(closing_instruction);
-        user
+        sections.push(Section::user("output_contract", closing_instruction, 0));
+        sections
     }
 
     /// Role 3a: Whole-File Edit Mode (9/9 verification-reach on Qwen3.5-2B for small files).
@@ -603,7 +771,7 @@ impl MlxClient {
                 format!("\nOutput the complete updated `{target_rel_path}` inside a single fenced code block."),
             )
         };
-        let sys = Self::build_static_system_prompt(
+        let mut sys = Self::build_static_system_prompt(
             &role_header,
             task,
             plan,
@@ -612,7 +780,7 @@ impl MlxClient {
             repo_lessons,
             lsp_context,
         );
-        let user = Self::build_dynamic_user_prompt(
+        let user = self.build_dynamic_user_prompt(
             strategy_hint,
             peer_notes,
             prior_diff,
@@ -620,8 +788,14 @@ impl MlxClient {
             &closing,
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        sys.extend(user);
+        let comp = self.dispatch(
+            "whole",
+            self.policy.prepare(sys, max_tokens),
+            temperature,
+            max_tokens,
+            enable_thinking,
+        )?;
         if comp.finish_reason == "length" {
             return Err(
                 "truncated whole-file output: return complete files without commentary".into(),
@@ -684,7 +858,7 @@ impl MlxClient {
             reg.context_before, reg.editable_text, reg.context_after
         );
         let snapshots = vec![(reg.file_path.clone(), region_view)];
-        let sys = Self::build_static_system_prompt(
+        let mut sys = Self::build_static_system_prompt(
             &role_header,
             task,
             plan,
@@ -693,7 +867,7 @@ impl MlxClient {
             repo_lessons,
             lsp_context,
         );
-        let user = Self::build_dynamic_user_prompt(
+        let user = self.build_dynamic_user_prompt(
             strategy_hint,
             peer_notes,
             prior_diff,
@@ -701,8 +875,14 @@ impl MlxClient {
             "\nOutput ONLY the updated editable region inside a single fenced code block.",
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        sys.extend(user);
+        let comp = self.dispatch(
+            "region",
+            self.policy.prepare(sys, max_tokens),
+            temperature,
+            max_tokens,
+            enable_thinking,
+        )?;
         if comp.finish_reason == "length" {
             return Err("truncated region".into());
         }
@@ -753,7 +933,7 @@ Repeat the full block for every change. Use only paths from the target files.",
         }
 
         // F13: Static context in `system`, dynamic worker/repair state in `user`
-        let sys = Self::build_static_system_prompt(
+        let mut sys = Self::build_static_system_prompt(
             &role_header,
             task,
             plan,
@@ -769,7 +949,7 @@ Repeat the full block for every change. Use only paths from the target files.",
                  Example opening for `{path}`:\n<<<FILE: {path}\n<<<SEARCH"
             ));
         }
-        let user = Self::build_dynamic_user_prompt(
+        let user = self.build_dynamic_user_prompt(
             strategy_hint,
             peer_notes,
             prior_diff,
@@ -777,8 +957,14 @@ Repeat the full block for every change. Use only paths from the target files.",
             &closing,
         );
 
-        let comp =
-            self.chat_with_thinking(&sys, &user, temperature, max_tokens, enable_thinking)?;
+        sys.extend(user);
+        let comp = self.dispatch(
+            "patch",
+            self.policy.prepare(sys, max_tokens),
+            temperature,
+            max_tokens,
+            enable_thinking,
+        )?;
         if comp.finish_reason == "length" {
             return Err("truncated patch: use fewer unchanged context lines".into());
         }
@@ -832,7 +1018,10 @@ Repeat the full block for every change. Use only paths from the target files.",
         }
         user.push_str(&format!("\nUnified diff to audit:\n```diff\n{diff}\n```"));
 
-        let comp = self.chat_with_thinking(sys, &user, 0.0, max_tokens, Some(false))?;
+        let comp = self.role_chat("audit", sys, &user, 0.0, max_tokens, Some(false))?;
+        if comp.finish_reason == "length" {
+            return Err("truncated auditor verdict".into());
+        }
         let parsed = json::parse_first_object(&comp.content)
             .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
             .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;
@@ -879,7 +1068,7 @@ Repeat the full block for every change. Use only paths from the target files.",
         let user = format!(
             "Task: {task}\n\nPeer dead-ends/discoveries:\n{notes_clip}\n\nVerified winning diff:\n```diff\n{diff_clip}\n```"
         );
-        let comp = self.chat_with_thinking(sys, &user, 0.0, 128, Some(false))?;
+        let comp = self.role_chat("reflection", sys, &user, 0.0, 128, Some(false))?;
         let trimmed = comp.content.trim().trim_matches('"').to_string();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NONE") || trimmed.len() < 12 {
             return Ok(None);
