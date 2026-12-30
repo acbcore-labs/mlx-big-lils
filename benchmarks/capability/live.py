@@ -13,6 +13,7 @@ import time
 
 from inputs import (BASE, CONFIG, PORT, PYTHON, ROOT, STORE, SUITE, V2_SHA256, encode, output,
                     require, safe, sample, save, sha, sources)
+from qualification import PRIVATE, stage_private
 from metrics import stop_reason
 from restrict import stage
 from trials import freeze, options, perform, planned, read, report, restore
@@ -35,7 +36,9 @@ def create(name):
     choices = [options(arm) for arm in CONFIG["experiments"][name]]
     folder = Path(tempfile.mkdtemp(dir=STORE, prefix=name+"-"))
     print("Run", folder, flush=True)
-    for suite in sorted({c["suite"] for c in choices}):
+    if name in PRIVATE:
+        stage_private(folder, name, report)
+    for suite in sorted({c["suite"] for c in choices} if name not in PRIVATE else []):
         stage(SUITE, folder/suite, expected=V2_SHA256, contracts=suite == "examples")
     for binary in sorted({c["binary"] for c in choices}):
         build(folder, binary)
@@ -58,7 +61,7 @@ def server(folder, model, index, ready):
     no_server()
     require(ready(sample()), "resource stop before server launch")
     env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "LANG")}
-    env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    env.update(CAMPAIGN_DEADLINE_FILE=str(folder/"clock.json"), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
     cmd = [PYTHON, "-B", ROOT/"scripts/swarm_server.py", "--host", "127.0.0.1", "--port", str(PORT),
            "--model", model["path"], "--prompt-cache-size", "2"]
     with (folder/f"server-{index}.log").open("x") as log:
@@ -93,7 +96,7 @@ def run(name=None, folder=None, *, wall_power=False):
     first = sample()
 
     def ready(s):
-        return s["ac"] == first["ac"] and safe(s)
+        return safe(dict(s, swap_gib=0)) if os.environ.get("SWAP_ADVISORY") == "yes" else safe(s)
 
     require(ready(first), f"power, swap or pressure stop {first}")
     with (STORE/"lock").open("a") as lock:
@@ -102,10 +105,12 @@ def run(name=None, folder=None, *, wall_power=False):
         folder = folder.resolve() if folder else create(name)
         require(folder.parent == STORE, "use a campaign run directory")
         spec, state, rows = restore(folder)
+        require(spec["swap_advisory"] == (os.environ.get("SWAP_ADVISORY") == "yes"),
+                "resume with the original swap policy")
         if stop_reason(rows) or len(rows) == len(planned(spec, rows)):
             return report(folder)
         start = time.monotonic()
-        session = dict(start=time.time(), before=first, offset=len(rows))
+        session = dict(swap_advisory=os.environ.get("SWAP_ADVISORY") == "yes", start=time.time(), before=first, offset=len(rows))
         state["sessions"].append(session)
         save(folder/"checkpoint.json", state)
         stopping = []
@@ -115,8 +120,16 @@ def run(name=None, folder=None, *, wall_power=False):
             stopping.append(signum)
         handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            with server(folder, spec["model"], len(state["sessions"]), ready) as proc:
+            def next_model():
+                trial = planned(spec, rows)[len(rows)]
+                return spec["choices"][trial["arm"]]["model"]
+            key = next_model()
+            session["model"] = key
+            with server(folder, spec["models"][key], len(state["sessions"]), ready) as proc:
                 while len(rows) < len(planned(spec, rows)):
+                    if key != next_model():
+                        session["stop"] = "model boundary"
+                        break
                     if stopping or time.monotonic()-start + 100 > CONFIG["session_seconds"]:
                         session["stop"] = "manual or session limit"
                         break

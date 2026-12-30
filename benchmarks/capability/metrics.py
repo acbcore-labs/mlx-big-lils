@@ -29,6 +29,8 @@ def classify(row, events):
         factors.append("budget_exhaustion")
     if row["located_all"] is False:
         factors.append("localization_or_dependency")
+    if row.get("reduced_sections") or row["context_rejections"]:
+        factors.append("missing_context")
     if "infrastructure" in failures or row["exit_code"] < 0 or row["failure_stage"] == "gen_fail":
         factors.append("infrastructure")
     if "compile" in failures or "syntaxerror" in error:
@@ -45,7 +47,7 @@ def classify(row, events):
         factors.append("misunderstood_requirements")
     if "behavior" in failures or row["failure_stage"] == "oracle_fail":
         factors.append("incorrect_algorithm")
-    return dict(primary=factors[0] if factors else "infrastructure", factors=factors[1:],
+    return dict(primary=factors[0] if factors else "unresolved", factors=factors[1:],
                 evidence=dict(stage=row["failure_stage"], error=row["last_error"],
                               events=[i for i, e in enumerate(events) if e.get("failure") or
                                       e["event"] in ("recovery_stop", "decision", "admission_rejected")]))
@@ -78,6 +80,8 @@ def summarize(rows):
                 charged_tokens=sum(r["charged_tokens"] for r in rows),
                 peak_host_used_mb=max(r["peak_host_used_mb"] for r in rows),
                 max_swap_gib=max(s["swap_gib"] for r in rows for s in r["samples"]),
+                max_swap_growth_gib=max(r["swap_delta_gb"] for r in rows),
+                solves_95ci=wilson(solves, n),
                 max_pressure=max(s["pressure"] for r in rows for s in r["samples"]),
                 wall_exhaustions=sum(r["wall_exhausted"] for r in rows),
                 failures=dict(Counter(r["failure"]["primary"] for r in rows if r["failure"])))
@@ -88,6 +92,9 @@ def stop_reason(rows):
         group = [r for r in rows if r["arm"] == arm]
         if len(group) >= 4 and 4*sum(r["wall_exhausted"] for r in group) > len(group):
             return f"{arm} exceeded the wall budget in more than 25% of trials"
+        if any(r.get("exit_code", 0) < 0 or r.get("exit_code") in (137,143)
+               or r.get("context_overflows") for r in group):
+            return f"{arm} process failure or admitted overflow"
         if any(r["unpinned_apply"] for r in group):
             return f"{arm} unsafe application"
     return None
@@ -118,11 +125,33 @@ def score(name, rows, expected):
                 outcome, reason = "FAIL", "Stop 9B feature tuning and compare the cached alternative."
             elif solves["E"] >= 8 and solves["A"] < 6:
                 reason += " Transfer useful assistance into autonomous mechanisms."
-    return dict(outcome=outcome, reason=reason or "incomplete comparison", comparisons=pairs, completed=len(rows),
+    details = {}
+    if name == "verification":
+        from verification import calibration
+        policies = calibration(rows)
+        details["policies"] = policies
+        if not reason and len(rows) == expected:
+            passed = any(p["meets_target"] for p in policies.values())
+            outcome = "PASS" if passed else "FAIL"
+            reason = "development calibration targets " + ("met" if passed else "missed")
+    if (name == "models" or name.startswith("model-")) and not reason and len(rows) == expected:
+        ranking = sorted((k for k,v in arms.items() if v["solves"] and v["wrong_rate"] <= .1
+                          and not v["regressions"] and not v["safety_violations"]),
+                         key=lambda k: -arms[k]["solves_per_hour"])
+        details["ranking"] = ranking
+        if ranking:
+            details["selected"] = ranking[0]
+            outcome, reason = "PASS", "highest eligible verified solves per hour"
+        else:
+            outcome, reason = "FAIL", "no eligible model"
+    return dict(**details, outcome=outcome, reason=reason or "incomplete comparison", comparisons=pairs, completed=len(rows),
                 expected=expected, arms=arms, promotion=False)
 
 
-PAIRS = {"ladder": [("A","B"), ("B","C"), ("C","D"), ("D","E")],
+PAIRS = {"recovery": [("legacy", "bounded"), ("legacy", "clean"), ("bounded", "clean")],
+         "autoplanning": [("auto-direct", "auto-existing"), ("auto-existing", "auto-grounded"),
+                          ("auto-direct", "auto-grounded"), ("auto-grounded", "examples")],
+         "ladder": [("A","B"), ("B","C"), ("C","D"), ("D","E")],
          "editing": [("control","function")], "context": [("control","repository")],
          "planning": [("direct","existing"), ("direct","grounded")]}
 RESPONSES = {"B": "localization and diagnostics", "C": "context selection",
@@ -150,7 +179,8 @@ def comparisons(name, rows):
             material = gain >= 2 or efficient
             safe = (b["wrong"] <= a["wrong"] and not b["safety_violations"] and not b["regressions"]
                     and b["solves_per_hour"] >= .95*a["solves_per_hour"])
-            rounds.append(dict(gain=gain, efficient=efficient, material=material, safe=safe,
+            wins, losses = changes(*groups)
+            rounds.append(dict(wins=wins, losses=losses, gain=gain, efficient=efficient, material=material, safe=safe,
                                baseline=a, candidate=b))
         if rounds:
             passed = (len(rounds) == 3 and all(r["safe"] for r in rounds)
@@ -158,3 +188,8 @@ def comparisons(name, rows):
             results.append(dict(arms=[left,right], rounds=rounds, material=rounds[0]["material"],
                                 advance=passed, intervention=RESPONSES.get(right, right)))
     return results
+
+
+def changes(left, right):
+    a, b = [{r["task_id"] for r in group if r["verified_solve"]} for group in (left, right)]
+    return sorted(b-a), sorted(a-b)

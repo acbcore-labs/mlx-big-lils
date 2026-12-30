@@ -17,6 +17,19 @@ def decode(ctx, text):
 
 
 class Transport(unittest.TestCase):
+    def test_deadline_preserves_last_delivered_token_and_marks_truncation(self):
+        from swarm_server import bounded_response
+        from unittest.mock import Mock
+        ctx, marker = Mock(), Mock()
+        chunks = [SimpleNamespace(finish_reason=None, token=i) for i in range(4)]
+        with patch("swarm_server.time.monotonic", side_effect=[1, 2, 3]):
+            result = list(bounded_response(ctx, iter(chunks), 2, marker))
+        self.assertEqual([c.token for c in result], [0, 1])
+        self.assertEqual(result[-1].finish_reason, "length")
+        ctx.stop.assert_called_once()
+        marker.write_text.assert_called_once()
+
+
     def test_only_non_thinking_plain_chat_gets_a_private_machine(self):
         generator = code_generator(server)
         cached = server.TextStateMachine({

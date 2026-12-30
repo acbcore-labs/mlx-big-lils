@@ -138,28 +138,98 @@ changes one option at a time.
 - **C4** applies the paired safety, throughput and reproducibility checks
   above to each comparison.
 
-### Phase D: Failure-aware recovery
+### Follow-up experiments
 
-Recovery policies and evidence-guided retry mechanisms are implemented in
-`swarm.rs` with failure-aware diagnostic collection, bounded retry attempts
-(<=3), and repeated-patch detection.
+Start each comparison once with the same run command as the ladder,
+substituting the experiment name. Resume by directory. The attended
+December 30 sessions after the first resource stop use the explicitly
+requested swap advisory mode. Set it again on resume. It removes the
+4 GiB scheduling gate and CLI swap cap while recording actual readings.
+AC power and pressure level 1 are still checked at scheduling boundaries.
 
-### Phase E: Verification trustworthiness
+```sh
+make capability-run EXPERIMENT=ladder WALL_POWER=yes SWAP_ADVISORY=yes
+make capability-resume RUN=.mlx-swarm/capability/NAME WALL_POWER=yes SWAP_ADVISORY=yes
+make capability-report RUN=.mlx-swarm/capability/NAME
+```
 
-Verification gates and three distinct outcomes (Approved/Abstained/Rejected) are
-defined. Independent behavioral verification with structured data and trusted
-test harnesses is the design path. Mechanical safety violations are prohibited.
+Each experiment freezes its candidate or original binary, source hashes,
+task order, input manifests, choices, cache metadata and tool versions.
+A model change ends the current session. Resume to start the next server.
+The campaign clock asks MLX to finish a truncated response after 88.5
+seconds inside the 90-second task budget. A cutoff counts as a wall
+exhaustion. The remaining 1.5 seconds allow usage reporting. Missing
+usage still invalidates the run. Ordinary server launches have no clock.
 
-### Phase F: Model and execution comparison
+| Experiment | Comparison |
+|---|---|
+| context | Original versus repository evidence with autonomous discovery |
+| planning | Assisted direct, existing and grounded planning |
+| autoplanning | Autonomous direct, existing and grounded planning, plus a separate public-example condition |
+| editing | Automatic versus function editing |
+| recovery | Legacy, bounded and clean with the same two attempts and shared token budget |
+| verification | Three repetitions of the same autonomous generator scored by visible checks, stable signatures and extra public contracts |
+| models | Sequential Qwen 9B, Gemma 12B and Gemma E2B blocks |
+| model-9b, model-12b, model-e2b | Independent model screens, ineligible as qualification prerequisites |
+| fresh-python | 12 private Python tasks in two opposite orders |
+| blind-36 | 12 private tasks per language in two opposite orders |
 
-Three cached models are available (Qwen3.5 9B, Gemma 4 12B, Gemma 4 E2B) for
-offline comparison once wall power is confirmed. No additional model downloads
-are planned.
+The verification comparison is a post-generation replay on matched
+proposals. The runner copies the checkout into a disposable directory
+before adding behavioral probes. A failed policy check converts an
+approval into an abstention. CLI rejections remain rejections. The
+false-abstention denominator is correct proposals approved by visible
+checks. The probes reuse development examples and cannot establish blind
+generalization. No policy changes a production decision.
 
-### Phase G: Independent real-world qualification
+The model comparison uses the unchanged autonomous candidate until
+mechanisms demonstrate a reproducible gain. It ranks eligible models by
+verified solves per hour. Independent screens cannot substitute for this
+comparison. A stop ends a comparison, and missing telemetry prevents
+ranking. Completed reports include task diagnoses, counts by arm, paired
+changes, latency, cost, memory, and Wilson intervals for solve and wrong
+approval rates. Repeated observations on the same tasks are dependent.
 
-Fresh Python qualification and multilingual Blind-36 suites are defined as the
-final release gate. These require wall power and are blocked until confirmed.
+### External qualification
+
+The local private suite directory is `~/.mlx-qualification`. The two
+freeze files bind each manifest and all fixture bytes to separate hashes.
+Keep all assignments, probes, references and reviewer notes outside Git.
+Use only trusted local suites. Oracle commands execute locally. The worker
+receives just the buggy checkout and visible oracle. The pilot harness
+installs hidden tests after the worker exits. The original Pilot-24 protocol
+is unchanged.
+
+After a successful models run, bind its directory basename to the Python
+freeze. After a successful Python comparison and independent review, bind
+the Python run to Blind-36. The private binding helper verifies the preceding
+report and requires the review decision and digest for Blind-36. Each
+suite is claimed once at staging. Resume that directory only. Retire a
+suite after inspecting its results.
+
+```sh
+PYTHONPATH=benchmarks/capability python3 -B ~/.mlx-qualification/bind.py fresh-python models-NAME
+make capability-run EXPERIMENT=fresh-python WALL_POWER=yes SWAP_ADVISORY=yes
+PYTHONPATH=benchmarks/capability python3 -B ~/.mlx-qualification/bind.py blind-36 fresh-python-NAME
+make capability-run EXPERIMENT=blind-36 WALL_POWER=yes SWAP_ADVISORY=yes
+```
+
+These are newly constructed synthetic repositories. They exercise small
+algorithm assignments, selected caller changes, multi-stage runs and
+long source files. They cannot establish performance on mature unseen
+projects. All 48 buggy implementations failed visible and hidden checks,
+and all 48 references passed both. Blind-36 killed 144/144 simple seeded
+mutations across four patterns. Mutation scores only cover those patterns.
+
+### December 30 live evidence
+
+The original 4 GiB session ended during the first trial after swap rose
+above the limit. A second session with the advisory override recorded
+one visible approval that failed independent scoring. The next task
+hit the wall limit with incomplete usage. Both experiments are INVALID.
+The behavioral replay caught the wrong approval and the signature check
+missed it. This isolated observation cannot select a verification policy.
+The follow-up runner adds a timed server cutoff for token reporting.
 
 ## Local readiness
 

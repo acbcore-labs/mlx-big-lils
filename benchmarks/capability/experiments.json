@@ -16,6 +16,15 @@
     "ladder": ["A", "B", "C", "D", "E"],
     "context": ["control", "repository"],
     "planning": ["direct", "existing", "grounded"],
-    "editing": ["control", "function"]
+    "editing": ["control", "function"],
+    "autoplanning": ["auto-direct", "auto-existing", "auto-grounded", "examples"],
+    "recovery": ["legacy", "bounded", "clean"],
+    "verification": ["visible"],
+    "model-9b": ["9b"],
+    "model-12b": ["12b"],
+    "model-e2b": ["e2b"],
+    "models": ["9b", "12b", "e2b"],
+    "fresh-python": ["single", "combined"],
+    "blind-36": ["single", "combined"]
   }
 }
