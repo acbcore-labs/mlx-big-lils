@@ -14,7 +14,7 @@ use crate::context::Profile;
 use crate::custody::{self, AgentId, LeaseManager, LeaseMode};
 use crate::decision::{self, CandidateReport, DecisionEngine, MergeDecision};
 use crate::execution::{Execution, Strategy};
-use crate::finalize::{self, AuditOutcome, OracleKind, ProposedPatch};
+use crate::finalize::{self, AuditOutcome, FinalVerdict, OracleKind, ProposedPatch};
 use crate::intelligence::fingerprint;
 use crate::json::JsonValue as J;
 use crate::lsp::HeadlessLsp;
@@ -47,6 +47,7 @@ pub struct SwarmOutcome {
     pub audit: AuditOutcome,
     pub pin_violations: Vec<String>,
     pub solved: bool,
+    pub verdict: FinalVerdict,
     pub base_tree_hash: String,
     pub patch_file: Option<PathBuf>,
     pub applied: bool,
@@ -84,6 +85,12 @@ pub fn execute_swarm(
             ("planner", cfg.enable_planner.into()),
             ("no_planner_invariants", cfg.no_planner_invariants.into()),
             ("allow_test_edits", cfg.allow_test_edits.into()),
+            (
+                "mutation_floor_pct",
+                cfg.mutation_floor_pct
+                    .map(|n| J::from(usize::from(n)))
+                    .unwrap_or(J::Null),
+            ),
             ("visible_test_chars", cfg.visible_test_chars.into()),
             (
                 "max_swap_mb",
@@ -142,6 +149,8 @@ pub fn execute_swarm(
             "decision",
             J::from_pairs([
                 ("approved", out.solved.into()),
+                ("verdict", out.verdict.label().into()),
+                ("reason", out.verdict.reason().into()),
                 ("applied", out.applied.into()),
                 (
                     "diff_id",
@@ -339,6 +348,7 @@ fn deep_stages(
         stage_cfg.apply_winner = false;
         stage_cfg.oracle_cmd = Some(cfg.milestone_oracles.get(&m.id).unwrap_or(&cmd).clone());
         stage_cfg.challenge_cmd = None; // cross-milestone contracts are checked on the combined patch
+        stage_cfg.mutation_floor_pct = None; // score only the cumulative patch
         stage_cfg.enable_auditor = false; // Audit the full cumulative diff at the end
 
         let mut m_task = format!(
@@ -624,53 +634,33 @@ fn deep_stages(
         AuditOutcome::Disabled
     };
 
+    let pins_passed = verified_res.is_ok();
+    let (decision, _) = finalize::decide(
+        cfg,
+        &repo_root,
+        &base_snap.commit_hash,
+        &cmd,
+        verified_res.ok(),
+        audit.clone(),
+        false,
+    )?;
     cfg.execution.event(
         "integration_review",
         J::from_pairs([
             ("audit", audit.label().into()),
             ("diff_id", fingerprint(&cumulative_diff).into()),
-            ("pins_passed", verified_res.is_ok().into()),
+            ("pins_passed", pins_passed.into()),
         ]),
     );
     let out_dir = resolve_under(&repo_root, &cfg.patch_out_dir);
-    let ppath = out_dir.join(format!("{run_id}-deep.patch"));
+    let ppath = out_dir.join(format!("{run_id}-deep{}", decision.suffix()));
     let pinned_patch = finalize::format_pinned_patch(&base_snap.tree_hash, &cumulative_diff);
     custody::atomic_write(&ppath, pinned_patch.as_bytes())?;
     final_out.patch_file = Some(ppath.clone());
 
-    let mut applied = false;
-    let mut solved = false;
-    if let Ok(verified) = verified_res {
-        match finalize::approve_patch(verified, audit.clone()) {
-            Ok(approved) => {
-                cfg.execution.timeout(cfg.oracle_timeout_s)?;
-                solved = true;
-                if cfg.apply_winner {
-                    worktree::apply_diff_to_repo(&repo_root, &pinned_patch)?;
-                    applied = true;
-                    bb.log_audit(
-                        &run_id,
-                        &AgentId::role(&run_id, "coordinator").canonical(),
-                        "repo_apply",
-                        Some(&ppath.display().to_string()),
-                        "applied",
-                        &format!(
-                            "deep cumulative diff applied (audit={})",
-                            approved.audit.label()
-                        ),
-                    );
-                }
-            }
-            Err((_, ref blocked_audit)) => {
-                if cfg.apply_winner {
-                    println!(
-                        "[swarm {run_id}] Refused --apply: auditor status is `{}` (fail-closed).",
-                        blocked_audit.label()
-                    );
-                }
-            }
-        }
-    }
+    let solved = matches!(decision, FinalVerdict::Approved(_));
+    let applied = apply_approved(cfg, &decision, &repo_root, &ppath, &bb, &run_id)?;
+    final_out.verdict = decision;
 
     if applied && audit.allows_lesson_capture() {
         let _ = repo_mem.record_verified(
@@ -727,6 +717,48 @@ fn deep_stages(
     })?;
 
     Ok(final_out)
+}
+
+fn apply_approved(
+    cfg: &SwarmConfig,
+    decision: &FinalVerdict,
+    root: &Path,
+    path: &Path,
+    bb: &Blackboard,
+    run_id: &str,
+) -> Result<bool, String> {
+    let FinalVerdict::Approved(approved) = decision else {
+        if cfg.apply_winner {
+            println!(
+                "[swarm {run_id}] Refused --apply: {} ({}). Inspect saved patch.",
+                decision.label(),
+                decision.reason()
+            );
+        }
+        return Ok(false);
+    };
+    cfg.execution.timeout(cfg.oracle_timeout_s)?;
+    if !cfg.apply_winner {
+        return Ok(false);
+    }
+    let patch = &approved.verified;
+    worktree::apply_diff_to_repo(
+        root,
+        &finalize::format_pinned_patch(&patch.base_tree_hash, &patch.diff),
+    )?;
+    bb.log_audit(
+        run_id,
+        &AgentId::role(run_id, "coordinator").canonical(),
+        "repo_apply",
+        Some(&path.display().to_string()),
+        "applied",
+        &format!("Applied under OS flock (audit={})", approved.audit.label()),
+    );
+    println!(
+        "[swarm {run_id}] Applied winning diff cleanly to {} (under OS flock)",
+        root.display()
+    );
+    Ok(true)
 }
 
 // Only called once the local outcome, including any requested application, is final.
@@ -1620,81 +1652,45 @@ fn execute_single_stage(
     // Stage 6: Atomic pinned patch export, fail-closed `--apply`, & Macro Lesson Reflection
     let mut patch_file: Option<PathBuf> = None;
     let mut applied = false;
-    let mut solved = false;
-
+    let jev_blocks_apply = verdict.merge_decision == MergeDecision::Reject
+        || (verdict.merge_decision == MergeDecision::Undecided
+            && (!cfg.enable_auditor || observing));
+    if let Some(vp) = &verified_patch {
+        if audit.allows_apply() && !jev_blocks_apply {
+            let replay = verification::replay(
+                cfg,
+                &repo_root,
+                &base_snap.commit_hash,
+                &vp.diff,
+                &oracle_cmd,
+            )?;
+            if baseline_tests
+                .zip(replay.test_count)
+                .is_some_and(|(b, a)| a < b)
+            {
+                return Err("clean replay lost tests".into());
+            }
+        }
+    }
+    let (decision, _) = finalize::decide(
+        cfg,
+        &repo_root,
+        &base_snap.commit_hash,
+        &oracle_cmd,
+        verified_patch,
+        audit.clone(),
+        jev_blocks_apply,
+    )?;
+    let solved = matches!(decision, FinalVerdict::Approved(_));
     if let Some(ref diff) = winning_diff {
         let out_dir = resolve_under(&repo_root, &cfg.patch_out_dir);
-        let ppath = out_dir.join(format!("{run_id}.patch"));
+        let ppath = out_dir.join(format!("{run_id}{}", decision.suffix()));
         let _patch_lease =
             leases.acquire(ppath.display().to_string(), &coord_id, LeaseMode::Write)?;
         let pinned_patch = finalize::format_pinned_patch(&base_snap.tree_hash, diff);
         custody::atomic_write(&ppath, pinned_patch.as_bytes())?;
         patch_file = Some(ppath.clone());
-
-        let jev_blocks_apply = verdict.merge_decision == MergeDecision::Reject
-            || (verdict.merge_decision == MergeDecision::Undecided
-                && (!cfg.enable_auditor || observing));
-
-        if let Some(vp) = verified_patch {
-            if audit.allows_apply() && !jev_blocks_apply {
-                let replay = verification::replay(
-                    cfg,
-                    &repo_root,
-                    &base_snap.commit_hash,
-                    diff,
-                    &oracle_cmd,
-                )?;
-                if baseline_tests
-                    .zip(replay.test_count)
-                    .is_some_and(|(b, a)| a < b)
-                {
-                    return Err("clean replay lost tests".into());
-                }
-                cfg.execution.timeout(cfg.oracle_timeout_s)?;
-            }
-            match finalize::approve_patch(vp, audit.clone()) {
-                Ok(approved) if !jev_blocks_apply => {
-                    solved = true;
-                    if cfg.apply_winner {
-                        worktree::apply_diff_to_repo(&repo_root, &pinned_patch)?;
-                        applied = true;
-                        bb.log_audit(
-                            &run_id,
-                            &coord_id.canonical(),
-                            "repo_apply",
-                            Some(&ppath.display().to_string()),
-                            "applied",
-                            &format!("Applied under OS flock (audit={})", approved.audit.label()),
-                        );
-                        println!(
-                            "[swarm {run_id}] Applied winning diff cleanly to {} (under OS flock)",
-                            repo_root.display()
-                        );
-                    }
-                }
-                Ok(_) => {
-                    if cfg.apply_winner {
-                        println!(
-                            "[swarm {run_id}] Refused --apply: Jev safety verdict was {:?}. Inspect saved patch.",
-                            verdict.merge_decision
-                        );
-                    }
-                }
-                Err((_, ref blocked)) => {
-                    if cfg.apply_winner {
-                        println!(
-                            "[swarm {run_id}] Refused --apply because Adversarial Auditor status is `{}` (fail-closed). Inspect saved patch.",
-                            blocked.label()
-                        );
-                    }
-                }
-            }
-        } else if cfg.apply_winner {
-            println!(
-                "[swarm {run_id}] Refused --apply due to mechanical pin violation(s): {:?}",
-                pin_violations
-            );
-        }
+        applied = apply_approved(cfg, &decision, &repo_root, &ppath, &bb, &run_id)?;
 
         // Macro Reflection: ONLY capture lessons from verified + audit-approved solves (F1/F16)
         let notes_summary = scratchpad.render_all(1200);
@@ -1791,6 +1787,7 @@ fn execute_single_stage(
         judge_engine: verdict.engine,
         confidence: verdict.confidence,
         merge_decision: verdict.merge_decision,
+        verdict: decision,
         audit,
         pin_violations,
         solved,

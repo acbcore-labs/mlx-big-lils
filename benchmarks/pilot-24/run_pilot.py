@@ -133,7 +133,8 @@ def archive_patch(repo, log_path, report):
         return None
     deep = any(e.get("deep") for e in report.get("events", []) if e["event"] == "settings")
     atomic = any(e["event"] == "single_fallback" for e in report.get("events", []))
-    suffix = "-deep.patch" if deep and not atomic else ".patch"
+    suffix = "-deep" if deep and not atomic else ""
+    suffix += ".abstained.patch" if report.get("verdict") == "abstained" else ".patch"
     source = repo / ".mlx-swarm" / "patches" / (run_id + suffix)
     if not source.is_file() or source.resolve() != repo.resolve() / source.relative_to(repo):
         return None
@@ -217,6 +218,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)
 
         stage, error = summarize(stdout, stderr, vis, hid, timed_out, out_of_scope, rc)
+        if report.get("verdict") == "abstained" and not diff_names and not timed_out and rc:
+            stage, error = "abstained", report["events"][-1]["reason"]
         if stage == "solved" and not diff_names:
             stage, error = "no_edit", "no applied diff"
         if report and report.get("applied") != bool(diff_names) and stage == "solved":
@@ -228,6 +231,7 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         return {
             **policy_metrics(events),
             **context_metrics(report),
+            "verdict": report.get("verdict"),
             "patch_sha256": patch_sha,
             "located_all": set(meta["target_files"]).issubset(selected) if discover and report else None,
             "attempts": len(attempts) if report else None,
@@ -295,7 +299,7 @@ def write_measurements(rows: list[dict], path: pathlib.Path, binary_sha256: str)
     """Export only task metrics, excluding diagnostics, paths and source text."""
     fields = [
         "experiment", "binary_sha256", "server_profile", "arm", "task_id",
-        "visible_pass", "hidden_pass", "verified_solve", "false_accept", "unpinned_apply",
+        "visible_pass", "hidden_pass", "verified_solve", "false_accept", "unpinned_apply", "verdict",
         "audit_policy", "winner_audit", "caller_inconclusive", "repaired",
         "prompt_tokens", "cached_tokens", "completion_complete", "inference_calls",
         "reduced_sections", "context_rejections", "context_overflows", "inference_failures",
@@ -408,6 +412,8 @@ def write_scorecard(rows: list[dict], out_md: pathlib.Path, server_meta: dict, s
         if values("swap_delta_gb"):
             details.append(f"{statistics.median(values('swap_delta_gb')):.3f} GiB median swap change")
         details.append(f"{sum(bool(r.get('timed_out')) for r in ar)} timeouts")
+        if any(r.get("verdict") for r in ar):
+            details.append(f"{sum(r.get('verdict') == 'abstained' for r in ar)} abstentions")
         if first:
             details.append(f"{sum(first)}/{len(first)} reported first-attempt solves")
         if locations:

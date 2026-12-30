@@ -150,3 +150,37 @@ class Comparison(unittest.TestCase):
             checks = audit.replay_patch(suite, tasks, tasks[0], patch, row)
             self.assertEqual(checks["extra_files"], 1)
             self.assertFalse(checks["extra_newlines_only"])
+
+
+class GateReplay(unittest.TestCase):
+    def test_threshold_sweep_uses_approved_denominator_and_counts_abstentions(self):
+        from gate_replay import summarize
+
+        def row(verified, killed, survived):
+            passed = killed >= survived
+            return ("pilot", "single", "x", verified, "approved" if passed else "abstained",
+                    "passed" if passed else "weak_oracle", "true", killed + survived, killed, survived)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = [row(True, 3, 1), row(False, 1, 3)]
+            self.assertEqual(summarize(rows), list(range(26, 76)))
+            self.assertEqual(summarize([*rows, row(False, 4, 0)]), [])
+            self.assertEqual(summarize([*rows, row(True, 0, 4)]), [])
+
+    def test_logged_pilot_diff_must_match_recorded_files(self):
+        from gate_replay import pilot_diff
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "result.log"
+            diff = "diff --git a/lib.rs b/lib.rs\nindex 1234567..abcdef0 100644\n"
+            log.write_text("=== WINNING DIFF ===\n" + diff)
+            self.assertEqual(pilot_diff(log, {"lib.rs"})[0], diff)
+            with self.assertRaises(ValueError):
+                pilot_diff(log, {"other.rs"})
+
+    def test_saved_development_scores_do_not_qualify(self):
+        from gate_replay import score_file
+        for name, counts in [("gate-initial.csv", "5/29, verified lost 21/45"),
+                             ("gate-expanded.csv", "6/40, verified lost 11/45")]:
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(score_file(prepare.HERE / name), [])
+            self.assertIn(counts, log.getvalue())

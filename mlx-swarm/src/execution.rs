@@ -238,6 +238,13 @@ impl Execution {
                 "peak_host_used_mb",
                 u.peak_mb.map(J::from).unwrap_or(J::Null),
             ),
+            (
+                "verdict",
+                result
+                    .as_ref()
+                    .map_or("rejected", |o| o.verdict.label())
+                    .into(),
+            ),
             ("solved", result.as_ref().is_ok_and(|o| o.solved).into()),
             ("applied", result.as_ref().is_ok_and(|o| o.applied).into()),
             ("events", J::array(u.events.clone())),

@@ -6,7 +6,7 @@
 use crate::cartographer::Language;
 use crate::finalize::OracleKind;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -153,6 +153,14 @@ pub fn run_oracle(
     cmd_str: &str,
     timeout_s: u64,
 ) -> Result<OracleResult, String> {
+    run_bounded(worktree_dir, cmd_str, Duration::from_secs(timeout_s.max(1)))
+}
+
+pub(crate) fn run_bounded(
+    worktree_dir: &Path,
+    cmd_str: &str,
+    timeout: Duration,
+) -> Result<OracleResult, String> {
     let oracle_kind = classify_oracle_kind(cmd_str);
     if oracle_kind == OracleKind::Unchecked {
         return Err(format!(
@@ -193,7 +201,6 @@ pub fn run_oracle(
             .unwrap_or_default()
     });
 
-    let timeout = Duration::from_secs(timeout_s.max(1));
     let mut exit_status = None;
     let timed_out = loop {
         match child.try_wait() {
@@ -251,13 +258,20 @@ pub fn run_oracle(
         combined.push_str(&stderr);
     }
     if timed_out {
-        combined.push_str(&format!("\n[ORACLE TIMEOUT after {timeout_s}s]\n"));
+        combined.push_str(&format!(
+            "\n[ORACLE TIMEOUT after {}s]\n",
+            timeout.as_secs_f64()
+        ));
     }
 
     let exit_code = if timed_out {
         124
     } else {
-        exit_status.and_then(|s| s.code()).unwrap_or(-1)
+        // Match the shell's exit convention even when sh execs the final
+        // command directly. Only SIGABRT can indicate a C assertion failure.
+        exit_status
+            .and_then(|s| s.code().or_else(|| s.signal().map(|sig| 128 + sig)))
+            .unwrap_or(-1)
     };
     let passed = !timed_out && exit_status.is_some_and(|s| s.success());
     let (error_count, warning_count, summary) = analyze_diagnostics(&combined, passed);

@@ -2235,3 +2235,120 @@ fn test_discovery_excludes_hidden_files_and_bounds_excerpts() {
     assert!(graph.visible_tests(&root, &targets, 50).chars().count() <= 50);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn mutation_gate_controls_apply_without_additional_model_calls() {
+    use mlx_swarm::execution::Strategy;
+    for (source, oracle, expected, reason) in [
+        (
+            "def value():\n    return 1 + 2",
+            "import a\nassert a.value() == 3",
+            "approved",
+            "passed",
+        ),
+        (
+            "def value():\n    return 1 + 2",
+            "import a\nassert callable(a.value)",
+            "abstained",
+            "weak_oracle",
+        ),
+        (
+            "def value():\n    pass",
+            "import a\nassert callable(a.value)",
+            "abstained",
+            "insufficient_mutants",
+        ),
+        ("def broken(:", "assert True", "rejected", "static_failed"),
+    ] {
+        let (url, stop, server) =
+            start_mock_http(move |_| reply(&format!("```python\n{source}\n```"), "stop")).unwrap();
+        let mut cfg = python_run_config("mutation", url);
+        cfg.strategy = Strategy::Single;
+        cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+        cfg.mutation_floor_pct = Some(50);
+        let original = fs::read(cfg.repo_root.join("a.py")).unwrap();
+        fs::write(cfg.repo_root.join("test_visible.py"), oracle).unwrap();
+        let out = swarm::execute_swarm(&cfg, "fix a.py", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(out.verdict.label(), expected);
+        assert_eq!(out.verdict.reason(), reason);
+        assert_eq!(out.applied, expected == "approved");
+        assert_eq!(out.solved, out.applied);
+        let events = run_events(&cfg);
+        let count = |kind| {
+            events
+                .iter()
+                .filter(|e| e.get("event").unwrap().as_str() == Some(kind))
+                .count()
+        };
+        assert_eq!(count("inference"), 1);
+        assert_eq!(count("mutation"), 1);
+        assert_eq!(
+            events.last().unwrap().get("verdict").unwrap().as_str(),
+            Some(expected)
+        );
+        let path = out.patch_file.unwrap();
+        assert_eq!(
+            path.to_string_lossy().ends_with(".abstained.patch"),
+            expected == "abstained"
+        );
+        assert_eq!(
+            finalize::parse_pinned_base_tree(&fs::read_to_string(path).unwrap()),
+            Some(out.base_tree_hash)
+        );
+        if !out.applied {
+            assert_eq!(fs::read(cfg.repo_root.join("a.py")).unwrap(), original);
+            assert!(!cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists());
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn mutation_gate_scores_the_final_cumulative_patch_once() {
+    let (url, stop, server) = try_start_mock_mlx_server(Default::default()).unwrap();
+    let mut cfg = python_run_config("deep-mutation", url);
+    cfg.deep_decompose = true;
+    cfg.mutation_floor_pct = Some(100);
+    let out = swarm::execute_swarm(&cfg, "steps", &["a.py".into(), "b.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(out.verdict.label(), "abstained");
+    assert!(!out.solved && !out.applied);
+    for name in ["a.py", "b.py"] {
+        assert!(fs::read_to_string(cfg.repo_root.join(name))
+            .unwrap()
+            .contains("return 0"));
+    }
+    let events = run_events(&cfg);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.get("event").unwrap().as_str() == Some("mutation"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events[events.len() - 2].get("event").unwrap().as_str(),
+        Some("integration_review")
+    );
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn mutation_floor_requires_an_explicit_valid_percentage() {
+    assert!(SwarmConfig::default().mutation_floor_pct.is_none());
+    let dir = make_temp_git_repo("mutation-config");
+    let path = dir.join("config.json");
+    for value in ["0", "101", "-1", "2.5", "null", "false", "50"] {
+        fs::write(&path, format!("{{\"mutation_floor_pct\":{value}}}")).unwrap();
+        let res = SwarmConfig::load(Some(&path));
+        if value == "50" {
+            assert_eq!(res.unwrap().mutation_floor_pct, Some(50));
+        } else {
+            assert!(res.is_err());
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

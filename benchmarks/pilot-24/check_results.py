@@ -115,10 +115,74 @@ def check_context(row, report, flags, settings):
             require(not pending and len(done) > 1 and replayed, "missing milestone or integration evidence")
 
 
+def check_mutation(report, settings, flags):
+    floor = settings.get("mutation_floor_pct")
+    if "--mutation-floor-pct" in flags:
+        require(floor == int(flags[flags.index("--mutation-floor-pct") + 1]), "wrong mutation floor")
+    events = report["events"]
+    checks = [e for e in events if e["event"] == "mutation"]
+    verdict = report.get("verdict")
+    if verdict is not None:
+        require(verdict in ("approved", "abstained", "rejected")
+                and report["solved"] is (verdict == "approved")
+                and (not report["applied"] or report["solved"]), "inconsistent final verdict")
+        if "error" not in report:
+            final = events[-1]
+            require(final["event"] == "decision" and final["verdict"] == verdict and
+                    final["approved"] == report["solved"] and final["applied"] == report["applied"],
+                    "wrong final decision")
+        else:
+            require(verdict == "rejected", "execution error marked successful")
+    if floor is None:
+        require(not checks and verdict != "abstained", "unexpected mutation verdict")
+        return
+    require(type(floor) is int and 1 <= floor <= 100, "invalid mutation floor")
+    require(verdict is not None, "missing final verdict")
+    if not checks and verdict == "rejected":
+        return  # Earlier pins, audit or an execution error blocked the check.
+    require(len(checks) == 1, "expected exactly one mutation check")
+    check = checks[0]
+    require(check["floor_pct"] == floor and check["diff_id"], "mutation settings mismatch")
+    require(any(e["event"] == "verification" and e.get("phase") == "final_replay"
+                and e["exit"] == 0 and e.get("diff_id") == check["diff_id"]
+                for e in events[:events.index(check)]), "missing clean replay before mutation")
+    killed, survived, unknown, attempted = (check[k] for k in ("killed", "survived", "inconclusive", "attempted"))
+    valid = killed + survived
+    require(all(type(n) is int and n >= 0 for n in (killed, survived, unknown, attempted)) and
+            valid + unknown == attempted <= 8, "invalid mutation counts")
+    static = check["static_passed"]
+    require(type(static) is bool and (static or attempted == 0), "invalid static check")
+    reason = check["reason"]
+    if reason in ("passed", "weak_oracle", "insufficient_mutants"):
+        expected = ("insufficient_mutants" if valid < 3 else
+                    "weak_oracle" if 100 * killed < floor * valid else "passed")
+        require(static and reason == expected, "inconsistent mutation evidence")
+    elif reason in ("mutation_timeout", "mutation_unavailable"):
+        require(static, "mutation started before static check")
+    else:
+        require(not static and reason in ("static_failed", "static_unavailable",
+                                          "no_test_oracle", "unsupported_static_check"),
+                "unexpected static check result")
+    if "error" in report:
+        return  # E.g. deadline or base drift after verification, before application.
+    expected = {"passed": "approved", "static_failed": "rejected"}.get(reason, "abstained")
+    require(check["diff_id"] == final["diff_id"] and reason == final["reason"] and
+            verdict == expected, "mutation decision mismatch")
+
+
 def check_report(row, report, flags):
     label = f"{row['arm']}/{row['task_id']}"
     events = report["events"]
     settings = next((e for e in events if e["event"] == "settings"), {})
+    check_mutation(report, settings, flags)
+    if "verdict" in row:
+        require(row["verdict"] == report.get("verdict"), f"{label} verdict mismatch")
+    if report.get("verdict") == "abstained":
+        require(row["failure_stage"] == "abstained" and row["exit_code"] != 0 and
+                not row["timed_out"] and not row["files_changed"] and
+                row["last_error"] == events[-1]["reason"], f"{label} invalid abstention")
+        if "--config" not in flags:
+            require(row.get("patch_sha256"), f"{label} missing review patch")
     if report.get("schema") == 2:
         check_context(row, report, flags, settings)
     require(settings.get("offline"), f"{label} missing offline setting")

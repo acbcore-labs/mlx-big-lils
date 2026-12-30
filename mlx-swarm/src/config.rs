@@ -55,6 +55,7 @@ pub struct SwarmConfig {
     /// All strategies treat planner suggestions as advisory. This switch omits them.
     pub no_planner_invariants: bool,
     pub allow_test_edits: bool,
+    pub mutation_floor_pct: Option<u8>,
     pub visible_test_chars: usize,
     pub max_swap_mb: Option<u64>,
     pub caller_check: bool,
@@ -150,6 +151,7 @@ impl Default for SwarmConfig {
             enable_planner: true,
             no_planner_invariants: false,
             allow_test_edits: false,
+            mutation_floor_pct: None,
             visible_test_chars: 3600,
             max_swap_mb: None,
             audit_mode: AuditMode::Repair,
@@ -313,6 +315,13 @@ impl SwarmConfig {
             }
             if val.get("visible_test_chars").is_some() {
                 cfg.visible_test_chars = limit("visible_test_chars")? as usize;
+            }
+            if val.get("mutation_floor_pct").is_some() {
+                let n = limit("mutation_floor_pct")?;
+                if !(1..=100).contains(&n) {
+                    return Err("mutation_floor_pct must be 1..100".into());
+                }
+                cfg.mutation_floor_pct = Some(n as u8);
             }
             if val.get("max_swap_mb").is_some() {
                 cfg.max_swap_mb = Some(limit("max_swap_mb")?);

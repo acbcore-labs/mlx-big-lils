@@ -214,6 +214,84 @@ pub fn approve_patch(
     }
 }
 
+/// Only the Approved variant carries the capability to apply a patch.
+#[derive(Debug, Clone)]
+pub enum FinalVerdict {
+    Approved(ApprovedPatch),
+    Abstained(&'static str),
+    Rejected(&'static str),
+}
+
+impl FinalVerdict {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Approved(_) => "approved",
+            Self::Abstained(_) => "abstained",
+            Self::Rejected(_) => "rejected",
+        }
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Approved(_) => "passed",
+            Self::Abstained(reason) | Self::Rejected(reason) => reason,
+        }
+    }
+
+    pub fn suffix(&self) -> &'static str {
+        if matches!(self, Self::Abstained(_)) {
+            ".abstained.patch"
+        } else {
+            ".patch"
+        }
+    }
+}
+
+/// Called only after the winning patch has been replayed. No optional check
+/// can override a blocked audit, a failed pin or a routing veto.
+pub fn decide(
+    cfg: &crate::config::SwarmConfig,
+    root: &Path,
+    base: &str,
+    cmd: &str,
+    verified: Option<VerifiedPatch>,
+    audit: AuditOutcome,
+    blocked: bool,
+) -> Result<(FinalVerdict, Option<crate::mutation::Evidence>), String> {
+    let Some(patch) = verified else {
+        return Ok((FinalVerdict::Rejected("no_verified_patch"), None));
+    };
+    if blocked || !audit.allows_apply() {
+        return Ok((FinalVerdict::Rejected("review_blocked"), None));
+    }
+    let measured = if let Some(floor) = cfg.mutation_floor_pct {
+        if !(1..=100).contains(&floor) {
+            return Err("mutation floor must be 1..100".into());
+        }
+        let evidence = crate::mutation::assess(cfg, root, base, &patch, cmd)?;
+        let decision = if !evidence.static_passed && evidence.incomplete.is_none() {
+            Some(FinalVerdict::Rejected("static_failed"))
+        } else {
+            evidence.abstention(floor).map(FinalVerdict::Abstained)
+        };
+        crate::mutation::record(
+            cfg,
+            &patch,
+            &evidence,
+            floor,
+            decision.as_ref().map_or("passed", FinalVerdict::reason),
+        );
+        if let Some(v) = decision {
+            return Ok((v, Some(evidence)));
+        }
+        Some(evidence)
+    } else {
+        None
+    };
+    let approved = approve_patch(patch, audit).map_err(|_| "review blocked")?;
+    Ok((FinalVerdict::Approved(approved), measured))
+}
+
 /// Formats a patch with its pinned base tree header so `mlx-swarm apply` can verify
 /// the target working tree hasn't drifted before applying.
 pub fn format_pinned_patch(base_tree_hash: &str, diff: &str) -> String {

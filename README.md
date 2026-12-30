@@ -8,6 +8,8 @@ A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to pu
 
 [Bounded context](docs/USAGE_GUIDE.md#bounded-context-and-recovery) is on by default. [Bounded recovery](config/bounded.example.json) remains optional. See the [Phase 1 offline checks](docs/PHASE1.md) for scope protection, prompt changes and replay results. An unchanged post-veto repair is now rejected before another audit. See the [qualification record and stopping rules](docs/V06_QUALIFICATION.md) for offline evidence, manual wall-power trials and release criteria.
 
+[Phase 2 offline evaluation](docs/PHASE2.md) covers the optional mutation gate and its limits. It missed both promotion targets on the archived patches.
+
 ## Adaptive coding and evaluation
 
 [Field-12](benchmarks/field-12/README.md) tests Python implementation in excerpts from Counterfield, Sopher and mlx-big-lils without providing file paths. In the [first Qwen 9B comparison](benchmarks/field-12/MEASUREMENTS.md), single verified **2/12** and adaptive **1/12**. Eight of eleven accepted patches failed hidden checks. Neither strategy fixed the separate historical scorecard issue. Run `make field-prepare` to check the fixtures without inference.

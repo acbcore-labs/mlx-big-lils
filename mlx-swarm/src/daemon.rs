@@ -222,6 +222,8 @@ pub fn serve_daemon(cfg: SwarmConfig, socket_path: &Path) -> Result<(), String> 
                             let mut obj = JsonValue::from_pairs([
                                 ("ok", JsonValue::from(out.solved)),
                                 ("solved", JsonValue::from(out.solved)),
+                                ("verdict", JsonValue::from(out.verdict.label())),
+                                ("reason", JsonValue::from(out.verdict.reason())),
                                 ("audit", JsonValue::from(out.audit.label())),
                                 ("run_id", JsonValue::from(out.run_id)),
                                 ("judge", JsonValue::from(out.judge_engine)),

@@ -13,6 +13,7 @@ pub mod json;
 pub mod lsp;
 pub mod memory;
 pub mod mlx;
+pub mod mutation;
 pub mod oracle;
 pub mod patch;
 pub mod region;

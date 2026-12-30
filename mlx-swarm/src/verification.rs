@@ -14,11 +14,27 @@ pub fn check(
     cmd: &str,
     phase: &str,
 ) -> Result<OracleResult, String> {
+    check_diff(cfg, dir, cmd, phase, None)
+}
+
+fn check_diff(
+    cfg: &SwarmConfig,
+    dir: &Path,
+    cmd: &str,
+    phase: &str,
+    diff: Option<&str>,
+) -> Result<OracleResult, String> {
     let result = oracle::run_oracle(dir, cmd, cfg.execution.timeout(cfg.oracle_timeout_s)?)?;
     cfg.execution.event(
         "verification",
         J::from_pairs([
             ("phase", phase.into()),
+            (
+                "diff_id",
+                diff.map(crate::intelligence::fingerprint)
+                    .map(J::from)
+                    .unwrap_or(J::Null),
+            ),
             ("command_id", crate::intelligence::fingerprint(cmd).into()),
             ("exit", (result.exit_code as i64).into()),
             ("kind", format!("{:?}", result.oracle_kind).into()),
@@ -232,7 +248,7 @@ pub fn replay(
 ) -> Result<OracleResult, String> {
     let wt = WorktreeSandbox::create_at_ref(root, "replay", base)?;
     worktree::apply_diff_to_repo(wt.dir(), diff)?;
-    let result = check(cfg, wt.dir(), cmd, "final_replay")?;
+    let result = check_diff(cfg, wt.dir(), cmd, "final_replay", Some(diff))?;
     if !result.passed {
         return Err(format!("clean replay failed: {}", result.summary));
     }

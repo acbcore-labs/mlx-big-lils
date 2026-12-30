@@ -194,7 +194,9 @@ class OfflineReceipts(unittest.TestCase):
             patches.mkdir(parents=True)
             log = root / "task.log"
             report = dict(id="run-1-2-3", base_tree="abc", applied=False)
-            for deep, suffix in [(False, ".patch"), (True, "-deep.patch")]:
+            for deep, suffix in [(False, ".patch"), (True, "-deep.patch"),
+                                 (False, ".abstained.patch"), (True, "-deep.abstained.patch")]:
+                report["verdict"] = "abstained" if "abstained" in suffix else "rejected"
                 report["events"] = [dict(event="settings", deep=deep)]
                 data = f"# mlx-swarm-base-tree: abc\n{suffix}".encode()
                 (patches / (report["id"] + suffix)).write_bytes(data)
@@ -202,3 +204,34 @@ class OfflineReceipts(unittest.TestCase):
                 self.assertEqual(log.with_suffix(".patch").read_bytes(), data)
                 with self.assertRaises(ValueError):
                     archive_patch(root, log, dict(report, base_tree="wrong"))
+
+    def test_mutation_gate_needs_the_same_diff_and_sufficient_assertions(self):
+        from check_results import check_mutation
+        check = dict(event="mutation", floor_pct=50, diff_id="abc", static_passed=True,
+                     attempted=5, killed=2, survived=2, inconclusive=1, reason="passed")
+        final = dict(event="decision", verdict="approved", approved=True, applied=True,
+                     diff_id="abc", reason="passed")
+        events = [dict(event="verification", phase="final_replay", exit=0, diff_id="abc"), check, final]
+        report = dict(solved=True, applied=True, verdict="approved", events=events)
+        flags = ["--mutation-floor-pct", "50"]
+        settings = dict(mutation_floor_pct=50)
+        check_mutation(report, settings, flags)
+        for change in [dict(killed=1, survived=3), dict(inconclusive=2), dict(static_passed=False),
+                       dict(diff_id="stale"), dict(killed=2, survived=0, inconclusive=3)]:
+            with self.assertRaises(ValueError):
+                check_mutation(dict(report, events=[events[0], dict(check, **change), final]), settings, flags)
+        with self.assertRaises(ValueError):
+            check_mutation(report, {}, flags)
+        final.update(verdict="abstained", approved=False, applied=False, reason="weak_oracle")
+        check.update(reason="weak_oracle", killed=1, survived=3)
+        report.update(verdict="abstained", solved=False, applied=False)
+        check_mutation(report, settings, flags)
+        with self.assertRaises(ValueError):
+            check_mutation(dict(report, applied=True), settings, flags)
+
+        for forged in (dict(events=[dict(events[0], diff_id="stale"), check, final]),
+                       dict(events=[events[0], dict(check, killed=3, survived=1), final]),
+                       dict(events=[events[0], dict(check, static_passed="false"), final]),
+                       dict(events=[events[0], check, dict(final, reason="passed")])):
+            with self.assertRaises(ValueError):
+                check_mutation(dict(report, **forged), settings, flags)
