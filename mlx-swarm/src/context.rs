@@ -43,6 +43,8 @@ impl Profile {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Policies {
+    pub evidence: &'static str,
+    pub planning: &'static str,
     pub bounded: bool,
     pub recovery: bool,
     pub clean_retry: bool,
@@ -55,6 +57,8 @@ pub struct Policies {
 impl Default for Policies {
     fn default() -> Self {
         Self {
+            evidence: "default",
+            planning: "auto",
             bounded: true,
             recovery: false,
             clean_retry: false,
@@ -67,7 +71,9 @@ impl Default for Policies {
     }
 }
 impl Policies {
-    pub const KEYS: [&'static str; 7] = [
+    pub const KEYS: [&'static str; 9] = [
+        "evidence_policy",
+        "planning_policy",
         "context_policy",
         "recovery_policy",
         "handoff_policy",
@@ -94,6 +100,18 @@ impl Policies {
                 .ok_or_else(|| format!("{key} must be an integer above 512"))
         };
         match key {
+            "evidence_policy" => {
+                self.evidence = ["default", "map", "diagnostic", "repository"]
+                    .into_iter()
+                    .find(|v| *v == value)
+                    .ok_or("invalid evidence policy")?
+            }
+            "planning_policy" => {
+                self.planning = ["auto", "direct", "existing", "grounded"]
+                    .into_iter()
+                    .find(|v| *v == value)
+                    .ok_or("invalid planning policy")?
+            }
             "context_policy" => self.bounded = toggle("bounded")?,
             "recovery_policy" => {
                 self.recovery = value == "clean" || toggle("bounded")?;
@@ -110,6 +128,8 @@ impl Policies {
     }
     pub fn report(self) -> J {
         J::from_pairs([
+            ("evidence_policy", self.evidence.into()),
+            ("planning_policy", self.planning.into()),
             (
                 "context_policy",
                 if self.bounded { "bounded" } else { "legacy" }.into(),
@@ -474,6 +494,41 @@ mod tests {
         assert!(req.fits() && req.system.starts_with("unalteredcheck\n"));
         assert!(req.system.ends_with(&"字".repeat(100)));
         assert!(!req.system.contains("map"));
+    }
+
+    #[test]
+    fn evidence_and_planning_policies_are_validated_and_reported() {
+        let mut p = Policies::default();
+        assert_eq!(p.evidence, "default");
+        assert_eq!(p.planning, "auto");
+        assert!(Policies::KEYS.contains(&"evidence_policy"));
+        assert!(Policies::KEYS.contains(&"planning_policy"));
+        assert_eq!(
+            p.report().get("evidence_policy").and_then(J::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            p.report().get("planning_policy").and_then(J::as_str),
+            Some("auto")
+        );
+        for value in ["default", "map", "diagnostic", "repository"] {
+            p.set("evidence_policy", value).unwrap();
+            assert_eq!(p.evidence, value);
+            assert_eq!(
+                p.report().get("evidence_policy").and_then(J::as_str),
+                Some(value)
+            );
+        }
+        assert!(p.set("evidence_policy", "full").is_err());
+        for value in ["auto", "direct", "existing", "grounded"] {
+            p.set("planning_policy", value).unwrap();
+            assert_eq!(p.planning, value);
+            assert_eq!(
+                p.report().get("planning_policy").and_then(J::as_str),
+                Some(value)
+            );
+        }
+        assert!(p.set("planning_policy", "planner").is_err());
     }
 
     #[test]

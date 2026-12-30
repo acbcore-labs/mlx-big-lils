@@ -2532,3 +2532,232 @@ fn independent_examples_never_see_source_or_feed_a_repair() {
         fs::remove_dir_all(cfg.repo_root).unwrap();
     }
 }
+
+fn evidence_config(name: &str, url: String) -> SwarmConfig {
+    let mut cfg = python_run_config(name, url);
+    cfg.strategy = mlx_swarm::execution::Strategy::Single;
+    cfg.workers = 1;
+    cfg.max_repairs = 1;
+    cfg.enable_planner = false;
+    cfg.enable_auditor = false;
+    cfg.apply_winner = false;
+    cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+    fs::write(
+        cfg.repo_root.join("test_visible.py"),
+        "def check_value():\n    from a import value\n    assert value() == 1\ncheck_value()\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.repo_root.join("a.py"),
+        "import helper\n\ndef value():\n    raise NotImplementedError('stub')\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.repo_root.join("helper.py"),
+        "def helper():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.repo_root.join("caller.py"),
+        "from a import value\nprint(value())\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.repo_root.join("test_hidden.py"),
+        "assert 'never_send_me' == 'hidden'\n",
+    )
+    .unwrap();
+    cfg
+}
+
+#[test]
+fn evidence_policies_gate_baseline_tests_and_repository_context() {
+    for (policy, baseline, tests, evidence) in [
+        ("map", false, false, false),
+        ("diagnostic", true, false, false),
+        ("repository", true, true, true),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, stop, server) = start_mock_http(move |body| {
+            tx.send(body.to_string()).unwrap();
+            reply("```python\ndef value():\n    return 1\n```", "stop")
+        })
+        .unwrap();
+        let mut cfg = evidence_config(&format!("evidence-{policy}"), url);
+        cfg.policies.evidence = policy;
+        cfg.policies.planning = "auto";
+        let result =
+            swarm::execute_swarm(&cfg, "Implement value using helper.", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(result.plan.target_files, ["a.py"]);
+        let body = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err(), "{policy}");
+        let request = json::parse(&body).unwrap();
+        let sys = message(&request, 0);
+        assert_eq!(
+            sys.contains("Baseline failure (read-only output)"),
+            baseline,
+            "{policy}: {sys}"
+        );
+        assert_eq!(
+            sys.contains("Visible tests (read-only evidence)"),
+            tests,
+            "{policy}: {sys}"
+        );
+        assert_eq!(
+            sys.contains("Definition [helper.py:1]") && sys.contains("Caller [caller.py:2]"),
+            evidence,
+            "{policy}: {sys}"
+        );
+        assert!(!sys.contains("Plan [assignment]"), "{policy}: {sys}");
+        assert!(!sys.contains("never_send_me"), "{policy}: {sys}");
+        assert_eq!(
+            sys.contains("// test_visible.py"),
+            policy == "repository",
+            "{policy}: {sys}"
+        );
+        if policy == "repository" {
+            assert!(sys.contains("NotImplementedError: stub"), "{sys}");
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn planning_policies_control_planner_calls_and_grounded_requirements() {
+    for (policy, planner_called, advisory, grounded) in [
+        ("direct", false, false, false),
+        ("existing", true, true, false),
+        ("grounded", false, false, true),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, stop, server) = start_mock_http(move |body| {
+            let request = json::parse(body).unwrap();
+            if message(&request, 0).contains("principal systems architect") {
+                tx.send(("planner", body.to_string())).unwrap();
+                reply(
+                    r#"{"target_files":["a.py"],"invariants":["keep the helper import"],"test_strategy":"run","complexity":"low"}"#,
+                    "stop",
+                )
+            } else {
+                tx.send(("worker", body.to_string())).unwrap();
+                reply("```python\ndef value():\n    return 1\n```", "stop")
+            }
+        })
+        .unwrap();
+        let mut cfg = evidence_config(&format!("planning-{policy}"), url);
+        cfg.enable_planner = true;
+        cfg.policies.evidence = "repository";
+        cfg.policies.planning = policy;
+        let task = "Implement value using helper. Never mutate state.";
+        let result = swarm::execute_swarm(&cfg, task, &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(result.plan.target_files, ["a.py"]);
+        let calls: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            calls.iter().any(|(kind, _)| *kind == "planner"),
+            planner_called,
+            "{policy}"
+        );
+        let worker = calls
+            .iter()
+            .find(|(kind, _)| *kind == "worker")
+            .expect("worker request");
+        let request = json::parse(&worker.1).unwrap();
+        let sys = message(&request, 0);
+        assert_eq!(sys.contains("Advisory notes"), advisory, "{policy}: {sys}");
+        assert_eq!(
+            sys.contains("Plan [assignment]"),
+            grounded,
+            "{policy}: {sys}"
+        );
+        if grounded {
+            assert!(
+                sys.contains("assignment@0 [inputs_outputs]: Implement value using helper."),
+                "{sys}"
+            );
+            assert!(sys.contains("Never mutate state."), "{sys}");
+        }
+        assert!(sys.contains("Definition [helper.py:1]"), "{policy}: {sys}");
+        let events = run_events(&cfg);
+        let bypass = events
+            .iter()
+            .find(|e| e.get("event").and_then(JsonValue::as_str) == Some("planner_bypass"));
+        if matches!(policy, "direct" | "grounded") {
+            let event = bypass.expect("missing planner bypass");
+            assert_eq!(
+                event.get("reason").and_then(JsonValue::as_str),
+                Some(policy)
+            );
+        } else {
+            assert!(bypass.is_none(), "existing planner was bypassed");
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn cli_parses_evidence_and_planning_policies() {
+    let cfg = evidence_config("cli-policy", "127.0.0.1:1".into());
+    let out = Command::new(env!("CARGO_BIN_EXE_mlx-swarm"))
+        .args(["run", "--repo"])
+        .arg(&cfg.repo_root)
+        .args([
+            "--task",
+            "fix value",
+            "--file",
+            "a.py",
+            "--offline",
+            "--max-swap-mb",
+            "0",
+            "--evidence-policy",
+            "repository",
+            "--planning-policy",
+            "grounded",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let events = run_events(&cfg);
+    let settings = events
+        .iter()
+        .find(|e| e.get("event").and_then(JsonValue::as_str) == Some("settings"))
+        .expect("settings event");
+    let policies = settings.get("policies").unwrap();
+    assert_eq!(
+        policies.get("evidence_policy").and_then(JsonValue::as_str),
+        Some("repository")
+    );
+    assert_eq!(
+        policies.get("planning_policy").and_then(JsonValue::as_str),
+        Some("grounded")
+    );
+    for (flag, bad, message) in [
+        ("--evidence-policy", "full", "invalid evidence policy"),
+        ("--planning-policy", "planner", "invalid planning policy"),
+    ] {
+        let invalid = Command::new(env!("CARGO_BIN_EXE_mlx-swarm"))
+            .args(["run", "--repo"])
+            .arg(&cfg.repo_root)
+            .args(["--task", "fix value", "--offline", flag, bad])
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&invalid.stderr)
+        );
+    }
+    let help = Command::new(env!("CARGO_BIN_EXE_mlx-swarm"))
+        .args(["--help"])
+        .output()
+        .unwrap();
+    let usage = String::from_utf8_lossy(&help.stderr);
+    assert!(usage.contains("--evidence-policy <default|map|diagnostic|repository>\n"));
+    assert!(usage.contains("--planning-policy <auto|direct|existing|grounded>\n"));
+    assert!(usage.contains("--context-policy <legacy|bounded>\n"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}

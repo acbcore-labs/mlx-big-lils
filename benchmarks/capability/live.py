@@ -15,7 +15,7 @@ from inputs import (BASE, CONFIG, PORT, PYTHON, ROOT, STORE, SUITE, V2_SHA256, e
                     require, safe, sample, save, sha, sources)
 from metrics import stop_reason
 from restrict import stage
-from trials import freeze, options, perform, read, report, restore
+from trials import freeze, options, perform, planned, read, report, restore
 
 
 def build(folder, binary):
@@ -49,6 +49,7 @@ def no_server():
                     for line in running.splitlines() if "python" in line.lower() or "mlx_lm" in line.split()[0]),
             "another model server is already active")
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", PORT))
 
 
@@ -84,17 +85,15 @@ def server(folder, model, index, ready):
                     proc.wait()
 
 
-def run(name=None, folder=None, *, wall_power=False, battery_four=False):
-    require(wall_power != battery_four, "confirm wall power explicitly")
-    require(not battery_four or (name == "baseline" and folder is None),
-            "battery exception limited to a new four-trial baseline")
+def run(name=None, folder=None, *, wall_power=False):
+    require(wall_power, "confirm wall power explicitly")
     receipt = read(STORE/"offline.json")
     require(receipt["outcome"] == "PASS" and receipt["sources"] == sha(encode(sources())),
             "run make capability-offline for these sources first")
     first = sample()
 
     def ready(s):
-        return s["ac"] == first["ac"] and safe(dict(s, ac=s["ac"] or battery_four))
+        return s["ac"] == first["ac"] and safe(s)
 
     require(ready(first), f"power, swap or pressure stop {first}")
     with (STORE/"lock").open("a") as lock:
@@ -103,10 +102,10 @@ def run(name=None, folder=None, *, wall_power=False, battery_four=False):
         folder = folder.resolve() if folder else create(name)
         require(folder.parent == STORE, "use a campaign run directory")
         spec, state, rows = restore(folder)
-        if stop_reason(rows) or len(rows) == len(spec["order"]):
+        if stop_reason(rows) or len(rows) == len(planned(spec, rows)):
             return report(folder)
         start = time.monotonic()
-        session = dict(start=time.time(), before=first, offset=len(rows), battery_exception=battery_four)
+        session = dict(start=time.time(), before=first, offset=len(rows))
         state["sessions"].append(session)
         save(folder/"checkpoint.json", state)
         stopping = []
@@ -117,7 +116,7 @@ def run(name=None, folder=None, *, wall_power=False, battery_four=False):
         handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
             with server(folder, spec["model"], len(state["sessions"]), ready) as proc:
-                while len(rows) < len(spec["order"]):
+                while len(rows) < len(planned(spec, rows)):
                     if stopping or time.monotonic()-start + 100 > CONFIG["session_seconds"]:
                         session["stop"] = "manual or session limit"
                         break
@@ -130,9 +129,13 @@ def run(name=None, folder=None, *, wall_power=False, battery_four=False):
                     rows.append(row)
                     print(row["task_id"], row["arm"], row["failure_stage"], row["elapsed_s"],
                           row["samples"][-1], flush=True)
-                    if stop_reason(rows) or not ready(row["samples"][-1]) or (battery_four and len(rows) >= 4):
+                    if stop_reason(rows) or not ready(row["samples"][-1]):
                         session["stop"] = stop_reason(rows) or "resource or trial limit"
                         break
+        except (ValueError, OSError, KeyError, TypeError, StopIteration, IndexError) as e:
+            session["stop"] = str(e)
+            if not state["active"]:
+                raise
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)

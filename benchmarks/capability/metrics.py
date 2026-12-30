@@ -106,5 +106,55 @@ def score(name, rows, expected):
                       a["wrong_rate"] <= .10 and not a["regressions"])
             outcome = "PASS" if passed else "FAIL"
             reason = "Field development minimums only"
-    return dict(outcome=outcome, reason=reason or "incomplete comparison", completed=len(rows),
+    pairs = comparisons(name, rows)
+    if not reason and len(rows) == expected and pairs:
+        advance = [p["intervention"] for p in pairs if p["advance"]]
+        outcome = "PASS" if advance else "INCONCLUSIVE"
+        reason = "Prioritize " + ", ".join(advance) if advance else "No reproducible gain. Reassess task, model and suite."
+        if name == "ladder":
+            first = {r["arm"]: r for r in rows if r["repeat"] == 0}
+            solves = Counter(r["arm"] for r in rows if r["repeat"] == 0 and r["verified_solve"])
+            if "E" in first and solves["E"] <= 3:
+                outcome, reason = "FAIL", "Stop 9B feature tuning and compare the cached alternative."
+            elif solves["E"] >= 8 and solves["A"] < 6:
+                reason += " Transfer useful assistance into autonomous mechanisms."
+    return dict(outcome=outcome, reason=reason or "incomplete comparison", comparisons=pairs, completed=len(rows),
                 expected=expected, arms=arms, promotion=False)
+
+
+PAIRS = {"ladder": [("A","B"), ("B","C"), ("C","D"), ("D","E")],
+         "editing": [("control","function")], "context": [("control","repository")],
+         "planning": [("direct","existing"), ("direct","grounded")]}
+RESPONSES = {"B": "localization and diagnostics", "C": "context selection",
+             "D": "requirements and behavioral checks", "E": "function editing",
+             "repository": "context selection", "function": "function editing",
+             "existing": "existing planner", "grounded": "evidence-grounded planning"}
+
+
+def comparisons(name, rows):
+    results = []
+    for left, right in PAIRS.get(name, []):
+        rounds = []
+        for rep in range(3):
+            groups = [[r for r in rows if r["repeat"] == rep and r["arm"] == arm]
+                      for arm in (left, right)]
+            ids = [{r["task_id"] for r in g} for g in groups]
+            if ids[0] != ids[1] or len(ids[0]) != 12:
+                break
+            if any(len(g) != 12 for g in groups):
+                raise ValueError("duplicate trials")
+            a, b = map(summarize, groups)
+            gain = b["solves"]-a["solves"]
+            efficient = gain >= 0 and a["solves"] > 0 and (
+                b["elapsed_s"] <= .8*a["elapsed_s"] or b["tokens_per_solve"] <= .8*a["tokens_per_solve"])
+            material = gain >= 2 or efficient
+            safe = (b["wrong"] <= a["wrong"] and not b["safety_violations"] and not b["regressions"]
+                    and b["solves_per_hour"] >= .95*a["solves_per_hour"])
+            rounds.append(dict(gain=gain, efficient=efficient, material=material, safe=safe,
+                               baseline=a, candidate=b))
+        if rounds:
+            passed = (len(rounds) == 3 and all(r["safe"] for r in rounds)
+                      and sum(r["material"] for r in rounds) >= 2)
+            results.append(dict(arms=[left,right], rounds=rounds, material=rounds[0]["material"],
+                                advance=passed, intervention=RESPONSES.get(right, right)))
+    return results

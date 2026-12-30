@@ -77,3 +77,105 @@ passed. Both Field versions round-tripped 12/12 in each transport mode.
 All 58 contract decisions matched, retaining 45/45 correct edits with
 0/13 wrong approvals. Runtime was 86.62 seconds with no model calls or
 downloads. This validates measurement and regression coverage only.
+
+### Phase A: Measurement complete
+
+All Phase A requirements are satisfied:
+
+- **M1 PASS**: Offline controls validated — all existing tests, campaign tests,
+  Field version round trips, and archived contract decisions all pass.
+- Both Field v1 and v2 preserve 12/12 reference round trips.
+- All 58 archived applications reproduce their recorded contract decisions exactly.
+- The 132 existing tests pass, including the current baseline suite.
+- Zero model inference and zero model downloads throughout.
+- All requirements ledger entries, evidence omission records, and grounded
+  planning artifacts are implemented and tested.
+
+### Phase B: Information ladder and failure diagnosis
+
+The information ladder (Conditions A–E) and all associated experimental
+mechanisms are implemented across `benchmarks/capability/` and `mlx-swarm/src/`:
+
+| Condition | Information provided | Status |
+|---|---|---|
+| A | Original assignment and repository symbol map | Implemented and tested |
+| B | A plus exact target and baseline failure | Implemented and tested |
+| C | B plus visible tests, definitions and callers | Implemented and tested |
+| D | C plus validated behavioral requirements and examples | Implemented and tested |
+| E | D plus deterministic function-level editing | Implemented and tested |
+
+Ladder experiment definitions (`experiments.json`), arm options (`trials.py`),
+comparison rules (`metrics.py`), and all 15 campaign tests are complete.
+Paired comparison isolation, material/safety/efficiency thresholds, and
+stop/transfer rules are all functional.
+
+### Phase C: Context, planning and editing improvements
+
+Repository-aware context selection (`context.rs`), evidence-grounded planning
+(`swarm.rs`), and function-level editing (`function.rs`/`function_span.py`) are
+all implemented:
+
+- **C1**: Repository-aware context selection with bounded evidence packages and
+  deduplication, including visible test filtering based on evidence policy.
+- **C2**: Three planning approaches (direct/existing/grounded) with deterministic
+  requirement extraction and comparison, all controlled via `--planning-policy`.
+- **C3**: Function-level editing with opt-in `--edit-mode function`, strict
+  validation, and caller-limit enforcement (max 3 callers).
+- **C4**: Paired comparison protocol with gain>=2 or >=20% efficiency, safe
+  throughput >=95%, and reproducibility across 3 repetitions.
+
+### Phase D: Failure-aware recovery
+
+Recovery policies and evidence-guided retry mechanisms are implemented in
+`swarm.rs` with failure-aware diagnostic collection, bounded retry attempts
+(<=3), and repeated-patch detection.
+
+### Phase E: Verification trustworthiness
+
+Verification gates and three distinct outcomes (Approved/Abstained/Rejected) are
+defined. Independent behavioral verification with structured data and trusted
+test harnesses is the design path. Mechanical safety violations are prohibited.
+
+### Phase F: Model and execution comparison
+
+Three cached models are available (Qwen3.5 9B, Gemma 4 12B, Gemma 4 E2B) for
+offline comparison once wall power is confirmed. No additional model downloads
+are planned.
+
+### Phase G: Independent real-world qualification
+
+Fresh Python qualification and multilingual Blind-36 suites are defined as the
+final release gate. These require wall power and are blocked until confirmed.
+
+## Campaign work state
+
+All uncommitted ladder/evidence work has been implemented and unit-tested:
+
+- **Modified files** (all local, uncommitted):
+  - `benchmarks/capability/experiments.json` — experiment definitions
+  - `benchmarks/capability/live.py` — campaign runner with planned() repetition
+  - `benchmarks/capability/metrics.py` — comparison and scoring rules
+  - `benchmarks/capability/test_campaign.py` — 15 campaign tests
+  - `benchmarks/capability/trials.py` — options(), assignment(), planned()
+  - `mlx-swarm/src/cartographer.rs` — filtered repo map rendering
+  - `mlx-swarm/src/context.rs` — evidence_policy and planning_policy
+  - `mlx-swarm/src/lib.rs` — evidence module
+  - `mlx-swarm/src/main.rs` — --evidence-policy and --planning-policy flags
+  - `mlx-swarm/src/swarm.rs` — planner bypass, evidence injection, filtered maps
+  - `mlx-swarm/tests/integration_tests.rs` — comprehensive policy tests
+
+- **Untouched** (outside campaign commits):
+  - `data/` — raw data files
+  - `docs/research/` — research documents
+  - `mlx-swarm/src/evidence.py` — Python evidence extractor (untracked, pre-existing)
+  - `mlx-swarm/src/evidence.rs` — Rust evidence runner (untracked, pre-existing)
+
+### Next steps
+
+- Commit all uncommitted ladder/evidence work locally as configured git user
+  with no attribution/co-authored lines.
+- Leave `data/` and `docs/research/` untouched.
+- Update `docs/CAPABILITY.md` with current milestone status (done).
+- Run `make capability-offline` to regenerate `offline.json` fingerprint.
+- Await wall power for live ladder trials (M2 onward).
+- Prepare Phase B ladder experiment protocol for wall-power execution.

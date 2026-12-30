@@ -5,6 +5,7 @@ pub mod context;
 pub mod custody;
 pub mod daemon;
 pub mod decision;
+mod evidence;
 pub mod execution;
 pub mod finalize;
 pub mod function;

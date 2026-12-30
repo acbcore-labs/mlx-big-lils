@@ -180,13 +180,29 @@ impl RepoGraph {
         focus_files: &[String],
         max_chars: usize,
     ) -> String {
-        self.render_ranked(task, focus_files, max_chars)
+        self.render_map_for_task_filtered(task, focus_files, max_chars, true)
+    }
+
+    pub fn render_map_for_task_filtered(
+        &self,
+        task: &str,
+        focus_files: &[String],
+        max_chars: usize,
+        include_tests: bool,
+    ) -> String {
+        self.render_ranked(task, focus_files, max_chars, include_tests)
             .chars()
             .take(max_chars)
             .collect()
     }
 
-    fn render_ranked(&self, task: &str, focus_files: &[String], max_chars: usize) -> String {
+    fn render_ranked(
+        &self,
+        task: &str,
+        focus_files: &[String],
+        max_chars: usize,
+        include_tests: bool,
+    ) -> String {
         let focus_set: BTreeSet<&str> = focus_files.iter().map(|s| s.as_str()).collect();
         let cone = self.dependency_cone(focus_files);
         let cone_set: BTreeSet<&str> = cone.iter().map(|s| s.as_str()).collect();
@@ -197,7 +213,9 @@ impl RepoGraph {
         if !cone.is_empty() {
             out.push_str("# 1-Hop Dependency Cone\n");
             for rel in &cone {
-                if crate::intelligence::hidden_test(rel) {
+                if crate::intelligence::hidden_test(rel)
+                    || (!include_tests && crate::finalize::is_test(rel))
+                {
                     continue;
                 }
                 if let Some(idx) = self.files.get(rel) {
@@ -217,6 +235,7 @@ impl RepoGraph {
                 !focus_set.contains(rel.as_str())
                     && !cone_set.contains(rel.as_str())
                     && !crate::intelligence::hidden_test(rel)
+                    && (include_tests || !crate::finalize::is_test(rel))
             })
             .map(|(_, idx)| (score_file_relevance(idx, &query_tokens), idx))
             .collect();

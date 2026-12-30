@@ -41,6 +41,8 @@ fn print_usage() {
          \x20 --oracle <CMD>        Verification command (default: auto-detected; fails if none)\n\
          \x20 --edit-mode <MODE>    auto | whole | function | region | patch (default: auto)\n\
          \x20 --thinking <on|off>   Control worker reasoning tokens (default: off)\n\
+         \x20 --evidence-policy <default|map|diagnostic|repository>\n\
+         \x20 --planning-policy <auto|direct|existing|grounded>\n\
          \x20 --context-policy <legacy|bounded>\n\
          \x20 --recovery-policy <legacy|bounded|clean>\n\
          \x20 --handoff-policy <legacy|verified>\n\
@@ -263,7 +265,9 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
                     other => return Err(format!("invalid --thinking `{other}` (use on|off)")),
                 };
             }
-            "--context-policy"
+            "--evidence-policy"
+            | "--planning-policy"
+            | "--context-policy"
             | "--recovery-policy"
             | "--handoff-policy"
             | "--deep-profile"

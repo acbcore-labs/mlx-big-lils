@@ -7,7 +7,7 @@ import time
 
 from inputs import (BASE, CONFIG, PORT, SUITE, V2_SHA256, cache, digest, encode, environment,
                     fingerprint, require, save, sha, sources)
-from metrics import classify, score, stop_reason
+from metrics import classify, comparisons, score, stop_reason
 from check_results import check_report
 from run_pilot import run_task
 
@@ -26,8 +26,41 @@ def options(arm):
              "--deep-url", endpoint, "--fast-url", endpoint, "--no-auditor", "--no-auto-tier",
              "--workers", "1", "--thinking", "off", "--max-swap-mb", "4096",
              "--max-repairs", "2", "--budget-seconds", "90", "--budget-tokens", "2048"]
-    require(arm == "baseline", "unknown experiment arm")
-    return dict(flags=flags, discover=True, partition="autonomous", suite="field", binary="baseline")
+    assisted = arm in {"B", "C", "D", "E", "direct", "existing", "grounded"}
+    evidence = {"A":"map", "B":"diagnostic", "C":"repository", "D":"repository",
+                "E":"repository", "repository":"repository", "direct":"repository",
+                "existing":"repository", "grounded":"repository"}
+    if arm in evidence:
+        flags += ["--evidence-policy", evidence[arm]]
+    if arm in ("direct", "existing", "grounded"):
+        flags += ["--planning-policy", arm]
+    elif arm in ("D", "E"):
+        flags += ["--planning-policy", "grounded"]
+    if arm in ("E", "function"):
+        flags += ["--edit-mode", "function"]
+    return dict(flags=flags, discover=not assisted, partition="assisted" if assisted else "autonomous",
+                suite="field", binary="baseline" if arm == "baseline" else "candidate")
+
+
+def planned(spec, rows):
+    """Only repeat promising adjacent comparisons. No cherry-picking tasks."""
+    order = spec["order"]
+    if len(rows) < len(order) or spec["name"] == "baseline":
+        return order
+    selected = set()
+    for pair in comparisons(spec["name"], rows[:len(order)]):
+        if pair["material"]:
+            selected.update(pair["arms"])
+    arms = [a for a in spec["definition"]["experiments"][spec["name"]] if a in selected]
+    return order + [item for repetition in (1, 2) for item in schedule(spec["tasks"], arms, repetition)]
+
+
+def assignment(task, arm):
+    if arm in ("D", "E"):
+        from contracts import EXAMPLES
+        return dict(task, prompt=task["prompt"] + "\nAdditional public behavioral examples:\n" +
+                    EXAMPLES[task["task_id"]])
+    return task
 
 
 def manifest(folder, name):
@@ -91,6 +124,7 @@ def receipt(folder, trial, choice):
     attempts = [e for e in events if e["event"] == "attempt"]
     require(row["attempts"] == len(attempts) <= limit and all(e["tier"] == "deep" and
             e["model"] == "default_model" for e in calls), "unmatched attempts or tier")
+    information_condition(trial["arm"], calls)
     require(calls or row["context_rejections"] or "error" in report, "missing inference evidence")
     require(row["peak_host_used_mb"] == report["peak_host_used_mb"], "changed memory measurement")
     if row["verdict"] in ("approved", "abstained"):
@@ -105,12 +139,24 @@ def receipt(folder, trial, choice):
     return row
 
 
+def information_condition(arm, calls):
+    """Check the A/B prompt sections recorded for worker inference calls."""
+    if arm not in ("A", "B"):
+        return
+    for call in calls:
+        if call["role"] in ("whole", "region", "patch"):
+            sections = {s["name"] for s in call["sections"]}
+            require("visible_tests" not in sections and ("baseline" in sections) == (arm == "B"),
+                    "wrong information condition")
+
+
 def audit(folder, spec, state, evaluator=receipt):
     require(state["experiment"] == sha(encode(spec)), "changed experiment definition")
-    require(len(state["trials"]) <= len(spec["order"]), "duplicate trials")
     rows = []
     for i, record in enumerate(state["trials"]):
-        trial = spec["order"][i]
+        order = planned(spec, rows)
+        require(i < len(order), "duplicate trials")
+        trial = order[i]
         require(record["trial"] == trial, "non-contiguous or duplicate trials")
         path = folder/f"trial-{i:03d}"
         require(record["files"] == files(path), "changed trial evidence")
@@ -127,7 +173,7 @@ def files(path):
 
 def complete(folder, spec, state, evaluator=receipt):
     i = len(state["trials"])
-    trial = spec["order"][i]
+    trial = planned(spec, [r["row"] for r in state["trials"]])[i]
     path = folder/f"trial-{i:03d}"
     row = evaluator(path, trial, spec["choices"][trial["arm"]])
     state["trials"].append(dict(trial=trial, files=files(path), row=row))
@@ -148,7 +194,7 @@ def restore(folder):
 def report(folder):
     try:
         spec, state, rows = restore(folder)
-        result = score(spec["name"], rows, len(spec["order"]))
+        result = score(spec["name"], rows, len(planned(spec, rows)))
         result.update(experiment=state["experiment"], sessions=state["sessions"],
                       model=spec["model"]["revision"], partitions={
                           k: v["partition"] for k, v in spec["choices"].items()})
@@ -178,7 +224,7 @@ def check_public(repo, cmd, initial, public):
 
 def perform(folder, spec, state, before, sample):
     i = len(state["trials"])
-    trial = spec["order"][i]
+    trial = planned(spec, [r["row"] for r in state["trials"]])[i]
     arm, tid = trial["arm"], trial["task_id"]
     choice = spec["choices"][arm]
     suite = folder/choice["suite"]
@@ -187,6 +233,7 @@ def perform(folder, spec, state, before, sample):
     task = next(t for t in read(suite/"manifest.json") if t["task_id"] == tid)
     require(task["prompt"] == next(t for t in spec["tasks"] if t["task_id"] == tid)["prompt"],
             "task prompt changed")
+    task = assignment(task, arm)
     path = folder/f"trial-{i:03d}"
     path.mkdir()
     start = time.monotonic()
@@ -207,5 +254,11 @@ def perform(folder, spec, state, before, sample):
                                    token_usage="unknown")
             if (path/"result.json").exists():
                 row = read(path/"result.json")["row"]
-                state["active"].update(timed_out=row["timed_out"], token_usage=row["completion_tokens"])
+                state["active"].update(timed_out=row["timed_out"], known_completion_tokens=row["completion_tokens"],
+                                       token_usage="complete" if row.get("completion_complete") else "unknown")
+                if (path/"agent.json").exists():
+                    agent = read(path/"agent.json")
+                    state["active"].update(charged_tokens=agent.get("charged_tokens"), error=agent.get("error"),
+                                           inference_ms=sum(e.get("elapsed_ms", 0) for e in agent["events"]
+                                                            if e["event"] == "inference"))
             save(folder/"checkpoint.json", state)

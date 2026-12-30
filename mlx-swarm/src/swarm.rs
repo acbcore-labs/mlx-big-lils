@@ -230,7 +230,9 @@ fn deep_stages(
     let lessons = repo_mem.render_relevant(task, 6, 1200);
 
     let graph = RepoGraph::cached(&repo_root)?;
-    let initial_map = graph.render_map_for_task(task, explicit_files, cfg.repo_map_chars);
+    let include_tests = !matches!(cfg.policies.evidence, "map" | "diagnostic");
+    let initial_map =
+        graph.render_map_for_task_filtered(task, explicit_files, cfg.repo_map_chars, include_tests);
     let mut router = SwarmRouter::from_config(cfg);
     router.deep.stage = run_id.clone();
 
@@ -945,13 +947,19 @@ fn execute_single_stage(
     } else {
         None
     };
-    let bypass = explicit_files.len() == 1 || localized.is_some();
+    let bypass = match cfg.policies.planning {
+        "direct" | "grounded" => true,
+        "existing" => false,
+        _ => explicit_files.len() == 1 || localized.is_some(),
+    };
     if bypass && cfg.enable_planner {
         cfg.execution.event(
             "planner_bypass",
             J::from_pairs([(
                 "reason",
-                if localized.is_some() {
+                if matches!(cfg.policies.planning, "direct" | "grounded") {
+                    cfg.policies.planning
+                } else if localized.is_some() {
                     "unique_symbol_or_path"
                 } else {
                     "one_explicit_file"
@@ -962,7 +970,13 @@ fn execute_single_stage(
     }
     let mut plan = if cfg.enable_planner && !bypass {
         println!("[swarm {run_id}] Stage 1: Architect ({arch_id}) proposing targets...");
-        let initial_map = graph.render_map_for_task(task, explicit_files, cfg.repo_map_chars);
+        let include_tests = !matches!(cfg.policies.evidence, "map" | "diagnostic");
+        let initial_map = graph.render_map_for_task_filtered(
+            task,
+            explicit_files,
+            cfg.repo_map_chars,
+            include_tests,
+        );
         match router.deep.plan_task(
             task,
             explicit_files,
@@ -1076,16 +1090,33 @@ fn execute_single_stage(
     } else {
         String::new()
     };
-    let tests = graph.visible_tests(&repo_root, &plan.target_files, cfg.visible_test_chars);
+    if cfg.policies.evidence == "map" {
+        baseline_diagnostic.clear();
+    }
+    let tests = if matches!(cfg.policies.evidence, "map" | "diagnostic") {
+        String::new()
+    } else {
+        graph.visible_tests(&repo_root, &plan.target_files, cfg.visible_test_chars)
+    };
+    if cfg.policies.evidence == "repository" || cfg.policies.planning == "grounded" {
+        context.push_str(&crate::evidence::select(
+            cfg,
+            &repo_root,
+            &graph,
+            task,
+            &plan.target_files,
+        )?);
+    }
     router.deep.baseline = baseline_diagnostic.into();
     router.fast.baseline = router.deep.baseline.clone();
     router.deep.visible_tests = tests.into();
     router.fast.visible_tests = router.deep.visible_tests.clone();
     let router = Arc::new(router);
-    context.push_str(&graph.render_map_for_task(
+    context.push_str(&graph.render_map_for_task_filtered(
         task,
         &plan.target_files,
         cfg.repo_map_chars.saturating_sub(context.len()),
+        !matches!(cfg.policies.evidence, "map" | "diagnostic"),
     ));
     let focused_map = Arc::new(context);
 
@@ -1201,10 +1232,11 @@ fn execute_single_stage(
                 &plan.target_files,
                 cfg.repo_map_chars / 2,
             );
-            revised.push_str(&graph.render_map_for_task(
+            revised.push_str(&graph.render_map_for_task_filtered(
                 &query,
                 &plan.target_files,
                 cfg.repo_map_chars.saturating_sub(revised.len()),
+                !matches!(cfg.policies.evidence, "map" | "diagnostic"),
             ));
             Arc::new(revised)
         } else {

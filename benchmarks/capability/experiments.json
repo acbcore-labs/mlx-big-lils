@@ -12,6 +12,10 @@
     "e2b": ["mlx-community/gemma-4-e2b-it-4bit", "238767527555cb75a05732a84dff5d6ba0dd6809"]
   },
   "experiments": {
-    "baseline": ["baseline"]
+    "baseline": ["baseline"],
+    "ladder": ["A", "B", "C", "D", "E"],
+    "context": ["control", "repository"],
+    "planning": ["direct", "existing", "grounded"],
+    "editing": ["control", "function"]
   }
 }
