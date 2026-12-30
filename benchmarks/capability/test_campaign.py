@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from inputs import CONFIG, ROOT, encode, safe, save, sha
 from metrics import classify, comparisons, score, stop_reason, summarize
-from trials import (assignment, audit, check_public, complete, information_condition, options,
-                    planned, read, report, schedule, validate_row)
+from trials import (assignment, audit, check_public, complete, experiment_order,
+                    information_condition, options, planned, read, report, schedule, validate_row)
 
 
 def fake(trial):
@@ -197,16 +197,41 @@ class Campaign(unittest.TestCase):
             self.assertEqual(task["target_files"], original["target_files"])
             self.assertEqual(original["prompt"], "Original assignment.")
 
-    def test_planned_repeats_only_material_adjacent_pairs(self):
-        arms = ["A", "B", "C", "D", "E"]
+    def test_ladder_freezes_all_rounds_and_resumes_across_boundaries(self):
+        arms = CONFIG["experiments"]["ladder"]
+        self.order = experiment_order("ladder", self.tasks)
+        self.spec = dict(name="ladder", order=self.order, tasks=self.tasks, definition=CONFIG,
+                         choices={arm: options(arm) for arm in arms})
+        self.state["experiment"] = sha(encode(self.spec))
+        self.assertEqual(len(self.order), 180)
+        self.assertEqual(len({(t["task_id"], t["arm"], t["repeat"]) for t in self.order}), 180)
+        for i in range(0, 60, 5):
+            first = self.order[i:i+5]
+            middle = self.order[60+i:65+i]
+            last = self.order[120+i:125+i]
+            self.assertEqual(middle, [dict(t, repeat=1) for t in reversed(first)])
+            self.assertEqual(last, [dict(t, repeat=2) for t in first])
+        # Identical scores must not suppress later repetitions.
+        for count in (60, 121, 180):
+            self.fill(count)
+            self.state = read(self.folder/"checkpoint.json")
+            rows = audit(self.folder, self.spec, self.state, synthetic)
+            self.assertEqual(rows, list(map(fake, self.order[:count])))
+            self.assertEqual(planned(self.spec, rows), self.order)
+        pairs = comparisons("ladder", rows)
+        self.assertEqual([p["arms"] for p in pairs], [["A","B"], ["B","C"], ["C","D"], ["D","E"]])
+        self.assertTrue(all(len(p["rounds"]) == 3 and not p["advance"] for p in pairs))
+
+    def test_mechanism_repeats_only_material_pairs(self):
+        arms = CONFIG["experiments"]["planning"]
         tasks = [dict(task_id=f"t{i:02d}") for i in range(12)]
-        order = schedule(tasks, arms)
-        spec = dict(name="ladder", order=order, tasks=tasks,
-                    definition=dict(experiments={"ladder": arms}))
+        order = experiment_order("planning", tasks)
+        self.assertEqual(order, schedule(tasks, arms))
+        spec = dict(name="planning", order=order, tasks=tasks, definition=CONFIG)
         rows = []
         for trial in order:
             row = fake(trial)
-            if trial["arm"] in ("C", "D", "E"):
+            if trial["arm"] == "existing":
                 solved = int(trial["task_id"][1:]) < 2
                 row.update(verified_solve=solved, verdict="approved" if solved else "abstained")
             else:
@@ -214,10 +239,10 @@ class Campaign(unittest.TestCase):
             rows.append(row)
         self.assertEqual(planned(spec, rows[:len(order) - 1]), order)
         result = planned(spec, rows)
-        self.assertEqual(result, order + schedule(tasks, ["B", "C"], 1) +
-                         schedule(tasks, ["B", "C"], 2))
+        selected = ["direct", "existing"]
+        self.assertEqual(result, order + schedule(tasks, selected, 1) + schedule(tasks, selected, 2))
         self.assertEqual(len(result), len(order) + 48)
-        self.assertTrue({t["arm"] for t in result[len(order):]} == {"B", "C"})
+        self.assertEqual({t["arm"] for t in result[len(order):]}, set(selected))
         for row in rows:
             row.update(verified_solve=False, verdict="abstained")
         self.assertEqual(planned(spec, rows), order)

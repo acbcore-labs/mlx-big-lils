@@ -42,10 +42,17 @@ def options(arm):
                 suite="field", binary="baseline" if arm == "baseline" else "candidate")
 
 
+def experiment_order(name, tasks):
+    """Freeze all three ladder repetitions before observing any outcome."""
+    arms = CONFIG["experiments"][name]
+    repetitions = 3 if name == "ladder" else 1
+    return [trial for rep in range(repetitions) for trial in schedule(tasks, arms, rep)]
+
+
 def planned(spec, rows):
-    """Only repeat promising adjacent comparisons. No cherry-picking tasks."""
+    """Only the follow-up mechanism experiments select repeats by first-round gain."""
     order = spec["order"]
-    if len(rows) < len(order) or spec["name"] == "baseline":
+    if spec["name"] in ("baseline", "ladder") or len(rows) < len(order):
         return order
     selected = set()
     for pair in comparisons(spec["name"], rows[:len(order)]):
@@ -69,7 +76,7 @@ def manifest(folder, name):
     choices = {arm: options(arm) for arm in arms}
     tasks = json.loads((SUITE/"manifest.json").read_bytes())
     return dict(definition=CONFIG, name=name, choices=choices, baseline=BASE,
-                tasks=tasks, order=schedule(tasks, arms), inputs=sources(), environment=environment(),
+                tasks=tasks, order=experiment_order(name, tasks), inputs=sources(), environment=environment(),
                 model=cache("9b"), binaries={c["binary"]: digest(folder/c["binary"]) for c in choices.values()},
                 suites={c["suite"]: fingerprint(folder/c["suite"]) for c in choices.values()})
 

@@ -1,7 +1,9 @@
 # Autonomous engineering campaign
 
 The immutable implementation baseline is `e60bfff8808a4bc382e3d7e653bd18f4dad3d6ca`.
-The live runner builds that Git tree offline in a disposable directory. The original
+The baseline run builds that Git tree offline in a disposable directory.
+The ladder builds the candidate from the current checkout, including the
+local evidence extractor and its Rust wrapper. The original
 [Field measurements](../benchmarks/field-12/MEASUREMENTS.md) and
 [Phase 2 replays](PHASE2.md) remain historical, exposed evidence. No result
 changes production defaults.
@@ -25,16 +27,19 @@ and Python tests including scripted loopback requests, the historical
 regression, exact reference transport on both Field versions and a fresh
 contract replay against all 58 archived applications. It compares every CSV
 byte. A missing prerequisite or failed control blocks live sessions. These
-commands never launch an MLX model server. To run the portable campaign
+commands never launch an MLX model server. To run the campaign unit
 controls alone, use `python3 -B -m unittest discover -s benchmarks/capability`.
 
-For a manually attended session, confirm an actual wall outlet, including
-on every resume. Use the printed directory for RUN.
+## Running M2
+
+Confirm an actual wall outlet for each attended session, including
+every resume. Use the directory printed by the first command for RUN. Start
+a new ladder once, then resume that same run at each session boundary.
 
 ```sh
-make capability-run EXPERIMENT=baseline WALL_POWER=yes
-make capability-report RUN=.mlx-swarm/capability/baseline-EXAMPLE
-make capability-resume RUN=.mlx-swarm/capability/baseline-EXAMPLE WALL_POWER=yes
+make capability-run EXPERIMENT=ladder WALL_POWER=yes
+make capability-report RUN=.mlx-swarm/capability/ladder-EXAMPLE
+make capability-resume RUN=.mlx-swarm/capability/ladder-EXAMPLE WALL_POWER=yes
 ```
 
 One cached Qwen3.5 9B 4-bit model, one worker, a 90-second task budget,
@@ -78,23 +83,23 @@ All 58 contract decisions matched, retaining 45/45 correct edits with
 0/13 wrong approvals. Runtime was 86.62 seconds with no model calls or
 downloads. This validates measurement and regression coverage only.
 
-### Phase A: Measurement complete
+### December 30, 2026 offline validation
 
-All Phase A requirements are satisfied:
+**M1 PASS** on the updated ladder checkout. The offline command ran 103 Rust
+and 51 Python tests in a suite that included 16 campaign tests. Both Field
+versions passed all 12 reference checks. All 58 archived decisions matched
+byte for byte, with 45 correct edits retained and zero wrong approvals.
+Acceptance took 100.53 seconds with no downloads or model calls.
 
-- **M1 PASS**: Offline controls validated — all existing tests, campaign tests,
-  Field version round trips, and archived contract decisions all pass.
-- Both Field v1 and v2 preserve 12/12 reference round trips.
-- All 58 archived applications reproduce their recorded contract decisions exactly.
-- The 132 existing tests pass, including the current baseline suite.
-- Zero model inference and zero model downloads throughout.
-- All requirements ledger entries, evidence omission records, and grounded
-  planning artifacts are implemented and tested.
+**M2 pending.** A separate temporary loopback server returned pinned reference
+answers to the debug CLI across all 60 task and condition combinations in
+the first round. Each checked out the public fixture, received the expected
+prompt sections, and passed independent scoring. The control restored the
+checkpoint between tasks and reported `INCONCLUSIVE` at 60/180. These
+scripted runs measure the harness only. Start live measurement with a new
+ladder directory.
 
-### Phase B: Information ladder and failure diagnosis
-
-The information ladder (Conditions A–E) and all associated experimental
-mechanisms are implemented across `benchmarks/capability/` and `mlx-swarm/src/`:
+### Phase B information ladder and failure diagnosis
 
 | Condition | Information provided | Status |
 |---|---|---|
@@ -104,25 +109,34 @@ mechanisms are implemented across `benchmarks/capability/` and `mlx-swarm/src/`:
 | D | C plus validated behavioral requirements and examples | Implemented and tested |
 | E | D plus deterministic function-level editing | Implemented and tested |
 
-Ladder experiment definitions (`experiments.json`), arm options (`trials.py`),
-comparison rules (`metrics.py`), and all 15 campaign tests are complete.
-Paired comparison isolation, material/safety/efficiency thresholds, and
-stop/transfer rules are all functional.
+The ladder freezes all 180 trials before generation. Each of the 12 Field-12
+v2 tasks receives A through E in each of three repetitions. The condition
+order alternates by task and reverses for that task in the next repetition.
+A flat first round still receives both repeats. Resource and safety stops
+remain in effect. The baseline runs once, and the separate context, planning
+and editing experiments repeat only pairs with a material first-round gain.
 
-### Phase C: Context, planning and editing improvements
+Compare A/B, B/C, C/D and D/E separately. A pair advances if at least two
+of three repetitions gain two verified solves or save at least 20% of elapsed
+time or completion tokens per solve without losing solves. Every repetition
+must retain at least 95% of the baseline solves per hour, with no additional
+wrong approvals, safety violations or visible regressions. Assisted runs
+stay separate from autonomous results.
 
-Repository-aware context selection (`context.rs`), evidence-grounded planning
-(`swarm.rs`), and function-level editing (`function.rs`/`function_span.py`) are
-all implemented:
+### Phase C context, planning and editing improvements
 
-- **C1**: Repository-aware context selection with bounded evidence packages and
-  deduplication, including visible test filtering based on evidence policy.
-- **C2**: Three planning approaches (direct/existing/grounded) with deterministic
-  requirement extraction and comparison, all controlled via `--planning-policy`.
-- **C3**: Function-level editing with opt-in `--edit-mode function`, strict
-  validation, and caller-limit enforcement (max 3 callers).
-- **C4**: Paired comparison protocol with gain>=2 or >=20% efficiency, safe
-  throughput >=95%, and reproducibility across 3 repetitions.
+Use the ladder to select mechanisms for a separate comparison. Each follow-up
+changes one option at a time.
+
+- **C1** tests repository-aware context selection after a C over B gain.
+  The evidence package filters tests, deduplicates definitions and limits
+  callers to three.
+- **C2** compares direct, existing and grounded planning after a D over C
+  gain. The ladder adds public examples alongside grounded planning, so D
+  alone cannot establish the planner's independent effect.
+- **C3** tests opt-in function editing after an E over D gain.
+- **C4** applies the paired safety, throughput and reproducibility checks
+  above to each comparison.
 
 ### Phase D: Failure-aware recovery
 
@@ -147,35 +161,15 @@ are planned.
 Fresh Python qualification and multilingual Blind-36 suites are defined as the
 final release gate. These require wall power and are blocked until confirmed.
 
-## Campaign work state
+## Local readiness
 
-All uncommitted ladder/evidence work has been implemented and unit-tested:
+The runner requires the full campaign base, the Field-12 fixtures and both
+`mlx-swarm/src/evidence.py` and `mlx-swarm/src/evidence.rs`. These two local
+files are outside the campaign commits. Keep them in place for acceptance,
+generation and resume. A checkout missing them cannot build the candidate.
 
-- **Modified files** (all local, uncommitted):
-  - `benchmarks/capability/experiments.json` — experiment definitions
-  - `benchmarks/capability/live.py` — campaign runner with planned() repetition
-  - `benchmarks/capability/metrics.py` — comparison and scoring rules
-  - `benchmarks/capability/test_campaign.py` — 15 campaign tests
-  - `benchmarks/capability/trials.py` — options(), assignment(), planned()
-  - `mlx-swarm/src/cartographer.rs` — filtered repo map rendering
-  - `mlx-swarm/src/context.rs` — evidence_policy and planning_policy
-  - `mlx-swarm/src/lib.rs` — evidence module
-  - `mlx-swarm/src/main.rs` — --evidence-policy and --planning-policy flags
-  - `mlx-swarm/src/swarm.rs` — planner bypass, evidence injection, filtered maps
-  - `mlx-swarm/tests/integration_tests.rs` — comprehensive policy tests
-
-- **Untouched** (outside campaign commits):
-  - `data/` — raw data files
-  - `docs/research/` — research documents
-  - `mlx-swarm/src/evidence.py` — Python evidence extractor (untracked, pre-existing)
-  - `mlx-swarm/src/evidence.rs` — Rust evidence runner (untracked, pre-existing)
-
-### Next steps
-
-- Commit all uncommitted ladder/evidence work locally as configured git user
-  with no attribution/co-authored lines.
-- Leave `data/` and `docs/research/` untouched.
-- Update `docs/CAPABILITY.md` with current milestone status (done).
-- Run `make capability-offline` to regenerate `offline.json` fingerprint.
-- Await wall power for live ladder trials (M2 onward).
-- Prepare Phase B ladder experiment protocol for wall-power execution.
+Use `make capability-preflight` to check the cached revisions, fixture digest
+and current resource readings. Run `make capability-offline` after source
+changes and confirm `make capability-report` returns a current PASS before
+starting M2. A historical PASS cannot authorize a changed checkout. Stop
+with Ctrl-C and wait for the current receipt before closing the laptop.
