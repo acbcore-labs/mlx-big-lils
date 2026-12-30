@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "baseline": "e60bfff8808a4bc382e3d7e653bd18f4dad3d6ca",
+  "suite": "field-12-v2",
+  "seed": 6029,
+  "task_seconds": 90,
+  "deadline_seconds": 100,
+  "session_seconds": 720,
+  "models": {
+    "9b": ["mlx-community/Qwen3.5-9B-MLX-4bit", "938d8919941c6e7efd3c7150eff7fe9d12afa631"],
+    "12b": ["mlx-community/gemma-4-12b-it-4bit", "73bcf09092aa277861d5a191b989b666f7f32e8f"],
+    "e2b": ["mlx-community/gemma-4-e2b-it-4bit", "238767527555cb75a05732a84dff5d6ba0dd6809"]
+  },
+  "experiments": {
+    "baseline": ["baseline"],
+    "ladder": ["A", "B", "C", "D", "E"],
+    "context": ["control", "repository"],
+    "planning": ["direct", "existing", "grounded"],
+    "editing": ["control", "function"]
+  }
+}

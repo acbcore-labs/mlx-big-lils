@@ -39,9 +39,12 @@ fn print_usage() {
          \x20 --file <REL>          Focus file relative to repo (repeatable)\n\
          \x20 --task <DESC>         Task description (or $SWARM_TASK)\n\
          \x20 --oracle <CMD>        Verification command (default: auto-detected; fails if none)\n\
-         \x20 --edit-mode <MODE>    auto | whole | region | patch (default: auto)\n\
+         \x20 --edit-mode <MODE>    auto | whole | function | region | patch (default: auto)\n\
          \x20 --thinking <on|off>   Control worker reasoning tokens (default: off)\n\
-         \x20 --context-policy / --recovery-policy <legacy|bounded>\n\
+         \x20 --evidence-policy <default|map|diagnostic|repository>\n\
+         \x20 --planning-policy <auto|direct|existing|grounded>\n\
+         \x20 --context-policy <legacy|bounded>\n\
+         \x20 --recovery-policy <legacy|bounded|clean>\n\
          \x20 --handoff-policy <legacy|verified>\n\
          \x20 --fast-profile / --deep-profile <auto|legacy|compact|standard>\n\
          \x20 --fast-context-tokens / --deep-context-tokens <N> (8192 / 16384)\n\
@@ -65,7 +68,13 @@ fn print_usage() {
          \x20 --tdd                 Enable Red-Team Test Engineer stage\n\
          \x20 --caller-check        Generate a standalone caller regression (Python/Rust/C++)\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
-         \x20 --no-planner          Skip Architect Planner (requires --file)\n\
+         \x20 --no-planner          Skip planning (supply files or a unique symbol)\n\
+         \x20 --no-planner-invariants  Omit advisory planner notes\n\
+         \x20 --spec-probe          Probe a Python winner with spec-only JSON examples\n\
+         \x20 --mutation-floor-pct <N>  Require static checks and 1..100% visible mutation kills (off by default)\n\
+         \x20 --allow-test-edits    Permit test files within the selected scope\n\
+         \x20 --visible-test-chars <N>  Test evidence cap (3600, 0 disables)\n\
+         \x20 --max-swap-mb <N>     Refuse startup at or above N MiB swap used\n\
          \x20 --audit-policy MODE  off | observe (nonblocking) | gate | repair (default)\n\
          \x20 --caller-check-mode MODE  off | advisory (allow inconclusive base) | required\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
@@ -156,6 +165,12 @@ struct ParsedArgs {
     tdd: bool,
     lsp: bool,
     no_planner: bool,
+    no_planner_invariants: bool,
+    allow_test_edits: bool,
+    mutation_floor_pct: Option<u8>,
+    spec_probe: bool,
+    visible_test_chars: Option<usize>,
+    max_swap_mb: Option<u64>,
     audit_policy: Option<String>,
     caller_mode: Option<String>,
     no_auditor: bool,
@@ -206,6 +221,12 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         tdd: false,
         lsp: false,
         no_planner: false,
+        no_planner_invariants: false,
+        allow_test_edits: false,
+        mutation_floor_pct: None,
+        spec_probe: false,
+        visible_test_chars: None,
+        max_swap_mb: None,
         audit_policy: None,
         caller_mode: None,
         no_auditor: false,
@@ -244,7 +265,9 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
                     other => return Err(format!("invalid --thinking `{other}` (use on|off)")),
                 };
             }
-            "--context-policy"
+            "--evidence-policy"
+            | "--planning-policy"
+            | "--context-policy"
             | "--recovery-policy"
             | "--handoff-policy"
             | "--deep-profile"
@@ -344,6 +367,32 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--caller-check" => p.caller_check = true,
             "--tdd" => p.tdd = true,
             "--no-planner" => p.no_planner = true,
+            "--no-planner-invariants" => p.no_planner_invariants = true,
+            "--allow-test-edits" => p.allow_test_edits = true,
+            "--spec-probe" => p.spec_probe = true,
+            "--mutation-floor-pct" => {
+                p.mutation_floor_pct = Some(
+                    next_val(&mut i, flag)?
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or("mutation floor must be 1..100")?,
+                );
+            }
+            "--visible-test-chars" => {
+                p.visible_test_chars = Some(
+                    next_val(&mut i, flag)?
+                        .parse()
+                        .map_err(|_| "invalid test evidence cap")?,
+                )
+            }
+            "--max-swap-mb" => {
+                p.max_swap_mb = Some(
+                    next_val(&mut i, flag)?
+                        .parse()
+                        .map_err(|_| "invalid swap limit")?,
+                )
+            }
             "--audit-policy" => p.audit_policy = Some(next_val(&mut i, flag)?),
             "--caller-check-mode" => p.caller_mode = Some(next_val(&mut i, flag)?),
             "--no-auditor" => p.no_auditor = true,
@@ -442,6 +491,14 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     if p.lsp {
         cfg.enable_lsp = true;
     }
+    cfg.no_planner_invariants |= p.no_planner_invariants;
+    cfg.allow_test_edits |= p.allow_test_edits;
+    cfg.spec_probe |= p.spec_probe;
+    cfg.mutation_floor_pct = p.mutation_floor_pct.or(cfg.mutation_floor_pct);
+    cfg.max_swap_mb = p.max_swap_mb.or(cfg.max_swap_mb);
+    if let Some(cap) = p.visible_test_chars {
+        cfg.visible_test_chars = cap;
+    }
     if p.no_planner {
         cfg.enable_planner = false;
     }
@@ -507,6 +564,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         outcome.elapsed_s,
         outcome.jev_cost_usd
     );
+    println!(
+        "Final verdict: {} ({})",
+        outcome.verdict.label(),
+        outcome.verdict.reason()
+    );
     match &outcome.audit {
         AuditOutcome::Approved(av) => {
             println!("Adversarial Auditor: APPROVED (risk={})", av.risk_level);
@@ -564,6 +626,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
     let task = p.task.ok_or("missing --task <DESC>")?;
+    cfg.execution.preflight_swap(cfg.max_swap_mb)?;
     let graph = RepoGraph::index(&cfg.repo_root)?;
     let map = graph.render_map_for_task(&task, &p.files, cfg.repo_map_chars);
     let mem = RepoMemory::open(&cfg.repo_root)?;
@@ -583,7 +646,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
     println!("Target files: {:?}", plan.target_files);
     println!("Complexity:   {}", plan.complexity);
     println!("Test plan:    {}", plan.test_strategy);
-    println!("Invariants:");
+    println!("Advisory planner notes");
     for inv in &plan.invariants {
         println!("  - {inv}");
     }

@@ -43,8 +43,11 @@ impl Profile {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Policies {
+    pub evidence: &'static str,
+    pub planning: &'static str,
     pub bounded: bool,
     pub recovery: bool,
+    pub clean_retry: bool,
     pub verified: bool,
     pub fast: Profile,
     pub deep: Profile,
@@ -54,8 +57,11 @@ pub struct Policies {
 impl Default for Policies {
     fn default() -> Self {
         Self {
-            bounded: false,
+            evidence: "default",
+            planning: "auto",
+            bounded: true,
             recovery: false,
+            clean_retry: false,
             verified: false,
             fast: Profile::Auto,
             deep: Profile::Auto,
@@ -65,7 +71,9 @@ impl Default for Policies {
     }
 }
 impl Policies {
-    pub const KEYS: [&'static str; 7] = [
+    pub const KEYS: [&'static str; 9] = [
+        "evidence_policy",
+        "planning_policy",
         "context_policy",
         "recovery_policy",
         "handoff_policy",
@@ -92,8 +100,23 @@ impl Policies {
                 .ok_or_else(|| format!("{key} must be an integer above 512"))
         };
         match key {
+            "evidence_policy" => {
+                self.evidence = ["default", "map", "diagnostic", "repository"]
+                    .into_iter()
+                    .find(|v| *v == value)
+                    .ok_or("invalid evidence policy")?
+            }
+            "planning_policy" => {
+                self.planning = ["auto", "direct", "existing", "grounded"]
+                    .into_iter()
+                    .find(|v| *v == value)
+                    .ok_or("invalid planning policy")?
+            }
             "context_policy" => self.bounded = toggle("bounded")?,
-            "recovery_policy" => self.recovery = toggle("bounded")?,
+            "recovery_policy" => {
+                self.recovery = value == "clean" || toggle("bounded")?;
+                self.clean_retry = value == "clean";
+            }
             "handoff_policy" => self.verified = toggle("verified")?,
             "fast_profile" => self.fast = value.parse()?,
             "deep_profile" => self.deep = value.parse()?,
@@ -105,13 +128,22 @@ impl Policies {
     }
     pub fn report(self) -> J {
         J::from_pairs([
+            ("evidence_policy", self.evidence.into()),
+            ("planning_policy", self.planning.into()),
             (
                 "context_policy",
                 if self.bounded { "bounded" } else { "legacy" }.into(),
             ),
             (
                 "recovery_policy",
-                if self.recovery { "bounded" } else { "legacy" }.into(),
+                if self.clean_retry {
+                    "clean"
+                } else if self.recovery {
+                    "bounded"
+                } else {
+                    "legacy"
+                }
+                .into(),
             ),
             (
                 "handoff_policy",
@@ -175,6 +207,7 @@ pub struct ContextSection {
     text: String,
     system: bool,
     priority: u8,
+    required: bool,
 }
 impl ContextSection {
     pub fn system(name: &'static str, text: impl Into<String>, priority: u8) -> Self {
@@ -183,6 +216,15 @@ impl ContextSection {
             text: text.into(),
             system: true,
             priority,
+            required: priority <= 2,
+        }
+    }
+    /// Prefer test evidence over maps, but leave the task, target and
+    /// current repair diagnostic intact under a small window.
+    pub fn evidence(name: &'static str, text: String) -> Self {
+        Self {
+            required: false,
+            ..Self::system(name, text, 1)
         }
     }
     pub fn user(name: &'static str, text: impl Into<String>, priority: u8) -> Self {
@@ -191,6 +233,7 @@ impl ContextSection {
             text: text.into(),
             system: false,
             priority,
+            required: priority <= 2,
         }
     }
 }
@@ -211,7 +254,7 @@ impl ContextPolicy {
         let mandatory = |system| {
             parts
                 .iter()
-                .filter(|s| s.priority <= 2 && s.system == system)
+                .filter(|s| s.required && s.system == system)
                 .map(|s| s.text.len())
                 .sum::<usize>()
         };
@@ -224,17 +267,20 @@ impl ContextPolicy {
         };
         let available = budget.map_or(usize::MAX, |b| b.available);
         let optional = available.saturating_sub(mandatory(true) + required_user);
-        let mut left = optional.saturating_sub(dynamic - required_user);
+        let mut left = optional;
         let mut sizes = vec![0; parts.len()];
         let mut reasons = vec!["none"; parts.len()];
-        for priority in 3..=5 {
+        for priority in [1, 3, 4, 5] {
+            if priority == 3 {
+                left = left.saturating_sub(dynamic - required_user);
+            }
             if priority == 5 {
                 left = optional - sizes.iter().sum::<usize>();
             }
             for (i, s) in parts
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.priority == priority)
+                .filter(|(_, s)| !s.required && s.priority == priority)
             {
                 let cap = match (self.profile, s.name) {
                     (Profile::Compact, "map") => 1200,
@@ -264,7 +310,7 @@ impl ContextPolicy {
             }
         }
         for ((s, size), reason) in parts.into_iter().zip(sizes).zip(reasons) {
-            let n = if s.priority <= 2 { s.text.len() } else { size };
+            let n = if s.required { s.text.len() } else { size };
             let target = if s.system {
                 &mut prompt.system
             } else {
@@ -410,6 +456,8 @@ mod tests {
     fn explicit_profiles_work_on_either_endpoint() {
         let mut p = Policies::default();
         let name = "mlx-community/Qwen3.5-2B-MLX-4bit";
+        assert_eq!(p.policy(false, name).window, Some(16384));
+        p.set("context_policy", "legacy").unwrap();
         assert_eq!(p.policy(false, name).profile, Profile::Legacy);
         p.set("context_policy", "bounded").unwrap();
         assert_eq!(p.policy(false, name).profile, Profile::Compact);
@@ -428,6 +476,61 @@ mod tests {
         assert!(p.set("deep_context_tokens", "0").is_err());
         assert!(p.set("fast_profile", "fake").is_err());
     }
+    #[test]
+    fn tests_displace_maps_but_never_the_original_task_or_source() {
+        let p = ContextPolicy {
+            window: Some(1024),
+            profile: Profile::Standard,
+        };
+        let req = p.prepare(
+            vec![
+                S::system("contract", "unaltered", 0),
+                S::system("map", "map\n".repeat(100), 3),
+                S::evidence("visible_tests", "check\n".repeat(100)),
+                S::system("source", "字".repeat(100), 1),
+            ],
+            128,
+        );
+        assert!(req.fits() && req.system.starts_with("unalteredcheck\n"));
+        assert!(req.system.ends_with(&"字".repeat(100)));
+        assert!(!req.system.contains("map"));
+    }
+
+    #[test]
+    fn evidence_and_planning_policies_are_validated_and_reported() {
+        let mut p = Policies::default();
+        assert_eq!(p.evidence, "default");
+        assert_eq!(p.planning, "auto");
+        assert!(Policies::KEYS.contains(&"evidence_policy"));
+        assert!(Policies::KEYS.contains(&"planning_policy"));
+        assert_eq!(
+            p.report().get("evidence_policy").and_then(J::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            p.report().get("planning_policy").and_then(J::as_str),
+            Some("auto")
+        );
+        for value in ["default", "map", "diagnostic", "repository"] {
+            p.set("evidence_policy", value).unwrap();
+            assert_eq!(p.evidence, value);
+            assert_eq!(
+                p.report().get("evidence_policy").and_then(J::as_str),
+                Some(value)
+            );
+        }
+        assert!(p.set("evidence_policy", "full").is_err());
+        for value in ["auto", "direct", "existing", "grounded"] {
+            p.set("planning_policy", value).unwrap();
+            assert_eq!(p.planning, value);
+            assert_eq!(
+                p.report().get("planning_policy").and_then(J::as_str),
+                Some(value)
+            );
+        }
+        assert!(p.set("planning_policy", "planner").is_err());
+    }
+
     #[test]
     fn diff_selection_prefers_later_relevant_file() {
         let diff=format!("diff --git a/a b/a\n@@ old\n{}diff --git a/b.rs b/b.rs\n@@ caller\n+reject_absent();\n","+noise\n".repeat(500));
