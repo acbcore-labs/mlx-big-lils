@@ -1,5 +1,5 @@
 // Model-free control for literal source text passing through the response parser.
-use mlx_swarm::{region, thinking};
+use mlx_swarm::{function::Function, region, thinking};
 use std::io::{self, Read};
 
 fn parse(source: &str) -> String {
@@ -24,5 +24,17 @@ fn main() {
     let span = region::extract_region(&file, &stub, start, start + 1, 0).unwrap();
     let spliced = region::splice_region(&stub, &span, &parse(body)).unwrap();
     let whole = parse(reference.trim_end_matches('\n')) + "\n";
-    println!("whole={} body={}", whole == reference, spliced == reference);
+    let task = std::env::args().nth(2).expect("task prompt");
+    let site = Function::locate(&file, &task, &stub).unwrap();
+    let answer = Function::locate(&file, &task, &reference).unwrap();
+    let updated =
+        region::splice_region(&stub, &site.region, &parse(&answer.region.editable_text)).unwrap();
+    site.validate(&stub, &updated).unwrap();
+    println!(
+        "whole={} body={} function={}",
+        whole == reference,
+        spliced == reference,
+        updated == reference
+    );
+    assert!(whole == reference && spliced == reference && updated == reference);
 }

@@ -247,6 +247,12 @@ impl FinalVerdict {
     }
 }
 
+pub struct Review<'a> {
+    pub audit: AuditOutcome,
+    pub blocked: bool,
+    pub probe: Option<crate::probe::SpecProbe<'a>>,
+}
+
 /// Called only after the winning patch has been replayed. No optional check
 /// can override a blocked audit, a failed pin or a routing veto.
 pub fn decide(
@@ -255,12 +261,16 @@ pub fn decide(
     base: &str,
     cmd: &str,
     verified: Option<VerifiedPatch>,
-    audit: AuditOutcome,
-    blocked: bool,
+    review: Review<'_>,
 ) -> Result<(FinalVerdict, Option<crate::mutation::Evidence>), String> {
     let Some(patch) = verified else {
         return Ok((FinalVerdict::Rejected("no_verified_patch"), None));
     };
+    let Review {
+        audit,
+        blocked,
+        probe,
+    } = review;
     if blocked || !audit.allows_apply() {
         return Ok((FinalVerdict::Rejected("review_blocked"), None));
     }
@@ -288,6 +298,12 @@ pub fn decide(
     } else {
         None
     };
+    if cfg.spec_probe {
+        let check = probe.ok_or("missing specification probe")?;
+        if let Some(reason) = check.review(cfg, root, base, &patch) {
+            return Ok((FinalVerdict::Abstained(reason), measured));
+        }
+    }
     let approved = approve_patch(patch, audit).map_err(|_| "review blocked")?;
     Ok((FinalVerdict::Approved(approved), measured))
 }

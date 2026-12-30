@@ -2352,3 +2352,183 @@ fn mutation_floor_requires_an_explicit_valid_percentage() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn clean_retries_show_runtime_values_and_keep_only_short_compile_drafts() {
+    use mlx_swarm::execution::Strategy;
+    for (draft, keep) in [
+        ("def value(): return 1  # FAILED_DRAFT", false),
+        ("def value(: return 1  # FAILED_DRAFT", true),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (url, stop, server) = start_mock_http(move |body| {
+            tx.send(json::parse(body).unwrap()).unwrap();
+            let src = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                draft
+            } else {
+                "def value(): return 3"
+            };
+            reply(&format!("```python\n{src}\n```"), "stop")
+        })
+        .unwrap();
+        let mut cfg = python_run_config("clean-retry", url);
+        cfg.strategy = Strategy::Single;
+        cfg.max_repairs = 2;
+        cfg.policies.set("recovery_policy", "clean").unwrap();
+        cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+        fs::write(
+            cfg.repo_root.join("test_visible.py"),
+            "import a\nassert a.value() == 3, (a.value(), 3)",
+        )
+        .unwrap();
+        let result = swarm::execute_swarm(&cfg, "fix value", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(result.applied);
+        let requests = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 2);
+        let second = &requests[1];
+        assert_eq!(message(second, 1).contains("FAILED_DRAFT"), keep);
+        assert_eq!(message(second, 1).contains("previous patch attempt"), keep);
+        if !keep {
+            assert!(message(second, 1).contains("AssertionError: (1, 3)"));
+            assert!(message(second, 1).contains(r#""result":1"#));
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn function_edits_run_serially_and_never_apply_a_partial_set() {
+    for escape in [false, true] {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (url, stop, server) = start_mock_http(move |body| {
+            let request = json::parse(body).unwrap();
+            assert!(message(&request, 1).contains("complete function value"));
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let extra = if escape && n == 2 { "\nother = 4" } else { "" };
+            reply(
+                &format!("```python\ndef value(): return {n}{extra}\n```"),
+                "stop",
+            )
+        })
+        .unwrap();
+        let mut cfg = python_run_config("strict-function", url);
+        cfg.strategy = mlx_swarm::execution::Strategy::Single;
+        cfg.edit_mode = EditMode::Function;
+        cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+        fs::write(
+            cfg.repo_root.join("test_visible.py"),
+            "import a, b\nassert a.value()+b.value() == 3",
+        )
+        .unwrap();
+        let result =
+            swarm::execute_swarm(&cfg, "fix value", &["a.py".into(), "b.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(result.applied, !escape);
+        let events = run_events(&cfg);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("event").unwrap().as_str() == Some("inference"))
+                .count(),
+            2
+        );
+        for (name, n) in [("a.py", 1), ("b.py", 2)] {
+            let source = fs::read_to_string(cfg.repo_root.join(name)).unwrap();
+            assert_eq!(
+                source,
+                format!("def value(): return {}\n", if escape { 0 } else { n })
+            );
+        }
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn independent_examples_never_see_source_or_feed_a_repair() {
+    let correct = r#"[{"args":[],"expected":3},{"args":[2],"expected":5}]"#;
+    for (data, peer, reason) in [
+        (correct, false, "passed"),
+        (correct, true, "probe_disagreement"),
+        (
+            r#"[{"args":[],"expected":3},{"args":[2],"expected":6}]"#,
+            false,
+            "probe_mismatch",
+        ),
+        (
+            r#"[{"args":[],"expected":3},{"args":[],"expected":3}]"#,
+            false,
+            "probe_inconclusive",
+        ),
+        ("import os", false, "probe_inconclusive"),
+    ] {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, stop, server) = start_mock_http(move |body| {
+            if body.contains("independent behavioral examples") {
+                tx.send(json::parse(body).unwrap()).unwrap();
+                return reply(data, "stop");
+            }
+            let i = calls.fetch_add(1, Ordering::SeqCst);
+            let answer = if i == 0 { "x + 3" } else { "x + 4" };
+            reply(
+                &format!(
+                    "```python\ndef value(x=0):\n    return {answer}  # CANDIDATE_SECRET\n```"
+                ),
+                "stop",
+            )
+        })
+        .unwrap();
+        let mut cfg = python_run_config("probe", url);
+        cfg.strategy = mlx_swarm::execution::Strategy::Fixed;
+        cfg.auto_tier = false;
+        cfg.workers = if peer { 2 } else { 1 };
+        cfg.max_repairs = 2;
+        cfg.spec_probe = true;
+        cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+        fs::write(
+            cfg.repo_root.join("a.py"),
+            "def value(x=0): return 0  # BASE_SECRET\n",
+        )
+        .unwrap();
+        fs::write(
+            cfg.repo_root.join("test_visible.py"),
+            "import a\nassert a.value() >= 3  # TEST_SECRET",
+        )
+        .unwrap();
+        let result =
+            swarm::execute_swarm(&cfg, "Return x plus three in value", &["a.py".into()]).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let req = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(!req.to_json_string().contains("SECRET"));
+        assert_eq!(
+            message(&req, 1),
+            "Task:\nReturn x plus three in value\nSignature:\ndef value(x=0):"
+        );
+        assert_eq!(result.verdict.reason(), reason);
+        assert_eq!(result.applied, reason == "passed");
+        assert_eq!(
+            fs::read_to_string(cfg.repo_root.join("a.py"))
+                .unwrap()
+                .contains("BASE_SECRET"),
+            !result.applied
+        );
+        assert!(!cfg.repo_root.join(".mlx_probe.py").exists());
+        let events = run_events(&cfg);
+        let count = |kind| {
+            events
+                .iter()
+                .filter(|e| e.get("event").unwrap().as_str() == Some(kind))
+                .count()
+        };
+        assert_eq!(count("spec_probe"), 1);
+        assert_eq!(count("attempt"), cfg.workers);
+        assert_eq!(count("inference"), cfg.workers + 1);
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}

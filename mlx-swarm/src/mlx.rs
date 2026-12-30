@@ -572,6 +572,19 @@ impl MlxClient {
         })
     }
 
+    pub(crate) fn spec_examples(&self, task: &str, signature: &str) -> Result<String, String> {
+        let sys = r#"Derive independent behavioral examples from the task and signature alone. Return ONLY a JSON array of 2 to 4 distinct boundary cases. Each object needs "args" (array), optional "kwargs" (object), and either "expected" (exact JSON result, tuples as arrays) or "raises" (ValueError, TypeError, IndexError or KeyError). Test requirements stated in the task. No markdown, code or commentary."#;
+        self.role_chat(
+            "spec_probe",
+            sys,
+            &format!("Task:\n{task}\nSignature:\n{signature}"),
+            0.0,
+            448,
+            Some(false),
+        )
+        .map(|c| c.content)
+    }
+
     pub(crate) fn write_caller_check(
         &self,
         task: &str,

@@ -115,6 +115,45 @@ def check_context(row, report, flags, settings):
             require(not pending and len(done) > 1 and replayed, "missing milestone or integration evidence")
 
 
+def check_probe(report, settings, flags, mutations):
+    events = report["events"]
+    enabled = settings.get("spec_probe", False)
+    require(type(enabled) is bool and ("--spec-probe" not in flags or enabled), "probe disabled")
+    probes = [e for e in events if e["event"] == "spec_probe"]
+    calls = [e for e in events if e["event"] == "inference" and e.get("role") == "spec_probe"]
+    if not probes:
+        require(not calls and (not enabled or report.get("verdict") == "rejected"
+                               or (mutations and mutations[0]["reason"] != "passed")), "probe missing")
+        return False
+    require(enabled and len(probes) == 1 and len(calls) <= 1, "unexpected probe")
+    probe = probes[0]
+    at = events.index(probe)
+    before = events[:events.index(calls[0]) if calls else at]
+    require(any(e["event"] == "verification" and e.get("phase") == "final_replay"
+                and e["exit"] == 0 and e.get("diff_id") == probe["diff_id"] for e in before),
+            "probe without matching replay")
+    require(not mutations or (mutations[0] in before and mutations[0]["reason"] == "passed"
+                              and mutations[0]["diff_id"] == probe["diff_id"]), "probe bypassed mutation")
+    start = events.index(calls[0]) if calls else at
+    require(start <= at and not any(e["event"] in ("attempt", "repair_started", "candidate", "inference")
+                                    for e in events[start+1:]), "unexpected repair after probe")
+    reason = probe["reason"]
+    require(reason in ("passed", "probe_disagreement", "probe_mismatch", "probe_unsupported",
+                       "probe_unavailable", "probe_inconclusive"), "unknown probe result")
+    if reason in ("passed", "probe_disagreement", "probe_mismatch"):
+        require(calls and calls[0]["ok"] and probe["examples_id"], "missing examples")
+    peer = probe.get("peer_diff_id")
+    require(peer or reason != "probe_disagreement", "missing comparison")
+    if peer:
+        require(peer != probe["diff_id"] and any(e["event"] == "candidate" and e["passed"]
+                and e["diff_id"] == peer for e in before), "invalid peer")
+    if "error" not in report:
+        require(events[-1]["diff_id"] == probe["diff_id"] and events[-1]["reason"] == reason
+                and report["verdict"] == ("approved" if reason == "passed" else "abstained"),
+                "probe decision mismatch")
+    return True
+
+
 def check_mutation(report, settings, flags):
     floor = settings.get("mutation_floor_pct")
     if "--mutation-floor-pct" in flags:
@@ -133,8 +172,9 @@ def check_mutation(report, settings, flags):
                     "wrong final decision")
         else:
             require(verdict == "rejected", "execution error marked successful")
+    probed = check_probe(report, settings, flags, checks)
     if floor is None:
-        require(not checks and verdict != "abstained", "unexpected mutation verdict")
+        require(not checks and (probed or verdict != "abstained"), "unexpected mutation verdict")
         return
     require(type(floor) is int and 1 <= floor <= 100, "invalid mutation floor")
     require(verdict is not None, "missing final verdict")
@@ -147,9 +187,9 @@ def check_mutation(report, settings, flags):
                 and e["exit"] == 0 and e.get("diff_id") == check["diff_id"]
                 for e in events[:events.index(check)]), "missing clean replay before mutation")
     killed, survived, unknown, attempted = (check[k] for k in ("killed", "survived", "inconclusive", "attempted"))
-    valid = killed + survived
     require(all(type(n) is int and n >= 0 for n in (killed, survived, unknown, attempted)) and
-            valid + unknown == attempted <= 8, "invalid mutation counts")
+            killed + survived + unknown == attempted <= 8, "invalid mutation counts")
+    valid = killed + survived
     static = check["static_passed"]
     require(type(static) is bool and (static or attempted == 0), "invalid static check")
     reason = check["reason"]
@@ -163,8 +203,8 @@ def check_mutation(report, settings, flags):
         require(not static and reason in ("static_failed", "static_unavailable",
                                           "no_test_oracle", "unsupported_static_check"),
                 "unexpected static check result")
-    if "error" in report:
-        return  # E.g. deadline or base drift after verification, before application.
+    if probed or "error" in report:
+        return  # The probe or a subsequent execution error determined the outcome.
     expected = {"passed": "approved", "static_failed": "rejected"}.get(reason, "abstained")
     require(check["diff_id"] == final["diff_id"] and reason == final["reason"] and
             verdict == expected, "mutation decision mismatch")
@@ -175,6 +215,10 @@ def check_report(row, report, flags):
     events = report["events"]
     settings = next((e for e in events if e["event"] == "settings"), {})
     check_mutation(report, settings, flags)
+    if "--edit-mode" in flags and flags[flags.index("--edit-mode")+1] == "function":
+        require(settings["edit_mode"] == "Function" and
+                all(e["edit"] == "Function" for e in events if e["event"] == "attempt"),
+                f"{label} function edit setting mismatch")
     if "verdict" in row:
         require(row["verdict"] == report.get("verdict"), f"{label} verdict mismatch")
     if report.get("verdict") == "abstained":

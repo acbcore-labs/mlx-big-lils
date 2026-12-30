@@ -33,8 +33,11 @@ fn main() -> Result<(), String> {
         "HEAD",
         &args[3],
         verified.ok(),
-        AuditOutcome::Disabled,
-        false,
+        finalize::Review {
+            audit: AuditOutcome::Disabled,
+            blocked: false,
+            probe: None,
+        },
     )?;
     let e = evidence.unwrap_or_default();
     println!(

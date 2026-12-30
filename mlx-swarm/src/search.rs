@@ -4,6 +4,12 @@ use crate::region::EditMode;
 
 pub fn failure(text: &str) -> &'static str {
     let s = text.to_lowercase();
+    if s.starts_with("behavioral failure.") {
+        return "behavior";
+    }
+    if s.starts_with("compiler error: ") {
+        return "compile";
+    }
     if s.starts_with("context_exhausted") || s.starts_with("unsupported_profile") {
         return "capacity";
     }
@@ -55,6 +61,70 @@ pub fn failure(text: &str) -> &'static str {
     } else {
         "behavior"
     }
+}
+
+/// Use compiler output only when it clearly identifies a compiler failure.
+/// Python AssertionError and ValueError also contain "error:".
+pub fn clean_diagnostic(raw: &str) -> String {
+    let lines = || raw.lines().map(str::trim);
+    let compile = lines().any(|l| {
+        l.starts_with("SyntaxError:")
+            || l.starts_with("IndentationError:")
+            || l.starts_with("error[E")
+            || l.starts_with("error:")
+            || l.contains(": error: ")
+            || l.contains(": fatal error: ")
+    });
+    let runtime = lines().any(|l| {
+        l.starts_with("Traceback ")
+            || l.contains("panicked at")
+            || l.starts_with("AssertionError")
+            || l.contains("test result: FAILED")
+    });
+    if compile
+        && (!runtime
+            || lines().any(|l| l.starts_with("SyntaxError:") || l.starts_with("IndentationError:")))
+    {
+        return format!(
+            "Compiler error: {}",
+            crate::oracle::extract_repair_diagnostic(raw, 1200)
+        );
+    }
+    // Keep runtime comparisons and frames reported by the trusted oracle.
+    // Drop the draft, quoted implementation lines and unrelated stdout.
+    let values = lines()
+        .filter(|l| {
+            [
+                "left:",
+                "right:",
+                "expected:",
+                "actual:",
+                "AssertionError",
+                "E   assert ",
+                "File \"",
+                "assertion failed",
+                "assertion `",
+                "FAIL:",
+                "FAILED ",
+            ]
+            .iter()
+            .any(|prefix| l.starts_with(prefix))
+                || l.contains("panicked at")
+                || l.ends_with("Error")
+                || l.split_once("Error: ")
+                    .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_alphabetic()))
+        })
+        .take(12)
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Behavioral failure. Derive a fresh solution from the original task and tests.\n{}",
+        values.chars().take(1200).collect::<String>()
+    )
+}
+
+pub fn keep_draft(diff: &str, diagnostic: &str) -> bool {
+    diagnostic.starts_with("Compiler error: ") && diff.lines().count() <= 30
 }
 
 pub fn hypothesis(reason: &str, branch: usize) -> &'static str {
@@ -201,6 +271,30 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clean_retries_keep_only_short_compiler_drafts_and_runtime_values() {
+        let err = clean_diagnostic(
+            "Traceback (most recent call last):\n    draft_call()\nAssertionError: 1 != 3",
+        );
+        assert_eq!(failure(&err), "behavior");
+        assert!(err.contains("1 != 3") && !err.contains("draft_call"));
+        assert!(!keep_draft("one line", &err));
+        let err = clean_diagnostic(
+            "thread 'test' panicked at lib.rs:17\nleft: 0\nright: 5\nerror: test failed",
+        );
+        assert_eq!(failure(&err), "behavior");
+        assert!(err.contains("right: 5"));
+        for err in [
+            "SyntaxError: expected ':'",
+            "error[E0308]: mismatched types",
+            "a.cpp:3: error: unknown type",
+        ] {
+            let diagnostic = clean_diagnostic(err);
+            assert!(keep_draft(&"x\n".repeat(30), &diagnostic));
+            assert!(!keep_draft(&"x\n".repeat(31), &diagnostic));
+        }
+    }
+
     #[test]
     fn bounded_stops_cycles_and_preserves_values() {
         let mut p = Recovery::default();

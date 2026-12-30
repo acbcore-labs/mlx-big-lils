@@ -4,7 +4,7 @@
 //!   - SEARCH/REPLACE reached verification: 1/9 attempts
 //!   - Single fenced whole-file replacement: 9/9 attempts
 //!
-//! Strategy (`--edit-mode auto|whole|region|patch`):
+//! Strategy (`--edit-mode auto|whole|function|region|patch`):
 //!   - `WholeFile`: for small files (<= 120 lines), ask the model for ONE fenced code block
 //!     containing the updated file. Small target sets use one labeled block per file.
 //!   - `Region`: for larger files, Rust extracts the target symbol/line span with read-only
@@ -18,6 +18,7 @@ use crate::patch::{sanitize_rel_path, PatchOp};
 pub enum EditMode {
     Auto,
     WholeFile,
+    Function,
     Region,
     SearchReplace,
 }
@@ -27,10 +28,11 @@ impl EditMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(EditMode::Auto),
             "whole" | "whole-file" => Ok(EditMode::WholeFile),
+            "function" => Ok(EditMode::Function),
             "region" => Ok(EditMode::Region),
             "patch" | "search-replace" => Ok(EditMode::SearchReplace),
             other => Err(format!(
-                "invalid --edit-mode `{other}` (use auto|whole|region|patch)"
+                "invalid --edit-mode `{other}` (use auto|whole|function|region|patch)"
             )),
         }
     }
@@ -49,7 +51,7 @@ impl EditMode {
             .map(|(p, body)| p.len() + body.len() + 32)
             .sum();
         match self {
-            Self::WholeFile => Self::WholeFile,
+            Self::Function | Self::WholeFile => self,
             Self::Auto if lines <= 250 && bytes <= max_tokens.saturating_mul(3) => Self::WholeFile,
             _ => Self::SearchReplace,
         }

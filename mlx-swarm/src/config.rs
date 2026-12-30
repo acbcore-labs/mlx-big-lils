@@ -56,6 +56,7 @@ pub struct SwarmConfig {
     pub no_planner_invariants: bool,
     pub allow_test_edits: bool,
     pub mutation_floor_pct: Option<u8>,
+    pub spec_probe: bool,
     pub visible_test_chars: usize,
     pub max_swap_mb: Option<u64>,
     pub caller_check: bool,
@@ -152,6 +153,7 @@ impl Default for SwarmConfig {
             no_planner_invariants: false,
             allow_test_edits: false,
             mutation_floor_pct: None,
+            spec_probe: false,
             visible_test_chars: 3600,
             max_swap_mb: None,
             audit_mode: AuditMode::Repair,
@@ -315,6 +317,9 @@ impl SwarmConfig {
             }
             if val.get("visible_test_chars").is_some() {
                 cfg.visible_test_chars = limit("visible_test_chars")? as usize;
+            }
+            if let Some(value) = val.get("spec_probe") {
+                cfg.spec_probe = value.as_bool().ok_or("spec_probe must be boolean")?;
             }
             if val.get("mutation_floor_pct").is_some() {
                 let n = limit("mutation_floor_pct")?;
@@ -580,6 +585,14 @@ impl SwarmConfig {
             || env::var("HF_HUB_OFFLINE").ok().as_deref() == Some("1")
         {
             self.offline_only = true;
+        }
+    }
+
+    pub(crate) fn attempt_limit(&self) -> usize {
+        if self.policies.clean_retry {
+            self.max_repairs.min(3)
+        } else {
+            self.max_repairs
         }
     }
 

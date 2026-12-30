@@ -21,9 +21,9 @@ PREFIX = (
 )
 
 
-def stage(source, dest):
+def stage(source, dest, *, expected=SUITE_SHA256):
     shutil.copytree(source, dest, symlinks=True)
-    if fingerprint(dest) != SUITE_SHA256:
+    if fingerprint(dest) != expected:
         raise ValueError("Field-12 inputs changed since preparation")
     manifest = dest / "manifest.json"
     tasks = json.loads(manifest.read_text())

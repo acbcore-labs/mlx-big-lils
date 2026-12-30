@@ -235,3 +235,28 @@ class OfflineReceipts(unittest.TestCase):
                        dict(events=[events[0], check, dict(final, reason="passed")])):
             with self.assertRaises(ValueError):
                 check_mutation(dict(report, **forged), settings, flags)
+
+    def test_spec_only_probe_follows_the_matching_mutation_and_never_requests_repair(self):
+        from check_results import check_mutation
+        replay = dict(event="verification", phase="final_replay", exit=0, diff_id="winner")
+        mutation = dict(event="mutation", floor_pct=50, diff_id="winner", static_passed=True,
+                        attempted=3, killed=2, survived=1, inconclusive=0, reason="passed")
+        call = dict(event="inference", role="spec_probe", ok=True)
+        probe = dict(event="spec_probe", diff_id="winner", examples_id="examples", reason="probe_mismatch")
+        final = dict(event="decision", verdict="abstained", approved=False, applied=False,
+                     diff_id="winner", reason="probe_mismatch")
+        settings = dict(spec_probe=True, mutation_floor_pct=50)
+        flags = ["--spec-probe", "--mutation-floor-pct", "50"]
+
+        def check(*events):
+            report = dict(solved=False, applied=False, verdict="abstained", events=[*events, final])
+            check_mutation(report, settings, flags)
+
+        check(replay, mutation, call, probe)
+        for bad in [(replay, call, mutation, probe), (replay, mutation, probe),
+                    (replay, mutation, call, dict(probe, diff_id="other")),
+                    (replay, mutation, call, probe, dict(event="repair_started")),
+                    (replay, mutation, call, probe, call),
+                    (replay, mutation, call, dict(probe, peer_diff_id="unverified"))]:
+            with self.assertRaises(ValueError):
+                check(*bad)

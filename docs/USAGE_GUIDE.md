@@ -145,7 +145,7 @@ If you want even `worker-0` Attempt 1 to start on the Deep tier (`:8080`) for ma
 
 ## 4. Run flags
 
-See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, stage-specific checks and examples.
+See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, stage-specific checks and examples. [Phase 2](PHASE2.md) covers the experimental editing, retry and review controls and their limitations.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -153,7 +153,7 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | `--file <REL>` | automatic | Restrict edits to this repo-relative path (repeatable) |
 | `--task <DESC>` | `$SWARM_TASK` | Natural-language task specification |
 | `--oracle <CMD>` | *(auto-detected)* | Shell command returning 0 on pass; fails closed if none detected or no-op |
-| `--edit-mode <MODE>` | `auto` | `auto` \| `whole` \| `region` \| `patch` |
+| `--edit-mode <MODE>` | `auto` | `auto` \| `whole` \| `function` \| `region` \| `patch` |
 | `--thinking <on\|off>` | `off` | Control worker reasoning tokens (keep `off` for fast coding loops) |
 | `--strategy <MODE>` | `legacy` | `legacy`, `single`, `fixed` or `adaptive` |
 | `--budget-seconds <N>` | 0 | Run-wide scheduling deadline |
@@ -174,6 +174,8 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | `--config <FILE>` | *(none)* | Load layered JSON config (see `config/swarm.example.json`) |
 | `--env-file <FILE>` | *(tool-home `.env`)* | Explicit trusted `.env` for Jev credentials |
 | `--allow-jev-host` | `false` | Allow non-allowlisted Jev API hostnames |
+| `--mutation-floor-pct <N>` | unset | Require static checks and 1–100% mutation kills on at least three usable variants |
+| `--spec-probe` | `false` | Request independent examples for one Python function and abstain on disagreement |
 | `--caller-check` | `false` | Run a temporary standalone caller regression for Python, Rust or C++ (single stage) |
 | `--tdd` | `false` | Require generated tests to fail on base and pass on candidate |
 | `--lsp` | `false` | Enable Headless LSP type-hover context injection |
@@ -280,7 +282,7 @@ For a solo 2B server on the Deep endpoint add `--deep-profile compact --deep-con
 | CLI option | JSON field | Default | Choices |
 |---|---|---|---|
 | `--context-policy` | `context_policy` | bounded | legacy, bounded |
-| `--recovery-policy` | `recovery_policy` | legacy | legacy, bounded |
+| `--recovery-policy` | `recovery_policy` | legacy | legacy, bounded, clean |
 | `--handoff-policy` | `handoff_policy` | legacy | legacy, verified |
 | `--fast-profile` | `fast_profile` | auto | auto, legacy, compact, standard |
 | `--deep-profile` | `deep_profile` | auto | auto, legacy, compact, standard |

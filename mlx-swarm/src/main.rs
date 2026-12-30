@@ -39,9 +39,10 @@ fn print_usage() {
          \x20 --file <REL>          Focus file relative to repo (repeatable)\n\
          \x20 --task <DESC>         Task description (or $SWARM_TASK)\n\
          \x20 --oracle <CMD>        Verification command (default: auto-detected; fails if none)\n\
-         \x20 --edit-mode <MODE>    auto | whole | region | patch (default: auto)\n\
+         \x20 --edit-mode <MODE>    auto | whole | function | region | patch (default: auto)\n\
          \x20 --thinking <on|off>   Control worker reasoning tokens (default: off)\n\
-         \x20 --context-policy / --recovery-policy <legacy|bounded>\n\
+         \x20 --context-policy <legacy|bounded>\n\
+         \x20 --recovery-policy <legacy|bounded|clean>\n\
          \x20 --handoff-policy <legacy|verified>\n\
          \x20 --fast-profile / --deep-profile <auto|legacy|compact|standard>\n\
          \x20 --fast-context-tokens / --deep-context-tokens <N> (8192 / 16384)\n\
@@ -67,6 +68,7 @@ fn print_usage() {
          \x20 --lsp                 Enable Headless LSP type grounding\n\
          \x20 --no-planner          Skip planning (supply files or a unique symbol)\n\
          \x20 --no-planner-invariants  Omit advisory planner notes\n\
+         \x20 --spec-probe          Probe a Python winner with spec-only JSON examples\n\
          \x20 --mutation-floor-pct <N>  Require static checks and 1..100% visible mutation kills (off by default)\n\
          \x20 --allow-test-edits    Permit test files within the selected scope\n\
          \x20 --visible-test-chars <N>  Test evidence cap (3600, 0 disables)\n\
@@ -164,6 +166,7 @@ struct ParsedArgs {
     no_planner_invariants: bool,
     allow_test_edits: bool,
     mutation_floor_pct: Option<u8>,
+    spec_probe: bool,
     visible_test_chars: Option<usize>,
     max_swap_mb: Option<u64>,
     audit_policy: Option<String>,
@@ -219,6 +222,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         no_planner_invariants: false,
         allow_test_edits: false,
         mutation_floor_pct: None,
+        spec_probe: false,
         visible_test_chars: None,
         max_swap_mb: None,
         audit_policy: None,
@@ -361,6 +365,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--no-planner" => p.no_planner = true,
             "--no-planner-invariants" => p.no_planner_invariants = true,
             "--allow-test-edits" => p.allow_test_edits = true,
+            "--spec-probe" => p.spec_probe = true,
             "--mutation-floor-pct" => {
                 p.mutation_floor_pct = Some(
                     next_val(&mut i, flag)?
@@ -484,6 +489,7 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     }
     cfg.no_planner_invariants |= p.no_planner_invariants;
     cfg.allow_test_edits |= p.allow_test_edits;
+    cfg.spec_probe |= p.spec_probe;
     cfg.mutation_floor_pct = p.mutation_floor_pct.or(cfg.mutation_floor_pct);
     cfg.max_swap_mb = p.max_swap_mb.or(cfg.max_swap_mb);
     if let Some(cap) = p.visible_test_chars {

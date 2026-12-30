@@ -46,6 +46,17 @@ class Fixtures(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "control=mutant"):
                 prepare.check(task, name, reference, "vote")
 
+    def test_v2_only_repairs_the_policy_contract_and_preserves_v1(self):
+        original = prepare.cases_for(1)
+        revised = prepare.cases_for(2)
+        self.assertEqual(len(revised), 12)
+        self.assertEqual([a.function for a,b in zip(original, revised) if a != b], ["policy_metrics"])
+        new = next(c for c in revised if c.function == "policy_metrics")
+        self.assertIn("KeyError", new.prompt)
+        self.assertIn("KeyError", new.hidden)
+        self.assertNotIn("KeyError", next(c for c in original if c.function == "policy_metrics").prompt)
+        self.assertNotEqual(prepare.SUITE_SHA256, prepare.V2_SHA256)
+
     def test_drift_and_symlinks_rejected_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             suite = Path(tmp) / "source"

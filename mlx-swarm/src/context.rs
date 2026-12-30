@@ -45,6 +45,7 @@ impl Profile {
 pub struct Policies {
     pub bounded: bool,
     pub recovery: bool,
+    pub clean_retry: bool,
     pub verified: bool,
     pub fast: Profile,
     pub deep: Profile,
@@ -56,6 +57,7 @@ impl Default for Policies {
         Self {
             bounded: true,
             recovery: false,
+            clean_retry: false,
             verified: false,
             fast: Profile::Auto,
             deep: Profile::Auto,
@@ -93,7 +95,10 @@ impl Policies {
         };
         match key {
             "context_policy" => self.bounded = toggle("bounded")?,
-            "recovery_policy" => self.recovery = toggle("bounded")?,
+            "recovery_policy" => {
+                self.recovery = value == "clean" || toggle("bounded")?;
+                self.clean_retry = value == "clean";
+            }
             "handoff_policy" => self.verified = toggle("verified")?,
             "fast_profile" => self.fast = value.parse()?,
             "deep_profile" => self.deep = value.parse()?,
@@ -111,7 +116,14 @@ impl Policies {
             ),
             (
                 "recovery_policy",
-                if self.recovery { "bounded" } else { "legacy" }.into(),
+                if self.clean_retry {
+                    "clean"
+                } else if self.recovery {
+                    "bounded"
+                } else {
+                    "legacy"
+                }
+                .into(),
             ),
             (
                 "handoff_policy",

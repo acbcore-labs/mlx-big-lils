@@ -514,7 +514,7 @@ def main() -> None:
         if "--config" in flags:
             path = pathlib.Path(flags[flags.index("--config")+1])
             configs[str(path)] = digest(path)
-    source = {p.name: digest(p) for p in sorted((REPO_ROOT / "mlx-swarm/src").glob("*.rs"))}
+    source = {p.name: digest(p) for p in sorted((REPO_ROOT / "mlx-swarm/src").iterdir()) if p.suffix in (".rs", ".py")}
     provenance = dict(experiment=experiment, revision=git("rev-parse", "HEAD"),
                       status=git("status", "--short"), binary_sha256=digest(pathlib.Path(args.swarm_bin)),
                       runner_sha256=digest(pathlib.Path(__file__)), inputs=inputs, tasks=manifest,

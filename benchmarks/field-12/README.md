@@ -133,3 +133,28 @@ means the selected set included the target, even if it also included every
 other file. Tasks share helpers, run in fixed order and are exposed. Keep
 these results separate from blind qualification and use fresh issues and
 opposite arm orders before considering a default change.
+
+## Phase 2 controls
+
+The original suite remains pinned to `c7bf4663`. The separate
+`local/field-12-v2` suite (`e64ed00e`) changes only the `policy_metrics`
+contract and its independent tests. It specifies the pinned implementation's
+`KeyError` when the first winner event lacks a status and checks the behavior
+of a first settings event without an audit policy. Keep v1 and v2 scores
+separate. Historical replay and the original live runner still use v1.
+
+The release controls below use local Git blobs and a loopback reference
+server. They never start MLX. Each positive case checks location, prompt
+context, function splicing, application, visible and hidden outcomes and the
+run receipt. A negative example tests abstention. Reports are temporary.
+
+```sh
+make build
+python3 -B benchmarks/field-12/prepare.py --roundtrip
+python3 -B benchmarks/field-12/prepare.py --v2 --roundtrip
+python3 -B benchmarks/field-12/control.py
+python3 -B benchmarks/field-12/control.py --v2
+```
+
+See [Phase 2 offline evaluation](../../docs/PHASE2.md) for replay instructions,
+saved metrics and why the experimental gate remains off.

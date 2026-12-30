@@ -12,6 +12,7 @@ from cases import CASES, MUTATIONS, PROBES
 
 HERE = Path(__file__).resolve().parent
 SUITE_SHA256 = "c7bf4663e17da6fa3b13f736b28cb7ec31ee4c7930a998a7fb9d8499794a7ca9"
+V2_SHA256 = "e64ed00e238e067113036fb355a7a4c65a8399a403ac0ab5d47393fda24a41c4"
 PINS = {
     "mlx": "a89d7448a42d167770047bbecf64deff650a9520",
     "counterfield": "6add19f61039cdedc6da246f5439898386fea842",
@@ -125,7 +126,35 @@ def fingerprint(suite):
     return digest.hexdigest()
 
 
-def build(roots, output, roundtrip=False):
+def cases_for(version):
+    if version == 1:
+        return CASES
+    if version != 2:
+        raise ValueError("unknown Field version")
+    # Keep the real implementation and require its behavior explicitly.
+    v2 = []
+    for case in CASES:
+        if case.function == "policy_metrics":
+            case = case._replace(
+                prompt=("Implement policy_metrics(events). Every entry has an event key. Return "
+                        "audit_policy from the first settings event (None if the event or field is "
+                        "missing). Return winner_audit from the first winner_audit event's status "
+                        "(None if no event, raise KeyError if status is missing). Return booleans "
+                        "caller_inconclusive and repaired indicating presence of caller_inconclusive "
+                        "and post_audit_repair events respectively."),
+                hidden=case.hidden + """
+assert policy_metrics([dict(event='settings'), dict(event='settings', audit_policy='off')])['audit_policy'] is None
+try:
+    policy_metrics([dict(event='winner_audit'), dict(event='winner_audit', status='ok')])
+except KeyError as exc:
+    assert exc.args == ('status',)
+else:
+    raise AssertionError("missing winner status must raise KeyError")""")
+        v2.append(case)
+    return v2
+
+
+def build(roots, output, roundtrip=False, version=1):
     sources = {project: {path: extract(roots[project], PINS[project], path, names)
                          for path, names in files.items()}
                for project, files in MODULES.items()}
@@ -138,7 +167,7 @@ def build(roots, output, roundtrip=False):
             parser = suite / "roundtrip"
             subprocess.run(["rustc", "--edition=2021", "-Clto", "--extern", f"mlx_swarm={library}",
                             HERE / "roundtrip.rs", "-o", parser], check=True)
-        for case in CASES:
+        for case in cases_for(version):
             project = case.project
             tid = project + "_" + case.function
             folder = suite / "tasks" / tid
@@ -155,7 +184,7 @@ def build(roots, output, roundtrip=False):
             reference = render(path, files[path])
             check(folder, target, reference, case.function)
             if roundtrip:
-                result = subprocess.check_output([parser, buggy / target], input=reference, text=True)
+                result = subprocess.check_output([parser, buggy / target, case.prompt], input=reference, text=True)
                 print(tid, result.strip())
             manifest.append(dict(task_id=tid, language="python", category=case.category,
                                  project=project, revision=PINS[project], source=path,
@@ -167,7 +196,7 @@ def build(roots, output, roundtrip=False):
         data = json.dumps(manifest, indent=2) + "\n"
         (suite / "manifest.json").write_text(data)
         digest = fingerprint(suite)
-        if digest != SUITE_SHA256:
+        if digest != (V2_SHA256 if version == 2 else SUITE_SHA256):
             raise ValueError(f"unexpected Field-12 suite SHA256 {digest}")
         if output.exists():
             if fingerprint(output) != digest:
@@ -179,11 +208,13 @@ def build(roots, output, roundtrip=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=HERE / "local/suite")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--v2", action="store_true", help="prepare the separate policy contract revision")
     parser.add_argument("--roundtrip", action="store_true", help="test the release parser with exact solutions")
     for project in PINS:
         default = HERE.parents[1] if project == "mlx" else Path.home() / "Projects" / (
             "Counterfield" if project == "counterfield" else "sopher")
         parser.add_argument("--" + project, type=Path, default=default)
     args = parser.parse_args()
-    build({name: getattr(args, name) for name in PINS}, args.out, args.roundtrip)
+    output = args.out or HERE / ("local/field-12-v2" if args.v2 else "local/suite")
+    build({name: getattr(args, name) for name in PINS}, output, args.roundtrip, 2 if args.v2 else 1)

@@ -81,10 +81,11 @@ pub fn execute_swarm(
             ("deep_model", cfg.deep_model.as_str().into()),
             ("fast_model", cfg.fast_model.as_str().into()),
             ("workers", cfg.workers.into()),
-            ("attempt_limit", cfg.max_repairs.into()),
+            ("attempt_limit", cfg.attempt_limit().into()),
             ("planner", cfg.enable_planner.into()),
             ("no_planner_invariants", cfg.no_planner_invariants.into()),
             ("allow_test_edits", cfg.allow_test_edits.into()),
+            ("spec_probe", cfg.spec_probe.into()),
             (
                 "mutation_floor_pct",
                 cfg.mutation_floor_pct
@@ -348,6 +349,7 @@ fn deep_stages(
         stage_cfg.apply_winner = false;
         stage_cfg.oracle_cmd = Some(cfg.milestone_oracles.get(&m.id).unwrap_or(&cmd).clone());
         stage_cfg.challenge_cmd = None; // cross-milestone contracts are checked on the combined patch
+        stage_cfg.spec_probe = false;
         stage_cfg.mutation_floor_pct = None; // score only the cumulative patch
         stage_cfg.enable_auditor = false; // Audit the full cumulative diff at the end
 
@@ -641,8 +643,15 @@ fn deep_stages(
         &base_snap.commit_hash,
         &cmd,
         verified_res.ok(),
-        audit.clone(),
-        false,
+        finalize::Review {
+            audit: audit.clone(),
+            blocked: false,
+            probe: cfg.spec_probe.then_some(crate::probe::SpecProbe {
+                task,
+                client: &router.deep,
+                peer: None,
+            }),
+        },
     )?;
     cfg.execution.event(
         "integration_review",
@@ -1164,7 +1173,13 @@ fn execute_single_stage(
             );
         }
         cfg.execution.timeout(cfg.oracle_timeout_s)?;
-        let feedback = search::branch_feedback(&candidates);
+        let feedback = if cfg.policies.clean_retry {
+            candidates
+                .last()
+                .map(|c: &CandidateReport| search::clean_diagnostic(&c.oracle_summary))
+        } else {
+            search::branch_feedback(&candidates)
+        };
         if adaptive {
             if let Some(ref note) = feedback {
                 scratchpad.post(None, &run_id, "hypothesis", note);
@@ -1678,8 +1693,22 @@ fn execute_single_stage(
         &base_snap.commit_hash,
         &oracle_cmd,
         verified_patch,
-        audit.clone(),
-        jev_blocks_apply,
+        finalize::Review {
+            audit: audit.clone(),
+            blocked: jev_blocks_apply,
+            probe: cfg.spec_probe.then(|| crate::probe::SpecProbe {
+                task,
+                client: &router.deep,
+                peer: candidates
+                    .iter()
+                    .filter(|c| {
+                        c.passed_oracle
+                            && Some(c.id) != verdict.winner_id
+                            && Some(&c.diff) != winning_diff.as_ref()
+                    })
+                    .find_map(|c| verify(c).ok()),
+            }),
+        },
     )?;
     let solved = matches!(decision, FinalVerdict::Approved(_));
     if let Some(ref diff) = winning_diff {
@@ -1853,7 +1882,8 @@ fn run_worker_wave(
         let tdd_ops = tdd_ops.clone();
         let m_tag = milestone_owned.clone();
         let temp = cfg.temperature_for_worker(worker_id);
-        let max_repairs = cfg.max_repairs;
+        let clean_retry = cfg.policies.clean_retry;
+        let max_repairs = cfg.attempt_limit();
         let fast_attempts = cfg.fast_attempts;
         let max_tokens_patch = cfg.max_tokens_patch;
         let worker_cfg = cfg.clone();
@@ -1898,7 +1928,7 @@ fn run_worker_wave(
 
             let mut last_error: Option<String> = if adaptive { feedback } else { None };
             let mut progress = search::Progress::default();
-            let bounded = worker_cfg.policies.recovery;
+            let bounded = worker_cfg.policies.recovery || clean_retry;
             let mut recovery = search::Recovery::default();
             // The sandbox is reset to the same base on every turn. Compare
             // the canonical Git diff byte-for-byte, including whitespace.
@@ -1916,6 +1946,7 @@ fn run_worker_wave(
                     ]),
                 );
             };
+            let mut reused_compiler_draft = false;
             let mut last_diff: Option<String> = None;
             let mut prev_raw_error: Option<String> = None;
             let mut report = CandidateReport {
@@ -2031,7 +2062,7 @@ fn run_worker_wave(
                     map,
                     lessons: Some(&repo_lessons),
                     lsp: lsp_ctx.as_deref(),
-                    notes: Some(&peer_notes),
+                    notes: (!clean_retry).then_some(peer_notes.as_str()),
                     diff: last_diff.as_deref(),
                     error: last_error.as_deref(),
                     strategy,
@@ -2159,6 +2190,22 @@ fn run_worker_wave(
 
                                         let diagnostic = if ores.passed {
                                             String::new()
+                                        } else if clean_retry {
+                                            let mut message =
+                                                search::clean_diagnostic(&ores.raw_output);
+                                            if attempt < max_repairs && ores.command == *oracle_s {
+                                                if let Some(trace) = crate::probe::trace_failure(
+                                                    &worker_cfg,
+                                                    &repo,
+                                                    &base_commit,
+                                                    &diff,
+                                                    &touched,
+                                                    &ores,
+                                                ) {
+                                                    message.push_str(&trace);
+                                                }
+                                            }
+                                            message
                                         } else {
                                             router.compress_diagnostic(&ores.raw_output)
                                         };
@@ -2264,7 +2311,13 @@ fn run_worker_wave(
                                                 break;
                                             }
                                             if let Some((best, why)) = recovery.backtrack() {
-                                                last_diff = Some(best);
+                                                if !clean_retry
+                                                    || (!reused_compiler_draft
+                                                        && search::keep_draft(&best, &why))
+                                                {
+                                                    reused_compiler_draft = true;
+                                                    last_diff = Some(best);
+                                                }
                                                 last_error = Some(why);
                                             }
                                             continue;
@@ -2492,11 +2545,69 @@ struct EditRequest<'a> {
 }
 
 impl EditRequest<'_> {
+    /// Complete each site separately. Keep all edits in memory until every
+    /// response is validated, then run the ordinary checks on the joint diff.
+    fn functions(
+        &self,
+        client: &crate::mlx::MlxClient,
+    ) -> Result<(Vec<crate::patch::PatchOp>, crate::mlx::ChatCompletion), String> {
+        use crate::{function::Function, patch::PatchOp};
+        if self.snapshots.is_empty()
+            || self.snapshots.len() > 4
+            || (client.repair && self.snapshots.len() != 1)
+        {
+            return Err("function mode supports 1–4 targets and one site per audit repair".into());
+        }
+        let sites = self
+            .snapshots
+            .iter()
+            .map(|(path, body)| Function::locate(path, self.task, body))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ops = Vec::new();
+        let mut total: Option<crate::mlx::ChatCompletion> = None;
+        for ((_, body), site) in self.snapshots.iter().zip(sites) {
+            let instruction = format!("{} Replace exactly the complete function {} including its unchanged signature. Preserve indentation. Do not add sibling declarations.", self.strategy, site.name);
+            let (part, comp) = client.generate_region_edit(
+                body,
+                &site.region,
+                self.task,
+                self.plan,
+                self.map,
+                self.lessons,
+                self.lsp,
+                self.notes,
+                self.diff,
+                self.error,
+                &instruction,
+                self.temperature,
+                self.tokens,
+                self.thinking,
+            )?;
+            let [PatchOp::NewFile { content, .. }] = part.as_slice() else {
+                return Err("expected a single spliced edit".into());
+            };
+            site.validate(body, content)?;
+            ops.extend(part);
+            if let Some(sum) = total.as_mut() {
+                sum.prompt_tokens += comp.prompt_tokens;
+                sum.completion_tokens += comp.completion_tokens;
+                sum.cached_tokens += comp.cached_tokens;
+                sum.elapsed_ms += comp.elapsed_ms;
+            } else {
+                total = Some(comp);
+            }
+        }
+        Ok((ops, total.ok_or("no function edits")?))
+    }
+
     fn generate(
         &self,
         client: &crate::mlx::MlxClient,
         mode: EditMode,
     ) -> Result<(Vec<crate::patch::PatchOp>, crate::mlx::ChatCompletion), String> {
+        if mode == EditMode::Function {
+            return self.functions(client);
+        }
         let patch = || {
             client.generate_patch(
                 self.task,
@@ -2619,7 +2730,7 @@ fn run_post_audit_repair(
         lessons: Some(repo_lessons),
         lsp: lsp_context.as_deref(),
         notes: None,
-        diff: Some(&original_cand.diff),
+        diff: (!cfg.policies.clean_retry).then_some(original_cand.diff.as_str()),
         error: Some(feedback),
         strategy,
         temperature: temp,
