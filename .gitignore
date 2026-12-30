@@ -8,3 +8,4 @@ benchmarks/pilot-24/results/
 __pycache__/
 *.pyc
 .DS_Store
+/benchmarks/field-12/local/

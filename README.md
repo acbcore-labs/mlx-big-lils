@@ -6,9 +6,11 @@ A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to pu
 
 ## v0.6.0 experimental policies
 
-[Bounded context and recovery](docs/USAGE_GUIDE.md#bounded-context-and-recovery) are available through [an opt-in configuration](config/bounded.example.json). Existing scheduling defaults remain in place. An unchanged post-veto repair is now rejected before another audit. See the [qualification record and stopping rules](docs/V06_QUALIFICATION.md) for offline evidence, manual wall-power trials and release criteria.
+[Bounded context](docs/USAGE_GUIDE.md#bounded-context-and-recovery) is on by default. [Bounded recovery](config/bounded.example.json) remains optional. See the [Phase 1 offline checks](docs/PHASE1.md) for scope protection, prompt changes and replay results. An unchanged post-veto repair is now rejected before another audit. See the [qualification record and stopping rules](docs/V06_QUALIFICATION.md) for offline evidence, manual wall-power trials and release criteria.
 
 ## Adaptive coding and evaluation
+
+[Field-12](benchmarks/field-12/README.md) tests Python implementation in excerpts from Counterfield, Sopher and mlx-big-lils without providing file paths. In the [first Qwen 9B comparison](benchmarks/field-12/MEASUREMENTS.md), single verified **2/12** and adaptive **1/12**. Eight of eleven accepted patches failed hidden checks. Neither strategy fixed the separate historical scorecard issue. Run `make field-prepare` to check the fixtures without inference.
 
 [Adaptive usage and checks](docs/ADAPTIVE.md) covers the opt-in controller, shared budgets, repository indexing, regression challenges, dependency-aware milestones and frozen evaluations. Start with `make serve-solo-9b` and `make pilot-compare`. The existing scheduling policy remains the default.
 

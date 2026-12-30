@@ -117,13 +117,23 @@ impl FileLock {
             return Err(format!(
                 "lock busy on {} (held by: {})",
                 lock_path.display(),
-                if owner.is_empty() { "another process" } else { owner }
+                if owner.is_empty() {
+                    "another process"
+                } else {
+                    owner
+                }
             ));
         }
 
         if (op & LOCK_EX) != 0 && !holder.is_empty() {
             let _ = file.set_len(0);
-            let _ = writeln!(file, "holder={} pid={} ts={}", holder, std::process::id(), unix_now());
+            let _ = writeln!(
+                file,
+                "holder={} pid={} ts={}",
+                holder,
+                std::process::id(),
+                unix_now()
+            );
             let _ = file.flush();
         }
 
@@ -172,7 +182,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("atomic rename {} -> {} failed: {e}", tmp_path.display(), path.display())
+        format!(
+            "atomic rename {} -> {} failed: {e}",
+            tmp_path.display(),
+            path.display()
+        )
     })
 }
 
@@ -305,7 +319,10 @@ mod tests {
         // After readers drop, write lease succeeds
         {
             let _w = mgr.acquire("src/math.cpp", &w0, LeaseMode::Write).unwrap();
-            let err = mgr.acquire("src/math.cpp", &w1, LeaseMode::Write).err().unwrap();
+            let err = mgr
+                .acquire("src/math.cpp", &w1, LeaseMode::Write)
+                .err()
+                .unwrap();
             assert!(err.contains("run-1/worker-0"));
         }
         assert!(mgr.active_leases().is_empty());
@@ -313,10 +330,13 @@ mod tests {
 
     #[test]
     fn flock_prevents_concurrent_exclusive_access_and_releases_on_drop() {
-        let path = std::env::temp_dir().join(format!("mlx-swarm-test-lock-{}.lock", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("mlx-swarm-test-lock-{}.lock", std::process::id()));
         {
             let _g1 = FileLock::try_exclusive(&path, "run-1/worker-0").unwrap();
-            let err = FileLock::try_exclusive(&path, "run-1/worker-1").err().unwrap();
+            let err = FileLock::try_exclusive(&path, "run-1/worker-1")
+                .err()
+                .unwrap();
             assert!(err.contains("lock busy"));
         }
         let _g2 = FileLock::try_exclusive(&path, "run-1/worker-1").unwrap();
@@ -325,7 +345,8 @@ mod tests {
 
     #[test]
     fn atomic_write_creates_and_replaces_cleanly() {
-        let path = std::env::temp_dir().join(format!("mlx-swarm-atomic-{}.txt", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("mlx-swarm-atomic-{}.txt", std::process::id()));
         atomic_write(&path, b"v1").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "v1");
         atomic_write(&path, b"v2-updated").unwrap();

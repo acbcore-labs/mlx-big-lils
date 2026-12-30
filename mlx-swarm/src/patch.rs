@@ -3,11 +3,9 @@
 //!   - `<<<FILE: rel/path` + `<<<SEARCH ... === ... >>>REPLACE`
 //!   - `<<<NEW_FILE: rel/path` + content + `>>>END_FILE`
 //!   - Single-file fallback (`<<<SEARCH ... === ... >>>REPLACE`) when `default_file` is given
-//!   - Automatic stripping of reasoning tags (`<think>`, `<|channel>thought`)
 //!   - Exact match first, then unique line-trimmed whitespace fallback
 //!   - True atomic rollback if ANY operation in a multi-file batch fails (F6)
 
-use crate::thinking;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,8 +56,16 @@ fn read_section<'a>(
 }
 
 pub fn parse_patches(raw: &str, default_file: Option<&str>) -> Result<Vec<PatchOp>, String> {
-    let cleaned = thinking::split_thinking(raw).content;
-    let mut lines = cleaned.lines();
+    // Public adapter for callers that supply a raw model response.
+    parse_patch_content(&crate::thinking::split_thinking(raw).content, default_file)
+}
+
+/// The MLX client has already separated any leading reasoning block.
+pub(crate) fn parse_patch_content(
+    raw: &str,
+    default_file: Option<&str>,
+) -> Result<Vec<PatchOp>, String> {
+    let mut lines = raw.lines();
     let mut ops = Vec::new();
     let mut current_file = default_file;
     while let Some(line) = lines.next() {
@@ -293,6 +299,19 @@ mod tests {
         assert_eq!(ops.len(), 2);
         assert_eq!(ops[0].rel_path(), "include/math.hpp");
         assert_eq!(ops[1].rel_path(), "tests/test_math.cpp");
+    }
+
+    #[test]
+    fn preserves_reasoning_literals_in_patches() {
+        let raw = "<<<SEARCH\n'<think>old</think>'\n===\n'<think>'\n>>>REPLACE";
+        assert_eq!(
+            parse_patches(raw, Some("a.py")).unwrap(),
+            [PatchOp::SearchReplace {
+                rel_path: "a.py".into(),
+                search: "'<think>old</think>'".into(),
+                replace: "'<think>'".into()
+            }]
+        );
     }
 
     #[test]

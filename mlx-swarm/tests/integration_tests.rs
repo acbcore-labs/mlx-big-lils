@@ -573,6 +573,13 @@ fn try_start_mock_mlx_server(
 fn start_mock_http(
     handler: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
+    start_mock_response("200 OK", handler)
+}
+
+fn start_mock_response(
+    status: &'static str,
+    handler: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> Option<(String, Arc<AtomicBool>, thread::JoinHandle<()>)> {
     let handler = Arc::new(handler);
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
@@ -636,7 +643,7 @@ fn start_mock_http(
                         };
 
                         let http_resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             resp_body.len(),
                             resp_body
                         );
@@ -1256,6 +1263,18 @@ fn deep_sorts_dependencies_checks_combined_patch_and_enforces_scope() {
     assert!(out.plan.invariants[0].starts_with("A:"));
     assert!(out.plan.invariants[1].starts_with("B:"));
     assert_eq!(out.plan.target_files, scope);
+    assert!(!cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists());
+    let raw = fs::read_to_string(
+        cfg.repo_root
+            .join(format!(".mlx-swarm/reports/{}.json", out.run_id)),
+    )
+    .unwrap();
+    let report = json::parse(&raw).unwrap();
+    let events = report.get("events").unwrap().as_array().unwrap();
+    assert_eq!(
+        events[events.len() - 2].get("event").unwrap().as_str(),
+        Some("integration_review")
+    );
     fs::remove_dir_all(cfg.repo_root).unwrap();
 }
 
@@ -1907,4 +1926,312 @@ fn jev_only_intervenes_with_clear_routing_and_progress_evidence() {
     assert_eq!(rx.try_iter().count(), 3);
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
+}
+
+fn reply(content: &str, finish: &str) -> String {
+    JsonValue::from_pairs([
+        (
+            "choices",
+            JsonValue::array(vec![JsonValue::from_pairs([
+                ("finish_reason", finish.into()),
+                (
+                    "message",
+                    JsonValue::from_pairs([("content", content.into())]),
+                ),
+            ])]),
+        ),
+        (
+            "usage",
+            JsonValue::from_pairs([
+                ("prompt_tokens", 210usize.into()),
+                ("completion_tokens", 44usize.into()),
+            ]),
+        ),
+    ])
+    .to_json_string()
+}
+
+fn message(req: &JsonValue, index: usize) -> &str {
+    req.get("messages")
+        .unwrap()
+        .get_index(index)
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_str()
+        .unwrap()
+}
+
+fn run_events(cfg: &SwarmConfig) -> Vec<JsonValue> {
+    let mut reports = fs::read_dir(cfg.repo_root.join(".mlx-swarm/reports")).unwrap();
+    let path = reports.next().unwrap().unwrap().path();
+    assert!(reports.next().is_none());
+    let report = json::parse(&fs::read_to_string(path).unwrap()).unwrap();
+    let swap = report.get("swap_used_mb").unwrap();
+    assert!(swap.get("start").is_some() && swap.get("end").is_some());
+    report.get("events").unwrap().as_array().unwrap().to_vec()
+}
+
+#[test]
+fn one_target_skips_planning_and_includes_bounded_visible_evidence() {
+    use mlx_swarm::execution::Strategy;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, stop, server) = start_mock_http(move |body| {
+        tx.send(json::parse(body).unwrap()).unwrap();
+        reply("<think>plan</think>\n```python\ndef widget():\n    return '<think>literal</think>'\n```", "stop")
+    }).unwrap();
+    let task = "Fix widget.\n  Keep  internal spaces.\nλ";
+    for strategy in [
+        Strategy::Single,
+        Strategy::Adaptive,
+        Strategy::Legacy,
+        Strategy::Fixed,
+    ] {
+        let mut cfg = python_run_config("one-target", url.clone());
+        cfg.workers = 1;
+        cfg.strategy = strategy;
+        cfg.enable_planner = true;
+        cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+        cfg.repo_map_chars = 0;
+        fs::write(
+            cfg.repo_root.join("a.py"),
+            format!(
+                "{}def widget():\n    raise NotImplementedError('stub')\n",
+                "# comment\n".repeat(8)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cfg.repo_root.join("test_visible.py"),
+            "from a import widget\nassert widget() == '<think>literal</think>'\n",
+        )
+        .unwrap();
+        fs::write(
+            cfg.repo_root.join("test_hidden.py"),
+            "assert widget() != 'never_send_me'\n",
+        )
+        .unwrap();
+        let hints = if strategy == Strategy::Single {
+            vec!["a.py".into()]
+        } else {
+            vec![]
+        };
+        let result = swarm::execute_swarm(&cfg, task, &hints).unwrap();
+        assert!(result.solved && result.applied, "{result:?}");
+        assert_eq!(result.plan.target_files, ["a.py"]);
+        let request = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(request.get("max_tokens").unwrap().as_usize(), Some(1536));
+        let sys = message(&request, 0);
+        for part in [
+            task,
+            "Traceback",
+            "NotImplementedError: stub",
+            "assert widget() ==",
+            "=== FILE: a.py",
+        ] {
+            assert!(sys.contains(part), "missing {part:?} in {sys}");
+        }
+        assert!(!sys.contains("Mandatory invariants:") && !sys.contains("never_send_me"));
+        assert!(!cfg.repo_root.join(".mlx-swarm/lessons.jsonl").exists());
+        let events = run_events(&cfg);
+        assert_eq!(
+            events.last().unwrap().get("event").unwrap().as_str(),
+            Some("decision")
+        );
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn ambiguous_planner_notes_do_not_reach_the_auditor_or_unlock_tests() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, stop, server) = start_mock_http(move |body| {
+        let request = json::parse(body).unwrap();
+        let sys = message(&request, 0);
+        let content = if sys.contains("principal systems architect") {
+            r#"{"target_files":["a.py","b.py","test_visible.py"],"invariants":["invented_rule"]}"#
+        } else if sys.contains("adversarial code auditor") {
+            r#"{"approved":true,"risk_level":"low","findings":[]}"#
+        } else {
+            "### FILE: a.py\ndef value(): return 1\n### FILE: b.py\ndef value(): return 2"
+        };
+        tx.send(request).unwrap();
+        reply(content, "stop")
+    })
+    .unwrap();
+    for omit in [false, true] {
+        let mut cfg = python_run_config("notes", url.clone());
+        cfg.enable_planner = true;
+        cfg.no_planner_invariants = omit;
+        cfg.enable_auditor = true;
+        cfg.edit_mode = EditMode::WholeFile;
+        let task = "Fix value across both modules.\n  Preserve spacing.";
+        let out = swarm::execute_swarm(&cfg, task, &[]).unwrap();
+        assert!(out.applied, "{out:?}");
+        assert_eq!(out.plan.target_files, ["a.py", "b.py"]);
+        let calls: Vec<_> = rx.try_iter().collect();
+        assert_eq!(calls.len(), 3);
+        let worker = message(&calls[1], 0);
+        assert!(worker.contains(task) && !worker.contains("Mandatory invariants:"));
+        assert_eq!(worker.contains("invented_rule"), !omit);
+        assert_eq!(worker.contains("Advisory notes"), !omit);
+        let audit = message(&calls[2], 1);
+        assert!(audit.contains(task) && !audit.contains("invented_rule"));
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn repeated_failed_diff_stops_all_strategies_before_a_second_oracle() {
+    use mlx_swarm::execution::Strategy;
+    let (url, stop, server) =
+        start_mock_http(move |_| reply("```python\ndef value(): return 1\n```", "stop")).unwrap();
+    for strategy in [
+        Strategy::Single,
+        Strategy::Adaptive,
+        Strategy::Legacy,
+        Strategy::Fixed,
+    ] {
+        let mut cfg = python_run_config("repeat", url.clone());
+        cfg.strategy = strategy;
+        cfg.workers = 1;
+        cfg.max_repairs = 5;
+        cfg.oracle_cmd = Some("python3 -B -c 'import a; assert a.value()==2'".into());
+        let result = swarm::execute_swarm(&cfg, "fix value", &["a.py".into()]).unwrap();
+        assert!(!result.applied && !result.solved);
+        let events = run_events(&cfg);
+        let count = |key, value| {
+            events
+                .iter()
+                .filter(|e| e.get(key).and_then(JsonValue::as_str) == Some(value))
+                .count()
+        };
+        assert_eq!(count("event", "inference"), 2);
+        assert_eq!(count("phase", "candidate"), 1);
+        assert_eq!(count("reason", "repeated_failed_diff"), 1);
+        assert_eq!(result.candidates[0].attempts, 2);
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn truncated_and_failed_requests_are_accounted_and_never_applied() {
+    for (status, finish) in [("500 Internal Server Error", "error"), ("200 OK", "length")] {
+        let (url, stop, server) = start_mock_response(status, move |_| {
+            reply("```python\ndef value(): return 1\n```", finish)
+        })
+        .unwrap();
+        let mut cfg = python_run_config("usage", url);
+        cfg.strategy = mlx_swarm::execution::Strategy::Single;
+        let result = swarm::execute_swarm(&cfg, "fix a.py", &[]).unwrap();
+        assert!(!result.applied && !result.solved);
+        assert_eq!(
+            fs::read_to_string(cfg.repo_root.join("a.py")).unwrap(),
+            "def value(): return 0\n"
+        );
+        let events = run_events(&cfg);
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|e| e.get("event").unwrap().as_str() == Some("inference"))
+            .collect();
+        assert_eq!(calls.len(), 1);
+        let call = calls[0];
+        assert_eq!(call.get("finish_reason").unwrap().as_str(), Some(finish));
+        assert_eq!(call.get("ok").unwrap().as_bool(), Some(false));
+        assert_eq!(call.get("reserved").unwrap().as_usize(), Some(1536));
+        assert_eq!(
+            call.get("tokens_estimated").unwrap().as_bool(),
+            Some(finish == "error")
+        );
+        assert_eq!(
+            call.get("completion_complete").unwrap().as_bool(),
+            Some(finish == "length")
+        );
+        assert_eq!(
+            call.get("completion_tokens").unwrap().as_usize(),
+            (finish == "length").then_some(44)
+        );
+        assert!(call.get("prompt_tokens").unwrap().as_usize().unwrap() > 0);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn cli_swap_limit_stops_before_any_oracle_or_server_access() {
+    let cfg = python_run_config("preflight", "127.0.0.1:1".into());
+    let out = Command::new(env!("CARGO_BIN_EXE_mlx-swarm"))
+        .args(["run", "--repo"])
+        .arg(&cfg.repo_root)
+        .args([
+            "--task",
+            "fix a.py",
+            "--offline",
+            "--strategy",
+            "legacy",
+            "--max-swap-mb",
+            "0",
+            "--no-planner-invariants",
+            "--visible-test-chars",
+            "64",
+            "--allow-test-edits",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("swap"));
+    let events = run_events(&cfg);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].get("allow_test_edits").unwrap().as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        events[0].get("no_planner_invariants").unwrap().as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        events[0].get("visible_test_chars").unwrap().as_usize(),
+        Some(64)
+    );
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn test_discovery_excludes_hidden_files_and_bounds_excerpts() {
+    let root = make_temp_git_repo("test-discovery");
+    fs::write(root.join("engine.rs"), "pub fn calculate() -> usize { 3 }").unwrap();
+    fs::write(
+        root.join("lib.rs"),
+        "mod engine;\n#[cfg(test)]\nmod tests { fn check() { assert_eq!(calculate(),3); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test_hidden.rs"),
+        "fn withheld() { calculate(); }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test_visible.rs"),
+        "fn visible() { calculate(); }",
+    )
+    .unwrap();
+    fs::write(root.join("test_other.rs"), "fn unrelated() { ignored(); }").unwrap();
+    let graph = RepoGraph::index(&root).unwrap();
+    let targets = ["engine.rs".into()];
+    let tests = graph.visible_tests(&root, &targets, 3600);
+    assert!(tests.contains("visible()") && tests.contains("assert_eq!"));
+    assert!(!tests.contains("withheld") && !tests.contains("unrelated"));
+    assert!(!graph.render_map(&targets, 3600).contains("withheld"));
+    assert!(graph.visible_tests(&root, &targets, 0).is_empty());
+    assert!(graph.visible_tests(&root, &targets, 50).chars().count() <= 50);
+    fs::remove_dir_all(root).unwrap();
 }

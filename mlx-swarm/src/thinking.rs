@@ -17,56 +17,36 @@ const TAG_PAIRS: &[(&str, &str)] = &[
 ];
 
 pub fn split_thinking(raw: &str) -> SplitOutput {
-    let mut reasoning_parts: Vec<String> = Vec::new();
-    let mut clean = String::with_capacity(raw.len());
-    let mut cursor = 0usize;
-
-    while cursor < raw.len() {
-        let rest = &raw[cursor..];
-        let mut earliest: Option<(usize, &str, &str)> = None;
-
-        for &(open, close) in TAG_PAIRS {
-            if let Some(pos) = rest.find(open) {
-                match earliest {
-                    None => earliest = Some((pos, open, close)),
-                    Some((best_pos, _, _)) if pos < best_pos => {
-                        earliest = Some((pos, open, close));
-                    }
-                    _ => {}
-                }
-            }
+    // Only consume consecutive leading blocks. A closer inside source cannot
+    // close a truncated reasoning prefix. Never scan the payload for tags.
+    let mut rest = raw.trim();
+    let mut parts = Vec::new();
+    while let Some(&(open, close)) = TAG_PAIRS.iter().find(|(open, _)| rest.starts_with(open)) {
+        let tail = &rest[open.len()..];
+        let boundary = [
+            "```",
+            "<<<FILE",
+            "<<<NEW_FILE",
+            "<<<SEARCH",
+            "### FILE:",
+            "=== FILE:",
+        ]
+        .iter()
+        .filter_map(|marker| tail.find(marker))
+        .min()
+        .unwrap_or(tail.len());
+        let (thought, next) = match tail[..boundary].split_once(close) {
+            Some((thought, _)) => (thought, &tail[thought.len() + close.len()..]),
+            None => (&tail[..boundary], &tail[boundary..]),
+        };
+        if !thought.trim().is_empty() {
+            parts.push(thought.trim());
         }
-
-        match earliest {
-            None => {
-                clean.push_str(rest);
-                break;
-            }
-            Some((rel_pos, open, close)) => {
-                clean.push_str(&rest[..rel_pos]);
-                let after_open = cursor + rel_pos + open.len();
-                let tail = &raw[after_open..];
-                if let Some(end_rel) = tail.find(close) {
-                    let thought = tail[..end_rel].trim();
-                    if !thought.is_empty() {
-                        reasoning_parts.push(thought.to_string());
-                    }
-                    cursor = after_open + end_rel + close.len();
-                } else {
-                    // Unclosed thinking block (e.g., hit max_tokens mid-thought)
-                    let thought = tail.trim();
-                    if !thought.is_empty() {
-                        reasoning_parts.push(thought.to_string());
-                    }
-                    break;
-                }
-            }
-        }
+        rest = next.trim_start();
     }
-
     SplitOutput {
-        reasoning: reasoning_parts.join("\n---\n"),
-        content: clean.trim().to_string(),
+        reasoning: parts.join("\n---\n"),
+        content: rest.to_string(),
     }
 }
 
@@ -84,7 +64,8 @@ mod tests {
 
     #[test]
     fn strips_qwen_think_tags() {
-        let raw = "<think>\nStep 1\n</think>\n<<<FILE: src/lib.rs\n<<<SEARCH\na\n===\nb\n>>>REPLACE";
+        let raw =
+            "<think>\nStep 1\n</think>\n<<<FILE: src/lib.rs\n<<<SEARCH\na\n===\nb\n>>>REPLACE";
         let split = split_thinking(raw);
         assert_eq!(split.reasoning, "Step 1");
         assert!(split.content.starts_with("<<<FILE: src/lib.rs"));
@@ -96,5 +77,38 @@ mod tests {
         let split = split_thinking(raw);
         assert_eq!(split.reasoning, "ran out of tokens while thinking...");
         assert_eq!(split.content, "");
+    }
+
+    #[test]
+    fn reasoning_is_only_a_prefix() {
+        for (open, close) in TAG_PAIRS {
+            for language in ["python", "rust"] {
+                let code =
+                    format!("```{language}\nx = \"{open}literal{close}\"\ny = \"{open}\"\n```");
+                assert_eq!(split_thinking(&code).content, code);
+                for prefix in [format!("{open}plan{close}"), format!("{open}plan")] {
+                    let parsed = split_thinking(&format!(" {prefix}\n{code}"));
+                    assert_eq!(parsed.reasoning, "plan");
+                    assert_eq!(parsed.content, code);
+                }
+            }
+        }
+        for marker in [
+            "<<<FILE: a",
+            "<<<NEW_FILE: a",
+            "### FILE: a",
+            "=== FILE: a",
+            "<<<SEARCH",
+        ] {
+            let code = format!("{marker}\nprint('</think>','<think>')");
+            assert_eq!(
+                split_thinking(&format!("<think>partial\n{code}")).content,
+                code
+            );
+        }
+        let raw = r#"{"text":"<think>literal</think>"}"#;
+        let parsed = split_thinking(&format!("<think>a</think> <thought>b</thought>{raw}"));
+        assert_eq!(parsed.content, raw);
+        assert_eq!(parsed.reasoning, "a\n---\nb");
     }
 }

@@ -52,6 +52,8 @@ pub struct MlxClient {
     pub(crate) worker: Option<usize>,
     pub(crate) attempt: usize,
     pub(crate) repair: bool,
+    pub(crate) baseline: Arc<str>,
+    pub(crate) visible_tests: Arc<str>,
     pub base_url: String,
     pub model: String,
     pub timeout_s: u64,
@@ -70,6 +72,8 @@ impl MlxClient {
             worker: None,
             attempt: 1,
             repair: false,
+            baseline: Arc::default(),
+            visible_tests: Arc::default(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             timeout_s,
@@ -236,22 +240,44 @@ impl MlxClient {
                     .is_some_and(|n| n > b.window.saturating_sub(reserved))
             });
             event.insert("overflow", overflow.into());
-            event.insert("ok", (result.is_ok() && !overflow).into());
+
             event.insert("usage", usage.cloned().unwrap_or(JsonValue::Null));
             event.insert("elapsed_ms", (t0.elapsed().as_millis() as u64).into());
-            let finish = result
+            let choice = result
                 .as_ref()
                 .ok()
-                .and_then(|v| {
-                    v.get("choices")?
-                        .get_index(0)?
-                        .get("finish_reason")?
-                        .as_str()
-                })
+                .and_then(|v| v.get("choices")?.get_index(0));
+            let finish = choice
+                .and_then(|v| v.get("finish_reason")?.as_str())
                 .unwrap_or("error");
+            let content = choice.and_then(|v| v.get("message")?.get("content")?.as_str());
+            let input = usage.and_then(|v| v.get("prompt_tokens")?.as_u64());
+            let output = usage.and_then(|v| v.get("completion_tokens")?.as_u64());
+            let settled = self.execution.settle(reserved, usage);
+            let complete = finish == "stop" && content.is_some_and(|s| !s.trim().is_empty());
+            event.insert("ok", (complete && !overflow && settled.is_ok()).into());
             event.insert("finish", finish.into());
+            event.insert("finish_reason", finish.into());
+            // Keep schema 2's estimated_tokens (prompt byte count) and raw
+            // usage intact. No response means completion size is unknown.
+            event.insert(
+                "prompt_tokens",
+                input.unwrap_or((system.len() + user.len()) as u64).into(),
+            );
+            event.insert(
+                "completion_tokens",
+                output
+                    .map(JsonValue::from)
+                    .or_else(|| content.map(|s| s.len().into()))
+                    .unwrap_or(JsonValue::Null),
+            );
+            event.insert(
+                "tokens_estimated",
+                (input.is_none() || output.is_none()).into(),
+            );
+            event.insert("completion_complete", output.is_some().into());
             self.execution.event("inference", event);
-            self.execution.settle(max_tokens_reserved, usage)?;
+            settled?;
             if overflow {
                 return Err("server reported context window overflow".into());
             }
@@ -324,6 +350,9 @@ impl MlxClient {
             ));
         }
 
+        if finish_reason != "stop" {
+            return Err(format!("truncated or incomplete MLX response (finish_reason={finish_reason}, max_tokens={max_tokens})"));
+        }
         Ok(ChatCompletion {
             content: split.content,
             reasoning: combined_reasoning,
@@ -448,7 +477,7 @@ impl MlxClient {
         order_milestones(out)
     }
 
-    /// Role 1: Architect Planner — produces a strict JSON contract before any code is edited.
+    /// Role 1: propose targets and advisory notes for unresolved tasks.
     pub fn plan_task(
         &self,
         task: &str,
@@ -459,7 +488,7 @@ impl MlxClient {
     ) -> Result<TaskPlan, String> {
         let sys = "You are a principal systems architect. Analyze the task and repository map, then output ONLY a single valid JSON object with exact keys:\n\
                    - \"target_files\": array of relative file paths to modify or create\n\
-                   - \"invariants\": array of 2-6 strict correctness, memory-safety, or API invariants\n\
+                   - \"invariants\": array of suggestions grounded in the original task, or an empty array\n\
                    - \"test_strategy\": concise 1-sentence verification plan\n\
                    - \"complexity\": \"low\" | \"medium\" | \"high\"\n\
                    Do not include markdown commentary outside the JSON object.";
@@ -596,9 +625,6 @@ impl MlxClient {
             max_tokens.min(384),
             Some(false),
         )?;
-        if comp.finish_reason == "length" {
-            return Err("caller check generation truncated".into());
-        }
         let content = if let Some(frame) = frame {
             let answer = region::extract_single_code_block(&comp.content).unwrap_or(comp.content);
             frame.wrap(&answer)?
@@ -625,7 +651,7 @@ impl MlxClient {
                    Never output explanations outside patch blocks.";
 
         let mut user = format!(
-            "Task: {task}\nTest strategy: {}\nInvariants:\n",
+            "Task: {task}\nAdvisory test strategy and notes (the original task takes priority): {}\n",
             plan.test_strategy
         );
         for inv in &plan.invariants {
@@ -638,14 +664,16 @@ impl MlxClient {
 
         let comp = self.role_chat("red_team", sys, &user, 0.2, max_tokens, Some(false))?;
         let default_file = file_snapshots.first().map(|(p, _)| p.as_str());
-        patch::parse_patches(&comp.content, default_file)
+        patch::parse_patch_content(&comp.content, default_file)
     }
 
     /// Builds the static KV-cache-aligned system prompt (F13):
-    /// Keeping task + invariants + lessons + repo_map + lsp + file snapshots inside `system`
+    /// Keeping the task, evidence and file snapshots inside `system`
     /// allows `mlx_lm.server` to reuse the KV cache across all N workers and repair turns
     /// (empirically verified 6.16 s -> 0.16 s).
+    #[allow(clippy::too_many_arguments)]
     fn build_static_system_prompt(
+        &self,
         role_header: &str,
         task: &str,
         plan: &TaskPlan,
@@ -662,13 +690,30 @@ impl MlxClient {
                  including missing inputs and error paths. Fail-closed checks must reject missing evidence.\n",
             );
         }
-        if !plan.invariants.is_empty() {
-            sys.push_str("\nMandatory invariants:\n");
-            for inv in &plan.invariants {
-                sys.push_str(&format!("- {inv}\n"));
-            }
-        }
         let mut sections = vec![Section::system("contract", sys, 0)];
+        if !self.baseline.is_empty() {
+            sections.push(Section::evidence(
+                "baseline",
+                format!(
+                    "\nBaseline failure (read-only output):\n{}\n",
+                    self.baseline
+                ),
+            ));
+        }
+        if !self.visible_tests.is_empty() {
+            sections.push(Section::evidence(
+                "visible_tests",
+                format!(
+                    "\nVisible tests (read-only evidence):\n{}\n",
+                    self.visible_tests
+                ),
+            ));
+        }
+        if !plan.invariants.is_empty() {
+            sections.push(Section::system("planner_notes",
+                format!("\nAdvisory notes (non-authoritative — original task specification overrides any conflict):\n- {}\n",
+                plan.invariants.join("\n- ")), 4));
+        }
         if let Some(lessons) = repo_lessons {
             if !lessons.trim().is_empty() {
                 sections.push(Section::system(
@@ -765,13 +810,13 @@ impl MlxClient {
             )
         } else {
             (
-                format!("You are a surgical systems programmer. Update `{target_rel_path}` to satisfy the task and all invariants.\n\
+                format!("You are a surgical systems programmer. Update `{target_rel_path}` to satisfy the original task.\n\
                     Output ONLY ONE fenced code block containing the COMPLETE updated content of `{target_rel_path}`.\n\
                     Do not omit any unchanged functions or imports. Do not output prose outside the code block."),
                 format!("\nOutput the complete updated `{target_rel_path}` inside a single fenced code block."),
             )
         };
-        let mut sys = Self::build_static_system_prompt(
+        let mut sys = self.build_static_system_prompt(
             &role_header,
             task,
             plan,
@@ -796,11 +841,6 @@ impl MlxClient {
             max_tokens,
             enable_thinking,
         )?;
-        if comp.finish_reason == "length" {
-            return Err(
-                "truncated whole-file output: return complete files without commentary".into(),
-            );
-        }
         if multi {
             let ops = region::parse_whole_files(&comp.content, file_snapshots)
                 .map_err(|e| format!("parse error: {e}"))?;
@@ -858,7 +898,7 @@ impl MlxClient {
             reg.context_before, reg.editable_text, reg.context_after
         );
         let snapshots = vec![(reg.file_path.clone(), region_view)];
-        let mut sys = Self::build_static_system_prompt(
+        let mut sys = self.build_static_system_prompt(
             &role_header,
             task,
             plan,
@@ -883,9 +923,6 @@ impl MlxClient {
             max_tokens,
             enable_thinking,
         )?;
-        if comp.finish_reason == "length" {
-            return Err("truncated region".into());
-        }
         let replacement = region::extract_single_code_block(&comp.content)
             .map_err(|e| format!("parse error: {e}"))?;
         let spliced = region::splice_region(base_content, reg, &replacement)?;
@@ -933,7 +970,7 @@ Repeat the full block for every change. Use only paths from the target files.",
         }
 
         // F13: Static context in `system`, dynamic worker/repair state in `user`
-        let mut sys = Self::build_static_system_prompt(
+        let mut sys = self.build_static_system_prompt(
             &role_header,
             task,
             plan,
@@ -965,14 +1002,11 @@ Repeat the full block for every change. Use only paths from the target files.",
             max_tokens,
             enable_thinking,
         )?;
-        if comp.finish_reason == "length" {
-            return Err("truncated patch: use fewer unchanged context lines".into());
-        }
         let default_file = match file_snapshots {
             [(path, _)] => Some(path.as_str()),
             _ => None,
         };
-        let ops = patch::parse_patches(&comp.content, default_file)
+        let ops = patch::parse_patch_content(&comp.content, default_file)
             .map_err(|e| format!("parse error: {e}"))?;
         for op in &ops {
             let (_, base) = file_snapshots
@@ -1003,7 +1037,7 @@ Repeat the full block for every change. Use only paths from the target files.",
         oracle_summary: &str,
         max_tokens: usize,
     ) -> Result<AuditVerdict, String> {
-        let sys = "You are a strict adversarial code auditor. For each veto give a concrete input, expected and actual behavior or a specific affected line and broken contract. Inspect the git diff against the task and invariants for bugs, race conditions, undefined behavior, regressions, or incomplete fixes.\n\
+        let sys = "You are a strict adversarial code auditor. For each veto give a concrete input, expected and actual behavior or a specific affected line and broken contract. Inspect the git diff against the original task for bugs, race conditions, undefined behavior, regressions, or incomplete fixes.\n\
                    Output ONLY valid RFC 8259 JSON with exact keys:\n\
                    - \"approved\": boolean (true only if safe to merge)\n\
                    - \"risk_level\": \"low\" | \"medium\" | \"high\"\n\
@@ -1011,7 +1045,7 @@ Repeat the full block for every change. Use only paths from the target files.",
 
         let mut user = format!("Task: {task}\nOracle status: {oracle_summary}\n");
         if !invariants.is_empty() {
-            user.push_str("\nInvariants:\n");
+            user.push_str("\nAdvisory notes only (the original task takes priority):\n");
             for inv in invariants {
                 user.push_str(&format!("- {inv}\n"));
             }
@@ -1019,9 +1053,6 @@ Repeat the full block for every change. Use only paths from the target files.",
         user.push_str(&format!("\nUnified diff to audit:\n```diff\n{diff}\n```"));
 
         let comp = self.role_chat("audit", sys, &user, 0.0, max_tokens, Some(false))?;
-        if comp.finish_reason == "length" {
-            return Err("truncated auditor verdict".into());
-        }
         let parsed = json::parse_first_object(&comp.content)
             .or_else(|_| json::parse_first_object(&escape_backtick_quotes_in_json(&comp.content)))
             .map_err(|e| format!("Adversarial auditor did not return valid JSON: {e}"))?;

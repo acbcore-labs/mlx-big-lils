@@ -13,10 +13,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MLX_SERVER="$ROOT_DIR/mlx-2b-bench/.venv/bin/mlx_lm.server"
+MLX_SERVER=("$ROOT_DIR/mlx-2b-bench/.venv/bin/python" -B "$ROOT_DIR/scripts/swarm_server.py")
 
-if [[ ! -x "$MLX_SERVER" ]]; then
-  echo "error: mlx_lm.server not found at $MLX_SERVER" >&2
+if [[ ! -x "${MLX_SERVER[0]}" ]]; then
+  echo "error: local MLX environment not found" >&2
   exit 1
 fi
 
@@ -66,7 +66,7 @@ unset HF_HUB_ENABLE_HF_TRANSFER || true
 
 # Check whether mlx_lm.server supports --prompt-cache-size
 CACHE_ARGS=()
-if "$MLX_SERVER" --help 2>&1 | grep -q -- "--prompt-cache-size"; then
+if "${MLX_SERVER[@]}" --help 2>&1 | grep -q -- "--prompt-cache-size"; then
   CACHE_ARGS=(--prompt-cache-size "$PROMPT_CACHE_SIZE")
 fi
 
@@ -82,12 +82,12 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Starting Deep Tier ($DEEP_MODEL) on 127.0.0.1:${DEEP_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
-"$MLX_SERVER" --model "$DEEP_MODEL" --host 127.0.0.1 --port "$DEEP_PORT" "${CACHE_ARGS[@]}" &
+"${MLX_SERVER[@]}" --model "$DEEP_MODEL" --host 127.0.0.1 --port "$DEEP_PORT" "${CACHE_ARGS[@]}" &
 PIDS+=($!)
 
 if [[ "$SINGLE_TIER" -eq 0 ]]; then
   echo "Starting Fast Tier ($FAST_MODEL) on 127.0.0.1:${FAST_PORT} [HF_HUB_OFFLINE=$HF_HUB_OFFLINE]..."
-  "$MLX_SERVER" --model "$FAST_MODEL" --host 127.0.0.1 --port "$FAST_PORT" "${CACHE_ARGS[@]}" &
+  "${MLX_SERVER[@]}" --model "$FAST_MODEL" --host 127.0.0.1 --port "$FAST_PORT" "${CACHE_ARGS[@]}" &
   PIDS+=($!)
 fi
 

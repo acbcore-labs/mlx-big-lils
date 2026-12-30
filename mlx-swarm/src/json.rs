@@ -582,7 +582,8 @@ mod tests {
 
     #[test]
     fn roundtrip_complex_json() {
-        let raw = r#"{"ok":true,"n":-42.5,"arr":[1,"hi\n\"there\"",null,"\u2713"],"nested":{"a":1}}"#;
+        let raw =
+            r#"{"ok":true,"n":-42.5,"arr":[1,"hi\n\"there\"",null,"\u2713"],"nested":{"a":1}}"#;
         let parsed = parse(raw).unwrap();
         assert_eq!(parsed.get("ok").unwrap().as_bool(), Some(true));
         assert_eq!(parsed.get("n").unwrap().as_f64(), Some(-42.5));

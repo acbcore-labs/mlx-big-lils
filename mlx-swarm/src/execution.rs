@@ -40,6 +40,7 @@ struct Usage {
     prompt: u64,
     cached: u64,
     peak_mb: Option<u64>,
+    start_swap_mb: Option<u64>,
     events: Vec<J>,
     jev_calls: usize,
     jev_stopped: bool,
@@ -74,6 +75,15 @@ impl Execution {
         fields.insert("event", kind.into());
         fields.insert("ms", (self.start.elapsed().as_millis() as u64).into());
         self.usage.lock().unwrap().events.push(fields);
+    }
+
+    pub fn preflight_swap(&self, limit: Option<u64>) -> Result<(), String> {
+        let used = swap_used_mb();
+        self.usage.lock().unwrap().start_swap_mb = used;
+        if let Some(mb) = used.filter(|mb| *mb >= 4096) {
+            eprintln!("Warning: {mb} MiB of swap in use. Close memory-heavy applications before running MLX.");
+        }
+        check_swap(used, limit)
     }
 
     /// Shared by every worker, replan and milestone. Leave the last two calls
@@ -192,6 +202,7 @@ impl Execution {
         strategy: Strategy,
         result: &Result<SwarmOutcome, String>,
     ) -> Result<(), String> {
+        let end_swap_mb = swap_used_mb();
         let u = self.usage.lock().unwrap();
         let mut obj = J::from_pairs([
             ("id", id.into()),
@@ -206,6 +217,14 @@ impl Execution {
                 ]),
             ),
             ("schema", 2usize.into()),
+            // Keep integration_review and decision adjacent at the end of the receipt.
+            (
+                "swap_used_mb",
+                J::from_pairs([
+                    ("start", u.start_swap_mb.map(J::from).unwrap_or(J::Null)),
+                    ("end", end_swap_mb.map(J::from).unwrap_or(J::Null)),
+                ]),
+            ),
             ("jev_calls", u.jev_calls.into()),
             ("jev_circuit_open", u.jev_stopped.into()),
             ("prompt_complete", (!u.missing_prompt).into()),
@@ -242,6 +261,63 @@ impl Execution {
             obj.to_json_pretty().as_bytes(),
         )
     }
+}
+
+fn check_swap(used: Option<u64>, limit: Option<u64>) -> Result<(), String> {
+    if let Some(max) = limit {
+        let used = used.ok_or("cannot measure swap for --max-swap-mb")?;
+        if used >= max {
+            return Err(format!(
+                "swap limit reached ({used} MiB used, limit {max} MiB)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_swap(raw: &str) -> Option<u64> {
+    let value = raw
+        .split_once("used")?
+        .1
+        .trim_start()
+        .strip_prefix('=')?
+        .split_whitespace()
+        .next()?;
+    let scale = match value.as_bytes().last()? {
+        b'K' => 1.0 / 1024.0,
+        b'M' => 1.0,
+        b'G' => 1024.0,
+        _ => return None,
+    };
+    let mb = value[..value.len() - 1].parse::<f64>().ok()? * scale;
+    (mb.is_finite() && mb >= 0.0).then_some(mb as u64)
+}
+
+#[cfg(target_os = "macos")]
+fn swap_used_mb() -> Option<u64> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("vm.swapusage")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_swap(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn swap_used_mb() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |name: &str| {
+        info.lines()
+            .find_map(|s| s.strip_prefix(name))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    Some(kb("SwapTotal:")?.checked_sub(kb("SwapFree:")?)? / 1024)
 }
 
 #[cfg(target_os = "macos")]
@@ -291,6 +367,20 @@ fn host_memory_mb() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swap_is_used_memory_and_explicit_guards_fail_closed() {
+        let used = parse_swap(
+            "vm.swapusage: total = 8192.00M  used = 4096.75M  free = 4095.25M  (encrypted)",
+        );
+        assert_eq!(used, Some(4096));
+        assert_eq!(parse_swap("used = 1.5G"), Some(1536));
+        assert_eq!(parse_swap("used = NaNM"), None);
+        assert!(check_swap(used, Some(4096)).is_err());
+        assert!(check_swap(None, Some(4096)).is_err());
+        assert!(check_swap(used, Some(4097)).is_ok());
+        assert!(check_swap(None, None).is_ok());
+    }
+
     #[test]
     fn deadline_cannot_restart_with_a_new_stage() {
         let mut e = Execution::new(Limits {

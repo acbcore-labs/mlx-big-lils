@@ -92,7 +92,10 @@ pub fn serve_daemon(cfg: SwarmConfig, socket_path: &Path) -> Result<(), String> 
             Err(e) => {
                 let err_resp = JsonValue::from_pairs([
                     ("ok", JsonValue::from(false)),
-                    ("error", JsonValue::from(format!("invalid JSON request: {e}"))),
+                    (
+                        "error",
+                        JsonValue::from(format!("invalid JSON request: {e}")),
+                    ),
                 ]);
                 let _ = writeln!(stream, "{}", err_resp.to_json_string());
                 continue;
@@ -182,7 +185,9 @@ pub fn serve_daemon(cfg: SwarmConfig, socket_path: &Path) -> Result<(), String> 
                     }
                 } else {
                     (
-                        error_json("daemon started without --lsp; restart with --lsp to enable warm hover"),
+                        error_json(
+                            "daemon started without --lsp; restart with --lsp to enable warm hover",
+                        ),
                         false,
                     )
                 }

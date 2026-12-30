@@ -31,7 +31,7 @@ User Task + Target Repo
        │
        ├─ Stage 0.5: Baseline Oracle Check in ephemeral worktree (records baseline test count)
        │
-       ├─ Stage 1: Architect Planner (Deep tier) -> strict JSON contract (target_files, invariants)
+       ├─ Stage 1: Resolve one clear target or ask the planner for targets and advisory notes
        │           Optional Headless LSP type hover enrichment (--lsp)
        │
        ├─ Stage 2: Optional Red-Team TDD (--tdd) -> separate red and green test worktrees
@@ -48,7 +48,7 @@ User Task + Target Repo
        ├─ Stage 4.5: Mechanical Pins Verification (`ProposedPatch` -> `VerifiedPatch`)
        │             [1] Real Oracle  [2] Scope Lock  [3] Protected Paths  [4] Test Preservation
        │
-       ├─ Stage 5: Fail-Closed Adversarial Auditor (Deep tier reviews diff vs invariants)
+       ├─ Stage 5: Fail-Closed Adversarial Auditor (Deep tier reviews diff against the original task)
        │
        ├─ Stage 5.5: Post-Audit / Post-Jev-Reject 1-Turn Deep Repair Loop (v0.5.0)
        │             If a pin-verified candidate is Vetoed by Auditor or Rejected by Jev,
@@ -70,10 +70,10 @@ See [adaptive execution](ADAPTIVE.md) for the alternative scheduling policies, b
 No model output is ever trusted directly. A patch must traverse three Rust types before `--apply` can touch your working tree:
 
 1. **`ProposedPatch`**: Raw diff + touched paths + oracle output produced inside a worker worktree.
-2. **`VerifiedPatch`**: Constructed **only** by `finalize::verify_mechanical_pins`, which enforces **4 Mechanical Pins**:
+2. **`VerifiedPatch`**: The finalizer checks four conditions.
    - **Pin 1 (`real_oracle`)**: `oracle_passed == true`, `oracle_kind != Unchecked`, and diff is non-empty. Passing `--oracle true` or running on a repo with no detectable build/test system fails closed immediately.
-   - **Pin 2 (`scope`)**: When `--file` is specified, every modified path must be inside the requested file set.
-   - **Pin 3 (`protected_path`)**: Blocks modifications to sensitive or infrastructure paths (`.env`, `.env.*`, `.git/`, `.mlx-swarm/`, `.github/`, `.cargo/config*`).
+   - **Pin 2 (`scope`)**: Every modified path must belong to the nonempty explicit or resolved target set, including whitespace-only changes. Deep runs check each stage and the cumulative change.
+   - **Pin 3 (`protected_path`)**: Protects test files unless `--allow-test-edits` is set. Always blocks sensitive or infrastructure paths (`.env`, `.env.*`, `.git/`, `.mlx-swarm/`, `.github/`, `.cargo/config*`).
    - **Pin 4 (`test_preservation`)**: Compares `tests_after` against `tests_before` (from Stage 0.5 baseline oracle) and rejects patches that silently delete tests to make the suite pass.
 3. **`ApprovedPatch`**: Constructed **only** by `finalize::approve_patch(verified, audit)`:
    - `AuditOutcome::Approved(_)` -> **Allowed** (unless Jev returned `MergeDecision::Reject`).
@@ -160,14 +160,14 @@ Each coordinator or worker uses a separate persistent Jev handle. Requests skip 
 
 ## v0.6 context admission and recovery
 
-The Rust orchestrator owns tools and selects one edit contract per call. Every MLX role builds a fresh system and user message. The client runs admission before reserving completion tokens or sending HTTP. Legacy requests retain their existing prompts. Bounded requests estimate one token per UTF-8 content byte and reserve the larger of 512 tokens and 10% of the configured window, rounded up, for framing and estimation uncertainty. The request's generation ceiling is reserved in the admission calculation independently of run-wide completion accounting.
+The Rust orchestrator owns tools and selects one edit contract per call. Every MLX role builds a fresh system and user message. The client runs admission before reserving completion tokens or sending HTTP. The default bounded policy estimates one token per UTF-8 content byte and reserves the larger of 512 tokens and 10% of the configured window, rounded up, for framing and estimation uncertainty. The request's generation ceiling is reserved in the admission calculation independently of run-wide completion accounting.
 
-Required task, scope, invariants, source, output instructions and active failure evidence take precedence. Optional dependency and LSP context precedes lessons, then peer notes. The builder selects complete lines and leaves up to 3,584 bytes for dynamic strategy and recovery content before filling the static prefix. A larger required diagnostic can displace optional context. Prefix changes are expected when the edit mode, source region or retrieved evidence changes. Cache hits depend on the serving backend.
+The original task, source, output instructions and active repair evidence take precedence. The baseline diagnostic and visible test excerpts come next, ahead of dependency and LSP context, advisory notes, lessons and peer feedback. The builder selects complete lines and leaves up to 3,584 bytes for dynamic strategy and recovery content before filling the static prefix. A larger required diagnostic can displace optional context. Prefix changes are expected when the edit mode, source region or retrieved evidence changes. Cache hits depend on the serving backend.
 
 The oracle continues draining both pipes with a 256 KiB limit per stream, retaining head and tail. Verification uses bounded captured evidence independently of the shorter repair diagnostic. Bounded prompts prioritize previous hunks that match reported files or identifiers. Audit always receives the complete diff or fails admission. A single-target edit can retry admission with a structural region, then route from Fast to Deep. Exhaustion produces a recorded rejection with no charge for an unsent request.
 
-Bounded recovery tracks exact diffs with normalized diagnostic signatures. It retains the strongest failure by category, error count and reported test count. A repeated pair or two successive comparisons without improvement stops a Deep branch. Format correction is allowed once. Fast failures leave a Deep opportunity when permitted by the attempt budget. Post-veto repair has one turn. An identical candidate preserves the previous rejection, even under the legacy recovery policy.
+Every strategy stops a worker that repeats a failed Git diff before rerunning the oracle. Bounded recovery also tracks normalized diagnostic signatures. It retains the strongest failure by category, error count and reported test count. A repeated pair or two successive comparisons without improvement stops a Deep branch. Format correction is allowed once. Fast failures leave a Deep opportunity when permitted by the attempt budget. Post-veto repair has one turn. An identical candidate preserves the previous rejection, even under the legacy recovery policy.
 
-Verified handoffs create a fresh scratchpad per stage and replan. Only successful staged checkpoints carry forward. The JSON handoff records dependencies, tree, actual paths, estimated changed declarations, acceptance criteria, invariants, oracle fingerprint and remaining obligations. Symbol attribution is heuristic. Full integration replay, stage oracles, applicable challenges, pins and cumulative review remain authoritative. Repository lessons require an approved application.
+Verified handoffs create a fresh scratchpad per stage and replan. Only successful staged checkpoints carry forward. The JSON handoff records dependencies, tree, actual paths, estimated changed declarations, acceptance criteria, invariants, oracle fingerprint and remaining obligations. Symbol attribution is heuristic. Full integration replay, stage oracles, applicable challenges, pins and cumulative review remain authoritative. Automatic repository lessons require an applied change with explicit audit approval.
 
 Version 2 run reports add per-call roles, model profiles, token estimates, section reductions, usage completeness, candidate fingerprints, checkpoint and final decision events. Fingerprints support comparisons only. Keep reports private as they can include source excerpts. See the [qualification record](V06_QUALIFICATION.md).

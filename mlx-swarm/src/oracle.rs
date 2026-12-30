@@ -312,7 +312,13 @@ pub fn extract_test_count(text: &str) -> Option<usize> {
     }
 }
 
-/// Deterministic structured error extraction for repair prompts (replaces noisy LLM compression).
+/// Bound baseline evidence separately from the repository map.
+pub fn baseline_tail(raw: &str) -> String {
+    let mut tail: Vec<_> = raw.trim_end().lines().rev().take(60).collect();
+    tail.reverse();
+    truncate_tail(&tail.join("\n"), 2400)
+}
+
 pub fn extract_repair_diagnostic(raw: &str, max_chars: usize) -> String {
     // Short diagnostics already fit. Filtering them can drop the actual
     // assertion values, compiler source lines and suggested fixes.
@@ -421,6 +427,15 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_preserves_the_tail_and_bounds_unicode() {
+        let raw = format!("{}last failure", "line\n".repeat(100));
+        assert_eq!(baseline_tail(&raw).lines().count(), 60);
+        let raw = format!("{}error", "字".repeat(5000));
+        assert_eq!(baseline_tail(&raw).chars().count(), 2400);
+        assert!(baseline_tail(&raw).ends_with("error"));
+    }
 
     #[test]
     fn preserves_both_ends_and_caps_markers() {

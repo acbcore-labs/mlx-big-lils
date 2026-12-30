@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 export HF_HUB_OFFLINE=1
 unset JEV_API_KEY
 profile=${1:-solo-9b}
+mode=${2:-full}
 case "$profile" in
   solo-9b) model=mlx-community/Qwen3.5-9B-MLX-4bit ;;
   solo-12b) model=mlx-community/gemma-4-12b-it-4bit ;;
@@ -13,13 +14,20 @@ case "$profile" in
 esac
 port=${MLX_DEEP_PORT:-18768}
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || exit 2
-flags="--deep-url 127.0.0.1:$port --fast-url 127.0.0.1:$port --apply --offline --no-planner --no-auto-tier --workers 2 --max-repairs 2 --budget-seconds 90 --budget-tokens 2048"
+flags="--deep-url 127.0.0.1:$port --fast-url 127.0.0.1:$port --apply --offline"
+# Withhold file paths only when both strategies can ask the planner for targets.
+field_suite=""
+case "$mode" in
+  field|field-replay) field_suite=$mode ;;
+  *) flags+=" --no-planner" ;;
+esac
+flags+=" --no-auto-tier --workers 2 --max-repairs 2 --budget-seconds 90 --budget-tokens 2048"
 single="single:--strategy single --no-auditor $flags"
 adaptive="adaptive:--strategy adaptive --no-auditor $flags"
 timeout=100
 check_args=(--suite benchmarks/pilot-24)
 window=""
-case "${2:-full}" in
+case "$mode" in
   v06-*)
     window=16384
     capability=standard
@@ -53,6 +61,8 @@ case "${2:-full}" in
       *) echo "Unknown v0.6 experiment" >&2; exit 2 ;;
     esac ;;
 
+  field|field-replay)
+    args=(--discover --arm "$single" --arm "$adaptive") ;;
   full) args=(--slice 24 --arm "$single" --arm "$adaptive") ;;
   reverse) args=(--slice 24 --arm "$adaptive" --arm "$single") ;;
   callers) args=(--tasks py_07,cpp_07,rs_07 --arm "$single" --arm "caller:--strategy single --no-auditor --caller-check $flags") ;;
@@ -71,17 +81,21 @@ case "${2:-full}" in
              --arm "adaptive_repair:--strategy adaptive --audit-policy repair $flags"
              --arm "adaptive_caller:--strategy adaptive --audit-policy gate --caller-check-mode advisory $flags")
     fi ;;
-  *) echo "Expected full, reverse, callers, smoke, observe, policies or policy-smoke" >&2; exit 2 ;;
+  *) echo "Expected field, field-replay, full, reverse, callers, smoke, observe, policies or policy-smoke" >&2; exit 2 ;;
 esac
 if [[ ${3:-} == --dry-run ]]; then
   printf '%s\n' "$profile" "${args[@]}"
   exit 0
 fi
-if [[ ${2:-} == v06-* ]]; then
+if [[ $mode == v06-* || -n $field_suite ]]; then
   [[ ${3:-} == --wall-power ]] && pmset -g batt | grep -q 'AC Power' || { echo "Manual wall power required" >&2; exit 2; }
   shift
 fi
 if (( $# > 2 )); then echo "Unexpected argument" >&2; exit 2; fi
+if [[ $mode == field && ! -f benchmarks/field-12/local/suite/manifest.json ]]; then
+  echo "Run make field-prepare first" >&2
+  exit 2
+fi
 if nc -z 127.0.0.1 "$port" 2>/dev/null; then
   echo "Port $port already in use. Set MLX_DEEP_PORT to a free port." >&2
   exit 1
@@ -90,12 +104,21 @@ fi
 mkdir -p .mlx-swarm/experiments
 dest=$(mktemp -d ".mlx-swarm/experiments/$profile.XXXXXXXX")
 echo "Experiment directory: $dest"
+if [[ -n $field_suite ]]; then
+  if [[ $mode == field ]]; then
+    python3 benchmarks/field-12/restrict.py "$dest/$mode"
+  else
+    python3 benchmarks/field-12/replay.py --stage "$dest/$mode"
+  fi
+  check_args=(--suite "$dest/$mode")
+  args+=(--suite "$dest/$mode")
+fi
 printf '{"profile":"%s","deep_model":"%s","prompt_cache_size":2,"port":%s}\n' \
   "$profile" "$model" "$port" > "$dest/models.json"
 if [[ -n ${window:-} ]]; then
   mlx-2b-bench/.venv/bin/python -B scripts/validate_profile.py "$model" "$window" "$dest/models.json"
 fi
-mlx-2b-bench/.venv/bin/mlx_lm.server --host 127.0.0.1 --port "$port" \
+mlx-2b-bench/.venv/bin/python -B scripts/swarm_server.py --host 127.0.0.1 --port "$port" \
   --model "$model" --prompt-cache-size 2 > "$dest/server.log" 2>&1 &
 pid=$!
 stop_model() {
@@ -110,7 +133,11 @@ for ((i=0; i<90; i++)); do
   sleep 1
 done
 if ((i==90)); then echo "MLX startup timed out" >&2; exit 1; fi
-python3 -u benchmarks/pilot-24/run_pilot.py --server-metadata "$dest/models.json" \
-  --out-dir "$dest/results" --timeout "$timeout" "${args[@]}"
+if [[ $mode == field && -n ${FIELD_RESUME:-} ]]; then
+  python3 -u benchmarks/field-12/resume.py "$FIELD_RESUME" "$dest" --wall-power
+else
+  python3 -u benchmarks/pilot-24/run_pilot.py --server-metadata "$dest/models.json" \
+    --out-dir "$dest/results" --timeout "$timeout" "${args[@]}"
+fi
 python3 benchmarks/pilot-24/check_results.py "$dest/results" "${check_args[@]}"
 cat "$dest/results/SCORECARD.md"

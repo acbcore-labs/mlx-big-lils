@@ -65,7 +65,11 @@ fn print_usage() {
          \x20 --tdd                 Enable Red-Team Test Engineer stage\n\
          \x20 --caller-check        Generate a standalone caller regression (Python/Rust/C++)\n\
          \x20 --lsp                 Enable Headless LSP type grounding\n\
-         \x20 --no-planner          Skip Architect Planner (requires --file)\n\
+         \x20 --no-planner          Skip planning (supply files or a unique symbol)\n\
+         \x20 --no-planner-invariants  Omit advisory planner notes\n\
+         \x20 --allow-test-edits    Permit test files within the selected scope\n\
+         \x20 --visible-test-chars <N>  Test evidence cap (3600, 0 disables)\n\
+         \x20 --max-swap-mb <N>     Refuse startup at or above N MiB swap used\n\
          \x20 --audit-policy MODE  off | observe (nonblocking) | gate | repair (default)\n\
          \x20 --caller-check-mode MODE  off | advisory (allow inconclusive base) | required\n\
          \x20 --no-auditor          Skip Adversarial Auditor gate\n\
@@ -156,6 +160,10 @@ struct ParsedArgs {
     tdd: bool,
     lsp: bool,
     no_planner: bool,
+    no_planner_invariants: bool,
+    allow_test_edits: bool,
+    visible_test_chars: Option<usize>,
+    max_swap_mb: Option<u64>,
     audit_policy: Option<String>,
     caller_mode: Option<String>,
     no_auditor: bool,
@@ -206,6 +214,10 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         tdd: false,
         lsp: false,
         no_planner: false,
+        no_planner_invariants: false,
+        allow_test_edits: false,
+        visible_test_chars: None,
+        max_swap_mb: None,
         audit_policy: None,
         caller_mode: None,
         no_auditor: false,
@@ -344,6 +356,22 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--caller-check" => p.caller_check = true,
             "--tdd" => p.tdd = true,
             "--no-planner" => p.no_planner = true,
+            "--no-planner-invariants" => p.no_planner_invariants = true,
+            "--allow-test-edits" => p.allow_test_edits = true,
+            "--visible-test-chars" => {
+                p.visible_test_chars = Some(
+                    next_val(&mut i, flag)?
+                        .parse()
+                        .map_err(|_| "invalid test evidence cap")?,
+                )
+            }
+            "--max-swap-mb" => {
+                p.max_swap_mb = Some(
+                    next_val(&mut i, flag)?
+                        .parse()
+                        .map_err(|_| "invalid swap limit")?,
+                )
+            }
             "--audit-policy" => p.audit_policy = Some(next_val(&mut i, flag)?),
             "--caller-check-mode" => p.caller_mode = Some(next_val(&mut i, flag)?),
             "--no-auditor" => p.no_auditor = true,
@@ -441,6 +469,12 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     }
     if p.lsp {
         cfg.enable_lsp = true;
+    }
+    cfg.no_planner_invariants |= p.no_planner_invariants;
+    cfg.allow_test_edits |= p.allow_test_edits;
+    cfg.max_swap_mb = p.max_swap_mb.or(cfg.max_swap_mb);
+    if let Some(cap) = p.visible_test_chars {
+        cfg.visible_test_chars = cap;
     }
     if p.no_planner {
         cfg.enable_planner = false;
@@ -564,6 +598,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
     let p = parse_flags(args)?;
     let cfg = build_config(&p)?;
     let task = p.task.ok_or("missing --task <DESC>")?;
+    cfg.execution.preflight_swap(cfg.max_swap_mb)?;
     let graph = RepoGraph::index(&cfg.repo_root)?;
     let map = graph.render_map_for_task(&task, &p.files, cfg.repo_map_chars);
     let mem = RepoMemory::open(&cfg.repo_root)?;
@@ -583,7 +618,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
     println!("Target files: {:?}", plan.target_files);
     println!("Complexity:   {}", plan.complexity);
     println!("Test plan:    {}", plan.test_strategy);
-    println!("Invariants:");
+    println!("Advisory planner notes");
     for inv in &plan.invariants {
         println!("  - {inv}");
     }

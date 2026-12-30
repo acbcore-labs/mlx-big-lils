@@ -197,6 +197,9 @@ impl RepoGraph {
         if !cone.is_empty() {
             out.push_str("# 1-Hop Dependency Cone\n");
             for rel in &cone {
+                if crate::intelligence::hidden_test(rel) {
+                    continue;
+                }
                 if let Some(idx) = self.files.get(rel) {
                     if !append_file_summary(idx, &mut out, max_chars) {
                         return out;
@@ -211,7 +214,9 @@ impl RepoGraph {
             .files
             .iter()
             .filter(|(rel, _)| {
-                !focus_set.contains(rel.as_str()) && !cone_set.contains(rel.as_str())
+                !focus_set.contains(rel.as_str())
+                    && !cone_set.contains(rel.as_str())
+                    && !crate::intelligence::hidden_test(rel)
             })
             .map(|(_, idx)| (score_file_relevance(idx, &query_tokens), idx))
             .collect();

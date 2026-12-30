@@ -150,7 +150,7 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | Flag | Default | Description |
 |---|---|---|
 | `--repo <DIR>` | `.` (`$SWARM_REPO`) | Target git repository path |
-| `--file <REL>` | *(planner picks)* | Focus file relative to repo root (repeatable) |
+| `--file <REL>` | automatic | Restrict edits to this repo-relative path (repeatable) |
 | `--task <DESC>` | `$SWARM_TASK` | Natural-language task specification |
 | `--oracle <CMD>` | *(auto-detected)* | Shell command returning 0 on pass; fails closed if none detected or no-op |
 | `--edit-mode <MODE>` | `auto` | `auto` \| `whole` \| `region` \| `patch` |
@@ -177,8 +177,12 @@ See the [adaptive guide](ADAPTIVE.md) for JSON equivalents, hardware limits, sta
 | `--caller-check` | `false` | Run a temporary standalone caller regression for Python, Rust or C++ (single stage) |
 | `--tdd` | `false` | Require generated tests to fail on base and pass on candidate |
 | `--lsp` | `false` | Enable Headless LSP type-hover context injection |
-| `--no-planner` | `false` | Skip Stage 1 Architect Planner (requires `--file`) |
-| `--no-auditor` | `false` | Skip Stage 5 Adversarial Auditor gate |
+| `--no-planner` | `false` | Skip planning. Supply target files or name one unambiguous path or symbol |
+| `--no-auditor` | `false` | Skip the auditor and automatic lesson capture |
+| `--no-planner-invariants` | `false` | Omit planner suggestions from worker prompts |
+| `--allow-test-edits` | `false` | Allow edits to test files within the resolved scope |
+| `--visible-test-chars <N>` | `3600` | Limit visible test excerpts across all files. Zero omits the excerpts |
+| `--max-swap-mb <N>` | unset | Refuse startup when swap usage reaches N MiB or cannot be measured |
 | `--offline` | `false` | Force offline deterministic judge (ignore Jev key) |
 | `--apply` | `false` | Apply winning diff to repo under OS `flock` if approved |
 
@@ -257,7 +261,7 @@ Every run writes:
 2. **Keep `--thinking off` for Workers**: Enabling worker reasoning tokens burns 500–1,500 tokens per attempt without improving compile-verified pass rate on 2B–12B models. Keep thinking `off` and spend those tokens on real compiler repair turns instead.
 3. **Use `--quorum 1` with `--workers 3..4`**: On single-GPU Apple Silicon, MLX serializes requests across workers. `--quorum 1` cancels remaining workers the instant one passes the oracle, cutting wall-clock time dramatically.
 4. **Bound KV Cache RAM**: `scripts/start_servers.sh` defaults to `MLX_PROMPT_CACHE_SIZE=4`. If you are tight on RAM, launch with `MLX_PROMPT_CACHE_SIZE=2 ./scripts/start_servers.sh wifi-12b`.
-5. **Pass `--file` + `--no-planner` When You Already Know the Target**: Saves one full Deep-tier round-trip (5–10s) and activates Mechanical Pin #2 (strict scope lock).
+5. **Use `--file` to narrow scope.** One explicit file skips the planner. The scope check also runs when the swarm selects the targets.
 
 ## Bounded context and recovery
 
@@ -275,7 +279,7 @@ For a solo 2B server on the Deep endpoint add `--deep-profile compact --deep-con
 
 | CLI option | JSON field | Default | Choices |
 |---|---|---|---|
-| `--context-policy` | `context_policy` | legacy | legacy, bounded |
+| `--context-policy` | `context_policy` | bounded | legacy, bounded |
 | `--recovery-policy` | `recovery_policy` | legacy | legacy, bounded |
 | `--handoff-policy` | `handoff_policy` | legacy | legacy, verified |
 | `--fast-profile` | `fast_profile` | auto | auto, legacy, compact, standard |
@@ -283,7 +287,7 @@ For a solo 2B server on the Deep endpoint add `--deep-profile compact --deep-con
 | `--fast-context-tokens` | `fast_context_tokens` | 8192 | Integer above 512 |
 | `--deep-context-tokens` | `deep_context_tokens` | 16384 | Integer above 512 |
 
-CLI values override the config. Under bounded admission, `auto` recognizes the supported Qwen3.5 2B and 9B and Gemma 4 12B model identifiers. Unknown identifiers, including `default_model`, retain legacy capability selection. Select the profile explicitly when using an alias. Endpoint windows must fit the actual model. They are separate from `--budget-tokens`, which limits run-wide completion tokens.
+CLI values override the config. The new JSON options are `no_planner_invariants`, `allow_test_edits`, `visible_test_chars` and `max_swap_mb`. Under bounded admission, `auto` recognizes the supported Qwen3.5 2B and 9B and Gemma 4 12B model identifiers. Unknown identifiers, including `default_model`, retain legacy capability selection. Select the profile explicitly when using an alias. Endpoint windows must fit the actual model. They are separate from `--budget-tokens`, which limits run-wide completion tokens.
 
 Compact profiles limit map, LSP and peer sections to 1,200, 384 and 240 bytes. They accept small labeled whole-file sets and route complex multi-file patch requests to a standard Deep client when available. A solo compact client can return `unsupported_profile`. For `context_exhausted`, inspect `admission_rejected` in the run report, narrow the requested files or use a validated larger window. Never remove required checks to make the prompt fit.
 

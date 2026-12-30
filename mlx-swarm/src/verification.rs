@@ -208,20 +208,19 @@ pub fn candidate(
     root: &Path,
     base: &str,
     cmd: &str,
-    paths: &[String],
+    diff: &str,
     tests: Option<&Vec<PatchOp>>,
-) -> Result<(String, OracleResult), String> {
-    let diff = wt.diff_paths(paths)?;
+) -> Result<OracleResult, String> {
     if diff.trim().is_empty() {
         return Err("no source change".into());
     }
     let mut result = check(cfg, wt.dir(), cmd, "candidate")?;
     if result.passed {
-        if let Some(failed) = challenge(cfg, root, base, &diff, cmd, tests)? {
+        if let Some(failed) = challenge(cfg, root, base, diff, cmd, tests)? {
             result = failed;
         }
     }
-    Ok((diff, result))
+    Ok(result)
 }
 
 pub fn replay(

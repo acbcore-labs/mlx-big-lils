@@ -1,6 +1,7 @@
 //! Content-keyed file facts. No model calls, no external indexing service.
 //! A call-site spelling is retrieval evidence, not proof of symbol identity.
 use crate::cartographer::{FileIndex, Language, RepoGraph, SymbolEntry};
+use crate::finalize::is_test;
 use crate::{
     custody,
     json::{self, JsonValue as J},
@@ -218,36 +219,101 @@ pub fn rank_symbols<'a>(symbols: &'a [SymbolEntry], task: &str) -> Vec<&'a Symbo
     ranked
 }
 
-fn is_test(path: &str) -> bool {
-    path.split('/').any(|s| {
-        s == "tests" || s.starts_with("test_") || s.contains("_test.") || s.contains(".test.")
-    })
+pub(crate) fn hidden_test(path: &str) -> bool {
+    is_test(path)
+        && words(&path.to_ascii_lowercase().replace('_', " "))
+            .any(|word| matches!(word, "hidden" | "holdout" | "blind"))
 }
 
 impl RepoGraph {
+    /// Only a single path or a unique definition is evidence for bypassing
+    /// planning. A higher relevance score cannot disambiguate two files.
     pub fn locate(&self, task: &str) -> Option<String> {
         let tokens: BTreeSet<_> = words(task).map(str::to_lowercase).collect();
-        let mut hits = Vec::new();
-        for (path, f) in &self.files {
-            if is_test(path) {
+        let paths: BTreeSet<_> = task
+            .split(|c: char| !ident(c) && !matches!(c, '.' | '-' | '/'))
+            .map(|s| s.trim_end_matches('.').trim_start_matches("./"))
+            .collect();
+        let mut hits = self.files.iter().filter(|(path, file)| {
+            !is_test(path)
+                && (paths.contains(path.as_str())
+                    || file.symbols.iter().any(|sym| {
+                        symbol_name(sym).is_some_and(|n| tokens.contains(&n.to_lowercase()))
+                    }))
+        });
+        let (first, _) = hits.next()?;
+        hits.next().is_none().then(|| first.clone())
+    }
+
+    /// Only read indexed visible tests. Keep the oracle's conventional entry
+    /// point first, then direct references in deterministic path order.
+    pub fn visible_tests(&self, root: &Path, focus: &[String], cap: usize) -> String {
+        if cap == 0 {
+            return String::new();
+        }
+        let mut names = BTreeSet::new();
+        for path in focus {
+            if let Some(stem) = Path::new(path).file_stem().and_then(|x| x.to_str()) {
+                names.insert(stem);
+            }
+            if let Some(file) = self.files.get(path) {
+                names.extend(file.symbols.iter().filter_map(symbol_name));
+            }
+        }
+        let mut tests: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(path, file)| {
+                !focus.contains(path)
+                    && !hidden_test(path)
+                    && (is_test(path)
+                        || (file.language == Language::Rust
+                            && file.calls.keys().any(|name| names.contains(name.as_str()))))
+            })
+            .collect();
+        tests.sort_by_key(|(path, _)| {
+            !path
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .starts_with("test_visible.")
+        });
+        let mut out = String::new();
+        let mut chars_left = cap;
+        let mut lines_left = 120;
+        for (path, _) in tests {
+            if chars_left == 0 || lines_left == 0 {
+                break;
+            }
+            let Ok(body) = fs::read_to_string(root.join(path)) else {
+                continue;
+            };
+            let source = if is_test(path) {
+                body.as_str()
+            } else if let Some((_, tests)) = body.split_once("#[cfg(test)]") {
+                tests
+            } else {
+                continue;
+            };
+            if !words(source).any(|word| names.contains(word)) {
                 continue;
             }
-            let mut score = if task.contains(path) { 100 } else { 0 };
-            for sym in &f.symbols {
-                if symbol_name(sym).is_some_and(|n| tokens.contains(&n.to_lowercase())) {
-                    score += 10;
+            let header = format!("--- {path} ---");
+            for line in std::iter::once(header.as_str())
+                .chain(source.lines())
+                .take(lines_left)
+            {
+                let n = line.chars().count() + 1;
+                if n > chars_left {
+                    return out;
                 }
-            }
-            if score > 0 {
-                hits.push((score, path));
+                out.push_str(line);
+                out.push('\n');
+                chars_left -= n;
+                lines_left -= 1;
             }
         }
-        hits.sort_by(|a, b| b.cmp(a));
-        match hits.as_slice() {
-            [] => None,
-            [a, b, ..] if a.0 == b.0 => None,
-            [(_, p), ..] => Some((*p).clone()),
-        }
+        out
     }
 
     pub fn evidence(&self, root: &Path, task: &str, focus: &[String], budget: usize) -> String {
@@ -264,7 +330,7 @@ impl RepoGraph {
         }
         let mut rows = Vec::new();
         for (path, f) in &self.files {
-            if focus.contains(path) {
+            if focus.contains(path) || hidden_test(path) {
                 continue;
             }
             for (name, line) in &f.calls {

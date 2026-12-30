@@ -52,6 +52,11 @@ pub struct SwarmConfig {
     pub oracle_timeout_s: u64,
     pub http_timeout_s: u64,
     pub enable_planner: bool,
+    /// All strategies treat planner suggestions as advisory. This switch omits them.
+    pub no_planner_invariants: bool,
+    pub allow_test_edits: bool,
+    pub visible_test_chars: usize,
+    pub max_swap_mb: Option<u64>,
     pub caller_check: bool,
     pub enable_tdd: bool,
     pub enable_auditor: bool,
@@ -143,6 +148,10 @@ impl Default for SwarmConfig {
             oracle_timeout_s: 120,
             http_timeout_s: 180,
             enable_planner: true,
+            no_planner_invariants: false,
+            allow_test_edits: false,
+            visible_test_chars: 3600,
+            max_swap_mb: None,
             audit_mode: AuditMode::Repair,
             caller_advisory: false,
             caller_check: false,
@@ -293,6 +302,20 @@ impl SwarmConfig {
                 {
                     return Err(format!("invalid {key}"));
                 }
+            }
+            if let Some(value) = val.get("allow_test_edits") {
+                cfg.allow_test_edits = value.as_bool().ok_or("allow_test_edits must be boolean")?;
+            }
+            if let Some(value) = val.get("no_planner_invariants") {
+                cfg.no_planner_invariants = value
+                    .as_bool()
+                    .ok_or("no_planner_invariants must be boolean")?;
+            }
+            if val.get("visible_test_chars").is_some() {
+                cfg.visible_test_chars = limit("visible_test_chars")? as usize;
+            }
+            if val.get("max_swap_mb").is_some() {
+                cfg.max_swap_mb = Some(limit("max_swap_mb")?);
             }
             cfg.limits = Limits {
                 seconds: limit("budget_seconds")?,

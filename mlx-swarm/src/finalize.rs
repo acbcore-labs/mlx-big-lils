@@ -39,7 +39,7 @@ impl AuditOutcome {
     }
 
     pub fn allows_lesson_capture(&self) -> bool {
-        matches!(self, AuditOutcome::Approved(_) | AuditOutcome::Disabled)
+        matches!(self, AuditOutcome::Approved(_))
     }
 
     pub fn label(&self) -> &'static str {
@@ -86,24 +86,58 @@ pub struct ApprovedPatch {
     pub audit: AuditOutcome,
 }
 
-const PROTECTED_PREFIXES: &[&str] = &[
-    ".git/",
-    ".github/",
-    ".mlx-swarm/",
-    ".cargo/config",
-    ".env",
-];
+const PROTECTED_PREFIXES: &[&str] = &[".git/", ".github/", ".mlx-swarm/", ".cargo/config", ".env"];
+
+pub(crate) fn is_test(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.rsplit('/');
+    let name = parts.next().unwrap_or("");
+    parts.any(|dir| matches!(dir, "tests" | "test" | "__tests__"))
+        || name.starts_with("test_")
+        || name.starts_with("tests.")
+        || name.starts_with("test.")
+        || name.contains("_test.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+}
+
+pub(crate) fn protected_path(path: &str, allow_test_edits: bool) -> bool {
+    let lower = path.to_ascii_lowercase();
+    PROTECTED_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(p) || lower == p.trim_end_matches('/'))
+        || (!allow_test_edits && is_test(path))
+}
 
 /// Runs all 4 mechanical pins against a `ProposedPatch`:
 ///   1. Real oracle required (never `Unchecked` or failed)
-///   2. Scope pin: every changed path must be inside `allowed_targets` (if non-empty)
+///   2. Scope pin: every changed path must be inside the nonempty resolved target set
 ///   3. Protected paths pin: never touch `.git/`, `.github/`, `.mlx-swarm/`, `.cargo/config*`, `.env*`
 ///   4. Text-only & test-preservation pin: reject binary diffs and test-count regressions
 pub fn verify_mechanical_pins(
     proposed: ProposedPatch,
     allowed_targets: &[String],
 ) -> Result<VerifiedPatch, Vec<PinViolation>> {
+    verify_with_test_policy(proposed, allowed_targets, false)
+}
+
+pub fn verify_with_test_policy(
+    proposed: ProposedPatch,
+    allowed_targets: &[String],
+    allow_test_edits: bool,
+) -> Result<VerifiedPatch, Vec<PinViolation>> {
     let mut violations = Vec::new();
+    if allowed_targets.is_empty() || proposed.changed_paths.is_empty() {
+        violations.push(PinViolation {
+            pin: "scope",
+            detail: if allowed_targets.is_empty() {
+                "empty allowed_targets"
+            } else {
+                "empty changed_paths"
+            }
+            .into(),
+        });
+    }
 
     if !proposed.oracle_passed || proposed.oracle_kind == OracleKind::Unchecked {
         violations.push(PinViolation {
@@ -132,13 +166,13 @@ pub fn verify_mechanical_pins(
     let allowed: BTreeSet<&str> = allowed_targets.iter().map(|s| s.as_str()).collect();
     for path in &proposed.changed_paths {
         let norm = path.trim_start_matches("./");
-        if PROTECTED_PREFIXES.iter().any(|p| norm.starts_with(p) || norm == p.trim_end_matches('/')) {
+        if protected_path(norm, allow_test_edits) {
             violations.push(PinViolation {
                 pin: "protected_path",
                 detail: format!("disallowed edit to protected path `{norm}`"),
             });
         }
-        if !allowed.is_empty() && !allowed.contains(norm) {
+        if !allowed.contains(norm) || norm.split('/').any(|s| matches!(s, "" | "." | "..")) {
             violations.push(PinViolation {
                 pin: "scope",
                 detail: format!("out-of-scope edit to `{norm}` (allowed: {allowed_targets:?})"),
@@ -203,7 +237,10 @@ pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<(), String> {
         return Ok(());
     }
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == ".mlx-swarm/" || l.trim() == ".mlx-swarm") {
+    if existing
+        .lines()
+        .any(|l| l.trim() == ".mlx-swarm/" || l.trim() == ".mlx-swarm")
+    {
         return Ok(());
     }
     use std::io::Write;
@@ -215,4 +252,53 @@ pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<(), String> {
     writeln!(f, "\n# Added locally by mlx-swarm\n.mlx-swarm/")
         .map_err(|e| format!("failed writing {}: {e}", exclude.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn patch(path: &str) -> ProposedPatch {
+        ProposedPatch {
+            base_tree_hash: "base".into(),
+            diff: format!("diff --git a/{path} b/{path}\n+\n"),
+            changed_paths: vec![path.into()],
+            oracle_kind: OracleKind::TestsPassed,
+            oracle_passed: true,
+            tests_before: None,
+            tests_after: None,
+        }
+    }
+    #[test]
+    fn edits_require_scope_even_without_file_hints() {
+        for files in [vec![], vec!["src/lib.rs".into()]] {
+            assert!(verify_mechanical_pins(patch("other.rs"), &files)
+                .unwrap_err()
+                .iter()
+                .any(|v| v.pin == "scope"));
+        }
+        assert!(!AuditOutcome::Disabled.allows_lesson_capture());
+    }
+    #[test]
+    fn test_edits_are_explicit_and_still_scoped() {
+        for name in [
+            "test_visible.py",
+            "a_test.py",
+            "sub/tests/foo.rs",
+            "tests/foo_test.rs",
+            "x_test.rs",
+            "x_test.cpp",
+            "x_test.cc",
+            "test_main.cpp",
+            "Tests/Other.rs",
+        ] {
+            let allowed = [name.to_owned()];
+            assert!(verify_mechanical_pins(patch(name), &allowed)
+                .unwrap_err()
+                .iter()
+                .any(|v| v.pin == "protected_path"));
+            assert!(verify_with_test_policy(patch(name), &allowed, true).is_ok());
+            assert!(verify_with_test_policy(patch(name), &["other.rs".into()], true).is_err());
+        }
+        assert!(verify_with_test_policy(patch(".env"), &[".env".into()], true).is_err());
+    }
 }

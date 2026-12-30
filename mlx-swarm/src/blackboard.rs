@@ -101,7 +101,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
 "#;
         self.exec_sql(sql)?;
         // Forward-compatible migration for existing v0.3.0 DBs
-        let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN auditor_status TEXT NOT NULL DEFAULT 'disabled';");
+        let _ = self.exec_sql(
+            "ALTER TABLE runs ADD COLUMN auditor_status TEXT NOT NULL DEFAULT 'disabled';",
+        );
         let _ = self.exec_sql("ALTER TABLE runs ADD COLUMN solved INTEGER NOT NULL DEFAULT 0;");
         Ok(())
     }
@@ -217,11 +219,17 @@ CREATE TABLE IF NOT EXISTS audit_log (
             ("fast_model", JsonValue::from(rec.fast_model.as_str())),
             ("judge_engine", JsonValue::from(rec.judge_engine.as_str())),
             ("confidence", JsonValue::from(rec.confidence)),
-            ("auditor_status", JsonValue::from(rec.auditor_status.as_str())),
+            (
+                "auditor_status",
+                JsonValue::from(rec.auditor_status.as_str()),
+            ),
             ("solved", JsonValue::from(rec.solved)),
             ("passed_workers", JsonValue::from(rec.passed_workers)),
             ("total_workers", JsonValue::from(rec.total_workers)),
-            ("total_repair_turns", JsonValue::from(rec.total_repair_turns)),
+            (
+                "total_repair_turns",
+                JsonValue::from(rec.total_repair_turns),
+            ),
             ("elapsed_s", JsonValue::from(rec.elapsed_s)),
             ("jev_cost_usd", JsonValue::from(rec.jev_cost_usd)),
             ("applied", JsonValue::from(rec.applied)),

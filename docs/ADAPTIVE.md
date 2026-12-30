@@ -34,17 +34,19 @@ For CLI runs the three new strategies use local judging by default. `--jev` opts
 - `--memory-mb` samples system-wide usage in MiB at scheduling boundaries. macOS uses anonymous, wired and compressed resident pages. Linux uses total minus available memory. Within 1 GiB of the limit new waves run serially. At the limit the controller stops scheduling. There is no hard allocation cap or continuous peak measurement.
 - Zero disables each limit. Config fields are `budget_tokens`, `budget_seconds` and `memory_mb`. Per-request ceilings are `max_tokens_plan`, `max_tokens_patch` and `max_tokens_audit`.
 
+Swap usage is sampled at startup and completion. At 4,096 MiB the CLI warns. An explicit `--max-swap-mb` limit blocks startup at the threshold.
+
 The local JSON report at `.mlx-swarm/reports/<id>.json` includes settings, phase timings, inference usage, selected paths, branch hypotheses, diagnostics, verification, audit and application status. Diagnostic text may include source code. An interrupted process may have no report.
 
 ## Context, edits and learning
 
-The index in `.mlx-swarm/index-v1.jsonl` reuses symbol, import and first call-site facts for unchanged file contents. Each scan still reads source to detect changes. Adaptive workers see candidate callers, related tests, definitions and the baseline failure within the map budget. On context or compiler failures the next branch reranks evidence. `--lsp` adds references and hover results for relevant symbols in the first target file. Name matching is approximate, especially with overloads and aliases.
+The index in `.mlx-swarm/index-v1.jsonl` reuses symbol, import and first call-site facts for unchanged file contents. Each scan still reads source to detect changes. All workers can see the last 60 lines of a failing baseline (up to 2,400 characters) and up to 120 lines of related visible tests. These have a separate budget from the repository map. Adaptive workers also see possible callers and definitions. On context or compiler failures the next branch reranks evidence. `--lsp` adds references and hover results for relevant symbols in the first target file. Name matching is approximate, especially with overloads and aliases.
 
-When the planner supplies no targets, adaptive mode can select an unambiguous path or definition. Explicit files constrain edits across every stage. Region edits use a matching declaration, a diagnostic location or a bounded lexical window. The splicer checks the original region and preserves surrounding bytes. Large multi-file edits still use the patch protocol.
+One explicit file or a unique matching path or definition skips planning. When a planner runs, its notes are advisory. The original task remains in the prompt. Every stage enforces its resolved edit scope, with test files protected by default. Region edits use a matching declaration, a diagnostic location or a bounded lexical window. The splicer checks the original region and preserves surrounding bytes. Large multi-file edits still use the patch protocol.
 
 Adaptive repairs distinguish output format, context, compilation and behavior failures. They retain a prior diff with its matching diagnostic, prefer behavioral progress to a compile error and stop repeated failed edits. Additional branches start from the original snapshot. The final winner must pass the original oracle on a fresh replay.
 
-Applied solves can create a local lesson with base tree, verification command fingerprint, affected files and content fingerprints. Retrieval drops stale evidence while preserving user notes. Old unversioned lessons remain readable. Fingerprints support change detection, not authentication.
+Applied solves with a passing auditor can create a local lesson with base tree, verification command fingerprint, affected files and content fingerprints. Retrieval drops stale evidence while preserving user notes. Old unversioned lessons remain readable. Fingerprints support change detection, not authentication.
 
 ## Independent checks and multi-step tasks
 
