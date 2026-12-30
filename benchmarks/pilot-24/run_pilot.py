@@ -145,7 +145,7 @@ def archive_patch(repo, log_path, report):
     return hashlib.sha256(data).hexdigest()
 
 
-def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path, suite: pathlib.Path = BASE, discover: bool = False) -> dict:
+def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, timeout_s: int, log_path: pathlib.Path, suite: pathlib.Path = BASE, discover: bool = False, *, checkout_check=None) -> dict:
     tid = meta["task_id"]
     lang = meta["language"]
     tdir = suite / "tasks" / tid
@@ -176,6 +176,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
         # Keep timeouts and disposable worktrees inside the task's temporary area.
         env["TMPDIR"] = str(pathlib.Path(tmp).resolve())
         cmd.append("--offline")
+        if checkout_check:
+            checkout_check(repo, cmd, True)
         swap_start = read_swap_used_gb()
 
         t0 = time.monotonic()
@@ -213,6 +215,8 @@ def run_task(swarm_bin: str, arm_name: str, extra_flags: list[str], meta: dict, 
             log_path.with_suffix(".json").write_text(json.dumps(report, indent=2))
         patch_sha = archive_patch(repo, log_path, report)
 
+        if checkout_check:
+            checkout_check(repo, cmd, False)
         vis = check_oracle(meta["visible_oracle"], repo, env, timeout_s)
         shutil.copy2(hidden_src, repo / hidden_src.name)
         hid = check_oracle(meta["hidden_oracle"], repo, env, timeout_s)

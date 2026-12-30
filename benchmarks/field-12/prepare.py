@@ -154,7 +154,7 @@ else:
     return v2
 
 
-def build(roots, output, roundtrip=False, version=1):
+def build(roots, output, roundtrip=False, version=1, *, adapter=None):
     sources = {project: {path: extract(roots[project], PINS[project], path, names)
                          for path, names in files.items()}
                for project, files in MODULES.items()}
@@ -162,7 +162,8 @@ def build(roots, output, roundtrip=False, version=1):
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as temp:
         suite = Path(temp)
-        if roundtrip:
+        parser = adapter
+        if roundtrip and adapter is None:
             library = HERE.parents[1] / "mlx-swarm/target/release/libmlx_swarm.rlib"
             parser = suite / "roundtrip"
             subprocess.run(["rustc", "--edition=2021", "-Clto", "--extern", f"mlx_swarm={library}",
@@ -191,7 +192,7 @@ def build(roots, output, roundtrip=False, version=1):
                                  holdout=False, target_files=[target], prompt=case.prompt,
                                  visible_oracle="python3 -ESB test_visible.py",
                                  hidden_oracle="python3 -ESB test_hidden.py"))
-        if roundtrip:
+        if roundtrip and adapter is None:
             parser.unlink()
         data = json.dumps(manifest, indent=2) + "\n"
         (suite / "manifest.json").write_text(data)

@@ -10,6 +10,8 @@ A **zero-dependency Rust** multi-role coding swarm orchestrator engineered to pu
 
 [Phase 2 offline evaluation](docs/PHASE2.md) covers function edits, clean retries and independent examples. The optional mutation gate missed both promotion targets on the archived patches.
 
+[Autonomous capability campaign](docs/CAPABILITY.md) covers offline acceptance, the frozen baseline, manual sessions and decision reports. Start with `make capability-preflight`.
+
 ## Adaptive coding and evaluation
 
 [Field-12](benchmarks/field-12/README.md) tests Python implementation in excerpts from Counterfield, Sopher and mlx-big-lils without providing file paths. In the [first Qwen 9B comparison](benchmarks/field-12/MEASUREMENTS.md), single verified **2/12** and adaptive **1/12**. Eight of eleven accepted patches failed hidden checks. Neither strategy fixed the separate historical scorecard issue. Run `make field-prepare` to check the fixtures without inference.
