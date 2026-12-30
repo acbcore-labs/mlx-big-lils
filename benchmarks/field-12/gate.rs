@@ -23,7 +23,8 @@ fn main() -> Result<(), String> {
     };
     let cfg = SwarmConfig {
         offline_only: true,
-        mutation_floor_pct: Some(50),
+        mutation_floor_pct: (!matches!(std::env::var("FIELD_GATE").as_deref(), Ok("contracts")))
+            .then_some(50),
         ..Default::default()
     };
     let verified = finalize::verify_mechanical_pins(proposal, &args[4..]);

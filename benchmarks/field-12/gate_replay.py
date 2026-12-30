@@ -80,7 +80,23 @@ def verify_pilot(src, task, row, diff, headers):
                         ("assert" in output or "panicked" in output), "unexpected Pilot failure")
 
 
-def replay(adapter, archive, field, binary):
+def check_contract(repo, task):
+    result = check_oracle(command(task, "visible"), repo, os.environ.copy(), 20)
+    if result.returncode == 0:
+        return True
+    output = (result.stdout + result.stderr).lower()
+    python_failure = (task["language"] == "python" and result.returncode == 1
+                      and "traceback (most recent call last)" in output
+                      and 'test_visible.py", line' in output)
+    rust_failure = result.returncode == 101 and "panicked" in output
+    require(python_failure or rust_failure,
+            "contract execution error: " + output[-500:])
+    return False
+
+
+def replay(adapter, archive, field, binary, contracts=False):
+    from contracts import EXAMPLES, install, reference
+    checked = set()
     folder = archive / "results"
     expected = ARCHIVES["field" if field else "pilot"]
     for file, digest in zip(("experiment.json", "pilot_runs.jsonl"), expected):
@@ -124,7 +140,23 @@ def replay(adapter, archive, field, binary):
             # Only the visible command and Git base are available to the gate.
             result = subprocess.check_output(
                 [adapter, tree, ",".join(row["files_changed"]), command(task, "visible"), *allowed],
-                cwd=repo, input=diff, text=True, timeout=25)
+                cwd=repo, input=diff, text=True, timeout=25,
+                env=dict(os.environ, FIELD_GATE="contracts" if contracts else "mutation"))
+            if contracts:
+                decision, reason = result.strip().split(",")[:2]
+                if name in EXAMPLES:
+                    if name not in checked:
+                        reference(task, src, lambda work: check_contract(work, task))
+                        checked.add(name)
+                    if decision == "approved":
+                        git(repo, "apply", "--whitespace=nowarn", "-", data=diff)
+                        install(repo, name)
+                        passed = check_contract(repo, task)
+                        decision, reason = ("approved", "contract_pass") if passed else ("abstained", "contract_failed")
+                elif decision == "approved":
+                    reason = "pins_only"
+                yield ("field" if field else "pilot", arm, name, row["verified_solve"], decision, reason)
+                continue
         fields = result.strip().split(",")
         require(len(fields) == 6, "invalid gate result")
         yield ("field" if field else "pilot", arm, name, row["verified_solve"], *fields)
@@ -178,6 +210,7 @@ def score_file(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--contracts", action="store_true", help="development contract overlay instead of mutations")
     parser.add_argument("--score", type=Path, help="rescore a saved CSV without local archives")
     parser.add_argument("field", type=Path, nargs="?")
     parser.add_argument("pilot", type=Path, nargs="?")
@@ -185,7 +218,7 @@ def main():
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
     replay_args = (args.field, args.pilot, args.pilot_binary, args.csv)
-    if args.score and not any(replay_args):
+    if args.score and not args.contracts and not any(replay_args):
         score_file(args.score)
         return
     if args.score or not all(replay_args):
@@ -199,16 +232,17 @@ def main():
                         HERE / "gate.rs", "-o", adapter], check=True)
         output = []
         for field, archive, count in [(True, args.field, 11), (False, args.pilot, 47)]:
-            rows = list(replay(adapter, archive, field, args.pilot_binary))
+            rows = list(replay(adapter, archive, field, args.pilot_binary, args.contracts))
             require(len(rows) == count, "wrong application count")
             output.extend(rows)
             kept = [r for r in rows if r[4] == "approved"]
             print(f"{rows[0][0]} approved {len(kept)}/{count}, verified {sum(r[3] for r in kept)}, "
                   f"incorrect {sum(not r[3] for r in kept)}", flush=True)
-        summarize(output)
+        if not args.contracts:
+            summarize(output)
         with args.csv.open("x", newline="") as stream:
             writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(COLUMNS)
+            writer.writerow(COLUMNS[:6] if args.contracts else COLUMNS)
             writer.writerows(output)
 
 

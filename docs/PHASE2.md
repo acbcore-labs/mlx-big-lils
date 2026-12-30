@@ -181,3 +181,52 @@ any live reduction in latency, tokens, false approvals or failed retries.
 The information ladder, paired ablations, model comparison and blind
 qualification remain unrun. Use confirmed wall power and low swap for live
 trials. Keep inference manual and preserve the original archived results.
+
+## Follow-up experiment with public examples
+
+The [contract replay](../benchmarks/field-12/gate-contracts.csv) evaluates
+a separate policy on the same 58 applications. Keep Phase 1 pins and add
+human-written examples to the visible tests for all 12 Field tasks and four
+Pilot tasks (py_06, rs_04, rs_05, rs_07). Omit the mutation floor. The
+examples cover behaviors such as withdrawing one event while preserving
+another, retaining quoted equals signs and handling unavailable audit state.
+
+| Decision path | Verified approved | Wrong approved | Withheld |
+|---|---:|---:|---:|
+| Existing pins only, no extra examples | 39 | 0 | 0 |
+| Additional examples run | 6 | 0 | 12 |
+| Failed original pins | 0 | 0 | 1 |
+
+All 45 verified edits survived. None of the 13 incorrect edits would have
+been applied. Only three verified edits were from Field. No previously
+unsolved task became solved in this replay. We chose examples after seeing
+the failures, so this measures regression coverage. It cannot establish the
+error rate on new tasks or overturn the mutation experiment's stop decision.
+The path check treats whitespace-only input as empty and the audit check
+requires missing state to fail closed, consistent with the reference code.
+
+The replay first checks each covered task's reference and then tests the
+archived edits on disposable copies. The original outcomes are used for
+scoring. No hidden tests are installed in the contract checkouts. Rust
+examples are appended to the patched crate root after selection. The
+ordinary Field workflow instead stages the examples before generation, so
+the worker can use failures for repair. This changes the input fingerprint.
+
+Reproduce on the original development machine from the repository root.
+Use a fresh destination for each output.
+
+```sh
+python3 -B benchmarks/field-12/gate_replay.py --contracts \
+  .mlx-swarm/experiments/solo-9b.Tp0YU6Y7 .mlx-swarm/experiments/solo-9b.mFYNNW4Y \
+  --pilot-binary .mlx-swarm/experiments/eada093 --csv .mlx-swarm/phase2/new-contracts.csv
+python3 -B benchmarks/field-12/control.py --contracts --v2
+python3 -B benchmarks/field-12/restrict.py --contracts --v2 .mlx-swarm/phase2/new-field
+```
+
+The loopback control deliberately clears every entry on withdrawal, then
+supplies the correct function on the second call. It requires assertion
+feedback without the failed draft, checks the applied answer against the
+held-back tests and separately verifies abstention on a mismatched vote
+example. The server supplies scripted answers. A future generalization test
+needs unseen tasks, public examples frozen before generation, paired runs
+with and without those examples, and separately held-back scoring.
