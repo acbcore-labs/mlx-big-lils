@@ -218,8 +218,17 @@ These are newly constructed synthetic repositories. They exercise small
 algorithm assignments, selected caller changes, multi-stage runs and
 long source files. They cannot establish performance on mature unseen
 projects. All 48 buggy implementations failed visible and hidden checks,
-and all 48 references passed both. Blind-36 killed 144/144 simple seeded
-mutations across four patterns. Mutation scores only cover those patterns.
+and all 48 references passed both. The final Blind-36 freeze killed 180/180 seeded
+mutants. Four mechanical changes per task are supplemented by one
+algorithm change. All nine caller tasks detect missing final partial
+batches. Long-context assignments require indexed calibration tables.
+Independent review reproduced all 1,467 visible and hidden expected
+outputs. This PASS concerns the specification only. The synthetic
+sequence template and stub implementations limit external validity.
+
+Fresh Python SHA-256 is `a6420764332b3971a144f7230cbe111304ae544925beb3a47f91356c7f3af3ff`.
+Blind-36 SHA-256 is `acd6dc2c846bbf1e48ce565499dc24397ec9c2524e4fcd4927e727f42a55bee4`.
+The earlier blind drafts were retired before inference.
 
 ### December 30 live evidence
 
@@ -230,6 +239,11 @@ hit the wall limit with incomplete usage. Both experiments are INVALID.
 The behavioral replay caught the wrong approval and the signature check
 missed it. This isolated observation cannot select a verification policy.
 The follow-up runner adds a timed server cutoff for token reporting.
+
+The timed runner passed 103 Rust tests and 59 Python tests, both Field
+reference suites and all 58 archived decisions in 95.55 seconds. Its
+offline receipt is bound to source digest
+`b352312af6701d2595fb62eb3eeba7ea4ffcc96f59d5ed80a0d4449b4daeec0a`.
 
 ## Local readiness
 
