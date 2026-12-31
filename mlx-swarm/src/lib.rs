@@ -19,6 +19,7 @@ pub mod mutation;
 pub mod oracle;
 pub mod patch;
 pub mod probe;
+pub mod public_gate;
 pub mod region;
 pub mod router;
 mod search;

@@ -20,6 +20,8 @@
     "autoplanning": ["auto-direct", "auto-existing", "auto-grounded", "examples"],
     "recovery": ["legacy", "bounded", "clean"],
     "verification": ["visible"],
+    "smoke": ["smoke"],
+    "public-gate": ["public-gate"],
     "model-9b": ["9b"],
     "model-12b": ["12b"],
     "model-e2b": ["e2b"],

@@ -7,9 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from inputs import CONFIG, ROOT, encode, safe, save, sha
-from metrics import classify, comparisons, score, stop_reason, summarize
+from metrics import classify, comparisons, score, smoke_stop, stop_reason, summarize
 from trials import (assignment, audit, check_public, complete, experiment_order,
-                    information_condition, options, planned, read, report, schedule, validate_row)
+                    information_condition, options, planned, read, report, schedule, smoke_plan,
+                    validate_row)
 
 
 def fake(trial):
@@ -396,3 +397,85 @@ class Campaign(unittest.TestCase):
         tight_data = json.loads(tight.stdout)
         self.assertIn("Plan [assignment]", tight_data["text"])
         self.assertTrue(any(i.get("reason") == "capacity" for i in tight_data["evidence"]["items"]))
+
+    def test_smoke_is_fail_fast_and_dry_run_prints_the_plan(self):
+        plan = smoke_plan()
+        self.assertEqual(plan["experiment"], "smoke")
+        self.assertEqual(plan["tasks"], 12)
+        self.assertEqual(plan["repeats"], 1)
+        self.assertEqual(plan["max_repairs"], 1)
+        self.assertEqual(plan["edit_mode"], "function")
+        self.assertEqual(plan["session_seconds"], 600)
+        self.assertEqual(plan["servers"], 1)
+        self.assertFalse(plan["inference"])
+        self.assertEqual(plan["gates"], dict(min_solves=3, max_wrong_approval_rate=0.5))
+        flags = options("smoke")["flags"]
+        self.assertEqual(flags[flags.index("--max-repairs") + 1], "1")
+        self.assertEqual(flags[flags.index("--edit-mode") + 1], "function")
+        self.assertEqual(flags[flags.index("--evidence-policy") + 1], "map")
+        self.assertTrue(options("smoke")["discover"])
+        self.assertEqual(options("smoke")["partition"], "autonomous")
+        self.assertNotIn("--public-gate", flags)
+        self.assertEqual(options("A")["flags"][options("A")["flags"].index("--max-repairs") + 1], "2")
+        self.assertNotIn("--edit-mode", options("A")["flags"])
+        gate = options("public-gate")["flags"]
+        self.assertIn("--public-gate", gate)
+        self.assertEqual(gate[gate.index("--max-repairs") + 1], "1")
+        original = dict(task_id="counterfield_vote", prompt="Original assignment.")
+        self.assertEqual(assignment(original, "smoke"), original)
+        self.assertEqual(assignment(original, "public-gate"), original)
+        order = experiment_order("smoke", self.tasks)
+        self.assertEqual(len(order), 12)
+        self.assertEqual({t["repeat"] for t in order}, {0})
+        dry = subprocess.run([sys.executable, "-B", str(ROOT/"benchmarks/capability/campaign.py"),
+                              "smoke", "--dry-run"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        printed = json.loads(dry.stdout)
+        self.assertEqual(printed["inference"], False)
+        self.assertEqual(printed["flags"], flags)
+        live = subprocess.run([sys.executable, "-B", str(ROOT/"benchmarks/capability/campaign.py"),
+                               "smoke"], cwd=ROOT, capture_output=True, text=True)
+        self.assertNotEqual(live.returncode, 0)
+        self.assertIn("wall power", live.stdout)
+
+    def test_smoke_stop_gates(self):
+        rows = []
+        for i, trial in enumerate(schedule(self.tasks, ["smoke"])):
+            row = fake(trial)
+            row.update(verified_solve=False, verdict="approved", false_accept=True, hidden_pass=False)
+            rows.append(row)
+            if i == 3:
+                self.assertEqual(smoke_stop(rows), "wrong approvals exceed 50%")
+        solved = []
+        for i, trial in enumerate(schedule(self.tasks, ["smoke"])):
+            row = fake(trial)
+            ok = i < 2
+            row.update(verified_solve=ok, verdict="approved" if ok else "rejected",
+                       false_accept=False, hidden_pass=ok, visible_pass=ok)
+            solved.append(row)
+        self.assertIsNone(smoke_stop(solved[:10]))
+        self.assertEqual(smoke_stop(solved), "solves stay below 3/12")
+        for row in solved[:3]:
+            row.update(verified_solve=True, verdict="approved", hidden_pass=True, visible_pass=True)
+        self.assertIsNone(smoke_stop(solved))
+        result = score("smoke", solved, 12)
+        self.assertEqual(result["outcome"], "PASS")
+        self.assertEqual(planned(dict(name="smoke", order=schedule(self.tasks, ["smoke"])), solved),
+                         schedule(self.tasks, ["smoke"]))
+        for row in solved[3:7]:
+            row.update(verdict="approved", false_accept=True, hidden_pass=False, visible_pass=True,
+                       verified_solve=False)
+        self.assertEqual(smoke_stop(solved), "wrong approvals exceed 50%")
+        self.assertEqual(score("smoke", solved, 12)["outcome"], "FAIL")
+
+    def test_hidden_file_still_rejected_when_public_examples_exist(self):
+        public = self.folder/"public"
+        public.mkdir()
+        (public/"test_visible.py").write_text("assert True\n")
+        repo = self.folder/"repo"
+        repo.mkdir()
+        (repo/"test_visible.py").write_text("assert True\n")
+        check_public(repo, ["python3", "-ESB", "test_visible.py"], True, public)
+        (repo/"test_hidden.py").write_text("assert False\n")
+        with self.assertRaisesRegex(ValueError, "hidden-test exposure"):
+            check_public(repo, ["python3", "-ESB", "test_visible.py"], False, public)

@@ -98,13 +98,16 @@ field-compare field-replay:
 	@test "$(WALL_POWER)" = yes || { echo 'Confirm actual wall power with WALL_POWER=yes'; exit 1; }
 	scripts/pilot_e2e.sh solo-9b $(patsubst field-compare,field,$@) --wall-power
 
-.PHONY: capability-preflight capability-offline capability-report capability-run capability-resume
+.PHONY: capability-preflight capability-offline capability-report capability-run capability-resume capability-smoke
 CAPABILITY := HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 python3 -Bu benchmarks/capability/campaign.py
 capability-preflight capability-offline:
 	@$(CAPABILITY) $(patsubst capability-%,%,$@)
 
 capability-report:
 	@$(CAPABILITY) report $(if $(RUN),--run "$(RUN)")
+
+capability-smoke:
+	@$(CAPABILITY) smoke $(if $(filter yes,$(DRY_RUN)),--dry-run) $(if $(filter yes,$(WALL_POWER)),--wall-power)
 
 capability-run capability-resume:
 	@test "$(WALL_POWER)" = yes || { echo 'Confirm actual wall power with WALL_POWER=yes'; exit 1; }

@@ -50,8 +50,35 @@ def options(arm, advisory=None):
     if arm.startswith("auto-") or arm == "examples":
         flags += ["--evidence-policy", "repository", "--planning-policy",
                   "grounded" if arm == "examples" else arm[5:]]
+    if arm in ("smoke", "public-gate"):
+        flags[flags.index("--max-repairs") + 1] = "1"
+        flags += ["--evidence-policy", "map", "--edit-mode", "function"]
+        if arm == "public-gate":
+            flags += ["--public-gate"]
     return dict(model=arm if arm in CONFIG["models"] else "9b", flags=flags, discover=not assisted, partition="assisted" if assisted or arm == "examples" else "autonomous",
                 suite="field", binary="baseline" if arm in ("baseline", "single") else "candidate")
+
+
+def trial_flags(choice, folder):
+    flags = list(choice["flags"])
+    if "--public-gate" in flags:
+        flags += ["--public-examples", str(Path(folder)/"public_examples.py")]
+    return flags
+
+
+def install_public_examples(folder, task):
+    from contracts import EXAMPLES
+    path = Path(folder)/"public_examples.py"
+    path.write_text(EXAMPLES[task["task_id"]])
+    return path
+
+
+def smoke_plan():
+    flags = options("smoke")["flags"]
+    return dict(experiment="smoke", tasks=12, repeats=1, arm="smoke", max_repairs=1,
+                edit_mode="function", session_seconds=600, servers=1,
+                hidden_scoring="after_exit", flags=flags,
+                gates=dict(min_solves=3, max_wrong_approval_rate=0.5), inference=False)
 
 
 def experiment_order(name, tasks):
@@ -67,7 +94,7 @@ def experiment_order(name, tasks):
 def planned(spec, rows):
     """Only the follow-up mechanism experiments select repeats by first-round gain."""
     order = spec["order"]
-    if spec["name"] in (*PRIVATE, "baseline", "ladder", "models", "verification") or len(rows) < len(order):
+    if spec["name"] in (*PRIVATE, "baseline", "ladder", "models", "verification", "smoke", "public-gate") or len(rows) < len(order):
         return order
     selected = set()
     for pair in comparisons(spec["name"], rows[:len(order)]):
@@ -156,14 +183,15 @@ def receipt(folder, trial, choice):
     log = (folder/"agent.log").read_text()
     report = read(folder/"agent.json")
     require(report["schema"] == 2, "missing schema 2 telemetry")
-    check_report(row, report, choice["flags"])
+    flags = trial_flags(choice, folder)
+    check_report(row, report, flags)
     events = report["events"]
     settings, = (e for e in events if e["event"] == "settings")
-    flags = choice["flags"]
     limit = int(flags[flags.index("--max-repairs")+1])
     require(settings["workers"] == 1 and settings["attempt_limit"] == limit
             and not settings["allow_test_edits"] and not settings["mutation_floor_pct"]
-            and settings["spec_probe"] == ("--spec-probe" in flags), "unmatched worker policy")
+            and settings["spec_probe"] == ("--spec-probe" in flags)
+            and settings.get("public_gate", False) == ("--public-gate" in flags), "unmatched worker policy")
     calls = [e for e in events if e["event"] == "inference"]
     attempts = [e for e in events if e["event"] == "attempt"]
     require(row["attempts"] == len(attempts) <= limit and all(e["tier"] == "deep" and
@@ -315,7 +343,9 @@ def perform(folder, spec, state, before, sample):
             from verification import probe
             verification.update(probe(repo, suite/"tasks"/tid/"buggy", task))
     try:
-        row = run_task(str(folder/choice["binary"]), arm, choice["flags"], task, 100,
+        if "--public-gate" in choice["flags"]:
+            install_public_examples(path, task)
+        row = run_task(str(folder/choice["binary"]), arm, trial_flags(choice, path), task, 100,
                        path/"agent.log", suite, choice["discover"], checkout_check=inspect)
         after = sample()
         save(path/"result.json", dict(row=row, samples=[before, after], checkouts=checks, verification=verification))

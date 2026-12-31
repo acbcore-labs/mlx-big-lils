@@ -14,7 +14,7 @@ import time
 from inputs import (BASE, CONFIG, PORT, PYTHON, ROOT, STORE, SUITE, V2_SHA256, encode, output,
                     require, safe, sample, save, sha, sources)
 from qualification import PRIVATE, stage_private
-from metrics import stop_reason
+from metrics import smoke_stop, stop_reason
 from restrict import stage
 from trials import freeze, options, perform, planned, read, report, restore
 
@@ -107,9 +107,13 @@ def run(name=None, folder=None, *, wall_power=False):
         spec, state, rows = restore(folder)
         require(spec["swap_advisory"] == (os.environ.get("SWAP_ADVISORY") == "yes"),
                 "resume with the original swap policy")
-        if stop_reason(rows) or len(rows) == len(planned(spec, rows)):
+        stop = stop_reason(rows)
+        if spec["name"] in ("smoke", "public-gate"):
+            stop = stop or smoke_stop(rows)
+        if stop or len(rows) == len(planned(spec, rows)):
             return report(folder)
         start = time.monotonic()
+        session_seconds = 600 if spec["name"] in ("smoke", "public-gate") else CONFIG["session_seconds"]
         session = dict(swap_advisory=os.environ.get("SWAP_ADVISORY") == "yes", start=time.time(), before=first, offset=len(rows))
         state["sessions"].append(session)
         save(folder/"checkpoint.json", state)
@@ -130,7 +134,7 @@ def run(name=None, folder=None, *, wall_power=False):
                     if key != next_model():
                         session["stop"] = "model boundary"
                         break
-                    if stopping or time.monotonic()-start + 100 > CONFIG["session_seconds"]:
+                    if stopping or time.monotonic()-start + 100 > session_seconds:
                         session["stop"] = "manual or session limit"
                         break
                     before = sample()
@@ -142,8 +146,11 @@ def run(name=None, folder=None, *, wall_power=False):
                     rows.append(row)
                     print(row["task_id"], row["arm"], row["failure_stage"], row["elapsed_s"],
                           row["samples"][-1], flush=True)
-                    if stop_reason(rows) or not ready(row["samples"][-1]):
-                        session["stop"] = stop_reason(rows) or "resource or trial limit"
+                    stop = stop_reason(rows)
+                    if spec["name"] in ("smoke", "public-gate"):
+                        stop = stop or smoke_stop(rows)
+                    if stop or not ready(row["samples"][-1]):
+                        session["stop"] = stop or "resource or trial limit"
                         break
         except (ValueError, OSError, KeyError, TypeError, StopIteration, IndexError) as e:
             session["stop"] = str(e)

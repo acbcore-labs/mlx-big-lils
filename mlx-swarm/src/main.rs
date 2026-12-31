@@ -71,6 +71,9 @@ fn print_usage() {
          \x20 --no-planner          Skip planning (supply files or a unique symbol)\n\
          \x20 --no-planner-invariants  Omit advisory planner notes\n\
          \x20 --spec-probe          Probe a Python winner with spec-only JSON examples\n\
+         \x20 --public-gate         After a visible pass, run public examples and abstain on mismatch\n\
+         \x20 --public-examples <FILE>  Public example file installed only in the review worktree\n\
+         \x20 --public-probe <CMD>  Public probe command run only in the review worktree\n\
          \x20 --mutation-floor-pct <N>  Require static checks and 1..100% visible mutation kills (off by default)\n\
          \x20 --allow-test-edits    Permit test files within the selected scope\n\
          \x20 --visible-test-chars <N>  Test evidence cap (3600, 0 disables)\n\
@@ -169,6 +172,9 @@ struct ParsedArgs {
     allow_test_edits: bool,
     mutation_floor_pct: Option<u8>,
     spec_probe: bool,
+    public_gate: bool,
+    public_examples: Option<PathBuf>,
+    public_probe: Option<String>,
     visible_test_chars: Option<usize>,
     max_swap_mb: Option<u64>,
     audit_policy: Option<String>,
@@ -225,6 +231,9 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
         allow_test_edits: false,
         mutation_floor_pct: None,
         spec_probe: false,
+        public_gate: false,
+        public_examples: None,
+        public_probe: None,
         visible_test_chars: None,
         max_swap_mb: None,
         audit_policy: None,
@@ -370,6 +379,11 @@ fn parse_flags(args: &[String]) -> Result<ParsedArgs, String> {
             "--no-planner-invariants" => p.no_planner_invariants = true,
             "--allow-test-edits" => p.allow_test_edits = true,
             "--spec-probe" => p.spec_probe = true,
+            "--public-gate" => p.public_gate = true,
+            "--public-examples" => {
+                p.public_examples = Some(PathBuf::from(next_val(&mut i, "--public-examples")?))
+            }
+            "--public-probe" => p.public_probe = Some(next_val(&mut i, "--public-probe")?),
             "--mutation-floor-pct" => {
                 p.mutation_floor_pct = Some(
                     next_val(&mut i, flag)?
@@ -494,6 +508,13 @@ fn build_config(p: &ParsedArgs) -> Result<SwarmConfig, String> {
     cfg.no_planner_invariants |= p.no_planner_invariants;
     cfg.allow_test_edits |= p.allow_test_edits;
     cfg.spec_probe |= p.spec_probe;
+    cfg.public_gate |= p.public_gate;
+    if p.public_examples.is_some() {
+        cfg.public_examples = p.public_examples.clone();
+    }
+    if p.public_probe.is_some() {
+        cfg.public_probe = p.public_probe.clone();
+    }
     cfg.mutation_floor_pct = p.mutation_floor_pct.or(cfg.mutation_floor_pct);
     cfg.max_swap_mb = p.max_swap_mb.or(cfg.max_swap_mb);
     if let Some(cap) = p.visible_test_chars {

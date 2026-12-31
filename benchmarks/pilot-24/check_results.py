@@ -147,10 +147,40 @@ def check_probe(report, settings, flags, mutations):
     if peer:
         require(peer != probe["diff_id"] and any(e["event"] == "candidate" and e["passed"]
                 and e["diff_id"] == peer for e in before), "invalid peer")
-    if "error" not in report:
+    later_gate = any(e["event"] == "public_gate" for e in events[at+1:])
+    if "error" not in report and not later_gate:
         require(events[-1]["diff_id"] == probe["diff_id"] and events[-1]["reason"] == reason
                 and report["verdict"] == ("approved" if reason == "passed" else "abstained"),
                 "probe decision mismatch")
+    if later_gate:
+        require(reason == "passed", "public gate ran after a failed probe")
+    return True
+
+
+def check_public_gate(report, settings, flags, mutations, probed):
+    events = report["events"]
+    enabled = settings.get("public_gate", False)
+    require(type(enabled) is bool and ("--public-gate" not in flags or enabled), "public gate disabled")
+    checks = [e for e in events if e["event"] == "public_gate"]
+    verdict = report.get("verdict")
+    if not checks:
+        blocked = verdict == "rejected" or (mutations and mutations[0]["reason"] != "passed") or probed
+        require(not enabled or blocked, "public gate missing")
+        return False
+    require(enabled and len(checks) == 1, "unexpected public gate")
+    check = checks[0]
+    at = events.index(check)
+    require(any(e["event"] == "verification" and e.get("phase") == "final_replay"
+                and e["exit"] == 0 and e.get("diff_id") == check["diff_id"] for e in events[:at]),
+            "public gate without matching replay")
+    require(not any(e["event"] in ("attempt", "repair_started", "candidate", "inference")
+                    for e in events[at+1:]), "unexpected repair after public gate")
+    reason = check["reason"]
+    require(reason in ("passed", "public_mismatch", "public_unavailable"), "unknown public gate result")
+    if "error" not in report:
+        require(events[-1]["diff_id"] == check["diff_id"] and events[-1]["reason"] == reason
+                and report["verdict"] == ("approved" if reason == "passed" else "abstained"),
+                "public gate decision mismatch")
     return True
 
 
@@ -173,8 +203,9 @@ def check_mutation(report, settings, flags):
         else:
             require(verdict == "rejected", "execution error marked successful")
     probed = check_probe(report, settings, flags, checks)
+    gated = check_public_gate(report, settings, flags, checks, probed)
     if floor is None:
-        require(not checks and (probed or verdict != "abstained"), "unexpected mutation verdict")
+        require(not checks and (probed or gated or verdict != "abstained"), "unexpected mutation verdict")
         return
     require(type(floor) is int and 1 <= floor <= 100, "invalid mutation floor")
     require(verdict is not None, "missing final verdict")
@@ -203,8 +234,8 @@ def check_mutation(report, settings, flags):
         require(not static and reason in ("static_failed", "static_unavailable",
                                           "no_test_oracle", "unsupported_static_check"),
                 "unexpected static check result")
-    if probed or "error" in report:
-        return  # The probe or a subsequent execution error determined the outcome.
+    if probed or gated or "error" in report:
+        return  # The probe, public gate, or a subsequent execution error determined the outcome.
     expected = {"passed": "approved", "static_failed": "rejected"}.get(reason, "abstained")
     require(check["diff_id"] == final["diff_id"] and reason == final["reason"] and
             verdict == expected, "mutation decision mismatch")

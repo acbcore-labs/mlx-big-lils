@@ -87,6 +87,18 @@ def summarize(rows):
                 failures=dict(Counter(r["failure"]["primary"] for r in rows if r["failure"])))
 
 
+def smoke_stop(rows, expected=12):
+    solves = sum(r["verified_solve"] for r in rows)
+    remaining = expected - len(rows)
+    if remaining >= 0 and solves + remaining < 3:
+        return "solves stay below 3/12"
+    approvals = sum(r["verdict"] == "approved" for r in rows)
+    wrong = sum(r["false_accept"] for r in rows)
+    if approvals >= 4 and wrong / approvals > 0.50:
+        return "wrong approvals exceed 50%"
+    return None
+
+
 def stop_reason(rows):
     for arm in sorted({r["arm"] for r in rows}):
         group = [r for r in rows if r["arm"] == arm]
@@ -126,6 +138,17 @@ def score(name, rows, expected):
             elif solves["E"] >= 8 and solves["A"] < 6:
                 reason += " Transfer useful assistance into autonomous mechanisms."
     details = {}
+    if name in ("smoke", "public-gate"):
+        gate = smoke_stop(rows, expected)
+        if not reason:
+            reason = gate
+        if not reason and len(rows) == expected:
+            summary = summarize(rows)
+            passed = summary["solves"] >= 3 and (summary["wrong_rate"] is None or summary["wrong_rate"] <= 0.50)
+            outcome = "PASS" if passed else "FAIL"
+            reason = "smoke gates " + ("met" if passed else "missed")
+        elif reason:
+            outcome = "FAIL"
     if name == "verification":
         from verification import calibration
         policies = calibration(rows)

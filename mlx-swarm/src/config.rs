@@ -57,6 +57,9 @@ pub struct SwarmConfig {
     pub allow_test_edits: bool,
     pub mutation_floor_pct: Option<u8>,
     pub spec_probe: bool,
+    pub public_gate: bool,
+    pub public_examples: Option<PathBuf>,
+    pub public_probe: Option<String>,
     pub visible_test_chars: usize,
     pub max_swap_mb: Option<u64>,
     pub caller_check: bool,
@@ -154,6 +157,9 @@ impl Default for SwarmConfig {
             allow_test_edits: false,
             mutation_floor_pct: None,
             spec_probe: false,
+            public_gate: false,
+            public_examples: None,
+            public_probe: None,
             visible_test_chars: 3600,
             max_swap_mb: None,
             audit_mode: AuditMode::Repair,
@@ -320,6 +326,22 @@ impl SwarmConfig {
             }
             if let Some(value) = val.get("spec_probe") {
                 cfg.spec_probe = value.as_bool().ok_or("spec_probe must be boolean")?;
+            }
+            if let Some(value) = val.get("public_gate") {
+                cfg.public_gate = value.as_bool().ok_or("public_gate must be boolean")?;
+            }
+            if let Some(value) = val.get("public_examples") {
+                cfg.public_examples = Some(PathBuf::from(
+                    value.as_str().ok_or("public_examples must be a string")?,
+                ));
+            }
+            if let Some(value) = val.get("public_probe") {
+                cfg.public_probe = Some(
+                    value
+                        .as_str()
+                        .ok_or("public_probe must be a string")?
+                        .into(),
+                );
             }
             if val.get("mutation_floor_pct").is_some() {
                 let n = limit("mutation_floor_pct")?;

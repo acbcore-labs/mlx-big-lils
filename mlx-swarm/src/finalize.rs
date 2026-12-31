@@ -304,6 +304,9 @@ pub fn decide(
             return Ok((FinalVerdict::Abstained(reason), measured));
         }
     }
+    if let Some(reason) = crate::public_gate::review(cfg, root, base, cmd, &patch) {
+        return Ok((FinalVerdict::Abstained(reason), measured));
+    }
     let approved = approve_patch(patch, audit).map_err(|_| "review blocked")?;
     Ok((FinalVerdict::Approved(approved), measured))
 }

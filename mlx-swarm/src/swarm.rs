@@ -86,6 +86,9 @@ pub fn execute_swarm(
             ("no_planner_invariants", cfg.no_planner_invariants.into()),
             ("allow_test_edits", cfg.allow_test_edits.into()),
             ("spec_probe", cfg.spec_probe.into()),
+            ("public_gate", cfg.public_gate.into()),
+            ("public_examples", cfg.public_examples.is_some().into()),
+            ("public_probe", cfg.public_probe.is_some().into()),
             (
                 "mutation_floor_pct",
                 cfg.mutation_floor_pct
@@ -352,6 +355,7 @@ fn deep_stages(
         stage_cfg.oracle_cmd = Some(cfg.milestone_oracles.get(&m.id).unwrap_or(&cmd).clone());
         stage_cfg.challenge_cmd = None; // cross-milestone contracts are checked on the combined patch
         stage_cfg.spec_probe = false;
+        stage_cfg.public_gate = false;
         stage_cfg.mutation_floor_pct = None; // score only the cumulative patch
         stage_cfg.enable_auditor = false; // Audit the full cumulative diff at the end
 

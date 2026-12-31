@@ -2759,5 +2759,260 @@ fn cli_parses_evidence_and_planning_policies() {
     assert!(usage.contains("--evidence-policy <default|map|diagnostic|repository>\n"));
     assert!(usage.contains("--planning-policy <auto|direct|existing|grounded>\n"));
     assert!(usage.contains("--context-policy <legacy|bounded>\n"));
+    assert!(usage.contains("--public-gate"));
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+fn write_public_examples(name: &str, body: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "mlx-public-examples-{name}-{}-{}.py",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    ));
+    fs::write(&path, body).unwrap();
+    path
+}
+
+fn public_fixture(
+    name: &str,
+    url: String,
+    source: &str,
+    visible: &str,
+    examples: &str,
+) -> (SwarmConfig, PathBuf) {
+    let mut cfg = python_run_config(name, url);
+    cfg.strategy = mlx_swarm::execution::Strategy::Single;
+    cfg.workers = 1;
+    cfg.max_repairs = 1;
+    cfg.enable_planner = false;
+    cfg.enable_auditor = false;
+    cfg.apply_winner = true;
+    cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+    cfg.public_gate = true;
+    fs::write(cfg.repo_root.join("a.py"), "def unused():\n    return 0\n").unwrap();
+    fs::write(cfg.repo_root.join("impl.py"), source).unwrap();
+    fs::write(cfg.repo_root.join("test_visible.py"), visible).unwrap();
+    run_git(&cfg.repo_root, &["add", "."]);
+    run_git(&cfg.repo_root, &["commit", "-m", "public-gate fixture"]);
+    let examples_path = write_public_examples(name, examples);
+    cfg.public_examples = Some(examples_path.clone());
+    (cfg, examples_path)
+}
+
+#[test]
+fn public_gate_default_stays_off_and_json_can_enable_it() {
+    assert!(!SwarmConfig::default().public_gate);
+    let dir = make_temp_git_repo("public-gate-config");
+    let path = dir.join("config.json");
+    fs::write(&path, "{\"public_gate\":true}").unwrap();
+    assert!(SwarmConfig::load(Some(&path)).unwrap().public_gate);
+    fs::write(&path, "{\"public_gate\":\"yes\"}").unwrap();
+    assert!(SwarmConfig::load(Some(&path)).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn public_gate_abstains_or_keeps_modeled_field_patches() {
+    let cases = [
+        (
+            "trial-006",
+            "def policy_metrics(events):\n    audit_policy = None\n    winner_audit = None\n    repaired = False\n    caller_inconclusive = False\n    for event in events:\n        if event.get('event') == 'settings':\n            audit_policy = event.get('audit_policy')\n            if audit_policy is not None:\n                break\n        elif event.get('event') == 'winner_audit':\n            winner_audit = event.get('status')\n            break\n        elif event.get('event') == 'caller_inconclusive':\n            caller_inconclusive = True\n        elif event.get('event') == 'post_audit_repair':\n            repaired = True\n    return dict(audit_policy=audit_policy, winner_audit=winner_audit, repaired=repaired, caller_inconclusive=caller_inconclusive)\n",
+            "from impl import policy_metrics\nassert policy_metrics([]) == dict(audit_policy=None, winner_audit=None, caller_inconclusive=False, repaired=False)\n",
+            "from impl import policy_metrics\nevents = [dict(event='settings', audit_policy=p) for p in ('a','b')]\nevents += [dict(event='winner_audit', status=s) for s in ('x','y')]\nevents += [dict(event='post_audit_repair'), dict(event='caller_inconclusive')]\nassert policy_metrics(events) == dict(audit_policy='a', winner_audit='x', repaired=True, caller_inconclusive=True)\n",
+            "abstained",
+            "public_mismatch",
+        ),
+        (
+            "trial-057",
+            "def expected(spec):\n    role = spec.get('role')\n    a, b = spec['formula']\n    if role == 'plan':\n        return 'def plan():\\n    return (0, 1, 2, 3, 4, 5)\\n'\n    return f'def quote(x):\\n    return x * {a} + {b}\\n'\n",
+            "from impl import expected\nassert expected(dict(role='quote', formula=[2,3])) == 'def quote(x):\\n    return x * 2 + 3\\n'\n",
+            "from impl import expected\nfor order in ([], ['a'], [4, 2, 4]):\n    assert expected(dict(role='plan', order=order)) == f'def plan():\\n    return {tuple(order)!r}\\n'\n",
+            "abstained",
+            "public_mismatch",
+        ),
+        (
+            "trial-010",
+            "def verify(source):\n    if not isinstance(source, str):\n        raise ValueError('source must be a string')\n    return source == 'ok'\n",
+            "from impl import verify\nassert verify('ok') is True\nassert verify('no') is False\n",
+            "from impl import verify\nassert verify(None) is False\nassert verify(b'x') is False\n",
+            "abstained",
+            "public_mismatch",
+        ),
+        (
+            "trial-056",
+            "def expected(spec):\n    role = spec.get('role')\n    if role == 'plan':\n        return 'def plan():\\n    return ' + repr(tuple(spec.get('order', []))) + '\\n'\n    formula = spec.get('formula', [0, 0])\n    a, b = formula\n    return 'def quote(x):\\n    return x * ' + repr(a) + ' + ' + repr(b) + '\\n'\n",
+            "from impl import expected\nassert expected(dict(role='quote', formula=[2,3])) == 'def quote(x):\\n    return x * 2 + 3\\n'\n",
+            "from impl import expected\nfor order in ([], ['a'], [4, 2, 4]):\n    assert expected(dict(role='plan', order=order)) == f'def plan():\\n    return {tuple(order)!r}\\n'\n",
+            "approved",
+            "passed",
+        ),
+    ];
+    for (name, source, visible, examples, verdict, reason) in cases {
+        let body = source.to_string();
+        let (url, stop, server) =
+            start_mock_http(move |_| reply(&format!("```python\n{body}```"), "stop")).unwrap();
+        let (cfg, examples_path) = public_fixture(
+            name,
+            url,
+            "raise NotImplementedError('stub')\n",
+            visible,
+            examples,
+        );
+        let before = fs::read(cfg.repo_root.join("test_visible.py")).unwrap();
+        let result =
+            swarm::execute_swarm(&cfg, "implement the public contract", &["impl.py".into()])
+                .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(result.verdict.label(), verdict, "{name}");
+        assert_eq!(result.verdict.reason(), reason, "{name}");
+        assert_eq!(result.applied, verdict == "approved", "{name}");
+        assert_eq!(
+            fs::read(cfg.repo_root.join("test_visible.py")).unwrap(),
+            before,
+            "{name}"
+        );
+        assert!(!cfg.repo_root.join("test_hidden.py").exists(), "{name}");
+        let events = run_events(&cfg);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("event").unwrap().as_str() == Some("public_gate"))
+                .count(),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("event").unwrap().as_str() == Some("inference"))
+                .count(),
+            1,
+            "{name}"
+        );
+        fs::remove_file(examples_path).ok();
+        fs::remove_dir_all(cfg.repo_root).unwrap();
+    }
+}
+
+#[test]
+fn public_gate_unavailable_on_crash_or_timeout_and_never_promotes_visible_fail() {
+    let (url, stop, server) =
+        start_mock_http(|_| reply("```python\ndef value():\n    return 1\n```", "stop")).unwrap();
+    let mut cfg = python_run_config("public-crash", url);
+    cfg.strategy = mlx_swarm::execution::Strategy::Single;
+    cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+    cfg.public_gate = true;
+    cfg.public_probe = Some("python3 -c 'raise SystemExit(2)'".into());
+    fs::write(
+        cfg.repo_root.join("test_visible.py"),
+        "import a\nassert a.value() == 1\n",
+    )
+    .unwrap();
+    fs::write(cfg.repo_root.join("a.py"), "def value():\n    return 0\n").unwrap();
+    let crashed = swarm::execute_swarm(&cfg, "fix value", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(crashed.verdict.reason(), "public_unavailable");
+    assert!(!crashed.applied);
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+
+    let (url, stop, server) =
+        start_mock_http(|_| reply("```python\ndef value():\n    return 1\n```", "stop")).unwrap();
+    let mut cfg = python_run_config("public-timeout", url);
+    cfg.strategy = mlx_swarm::execution::Strategy::Single;
+    cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+    cfg.public_gate = true;
+    cfg.public_probe = Some("sleep 8".into());
+    fs::write(
+        cfg.repo_root.join("test_visible.py"),
+        "import a\nassert a.value() == 1\n",
+    )
+    .unwrap();
+    fs::write(cfg.repo_root.join("a.py"), "def value():\n    return 0\n").unwrap();
+    let timed = swarm::execute_swarm(&cfg, "fix value", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(timed.verdict.reason(), "public_unavailable");
+    assert!(!timed.applied);
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+
+    let (url, stop, server) =
+        start_mock_http(|_| reply("```python\ndef value():\n    return 0\n```", "stop")).unwrap();
+    let mut cfg = python_run_config("public-visible-fail", url);
+    cfg.strategy = mlx_swarm::execution::Strategy::Single;
+    cfg.max_repairs = 1;
+    cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+    cfg.public_gate = true;
+    cfg.public_probe = Some("python3 -c 'raise SystemExit(0)'".into());
+    fs::write(
+        cfg.repo_root.join("test_visible.py"),
+        "import a\nassert a.value() == 1\n",
+    )
+    .unwrap();
+    fs::write(cfg.repo_root.join("a.py"), "def value():\n    return 0\n").unwrap();
+    let failed = swarm::execute_swarm(&cfg, "fix value", &["a.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(failed.verdict.label(), "rejected");
+    assert_ne!(failed.verdict.reason(), "public_mismatch");
+    assert!(!failed.applied);
+    let events = run_events(&cfg);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.get("event").unwrap().as_str() == Some("public_gate"))
+            .count(),
+        0
+    );
+    fs::remove_dir_all(cfg.repo_root).unwrap();
+}
+
+#[test]
+fn public_gate_off_keeps_visible_approval() {
+    let (url, stop, server) = start_mock_http(|_| {
+        reply(
+            "```python\ndef policy_metrics(events):\n    return dict(audit_policy=None, winner_audit=None, repaired=False, caller_inconclusive=False)\n```",
+            "stop",
+        )
+    })
+    .unwrap();
+    let mut cfg = python_run_config("public-off", url);
+    cfg.strategy = mlx_swarm::execution::Strategy::Single;
+    cfg.oracle_cmd = Some("python3 -B test_visible.py".into());
+    cfg.public_gate = false;
+    fs::write(
+        cfg.repo_root.join("impl.py"),
+        "def policy_metrics(events):\n    raise NotImplementedError('stub')\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.repo_root.join("test_visible.py"),
+        "from impl import policy_metrics\nassert policy_metrics([])['audit_policy'] is None\n",
+    )
+    .unwrap();
+    let examples = write_public_examples(
+        "off",
+        "from impl import policy_metrics\nassert policy_metrics([{'event':'winner_audit','status':'x'}])['winner_audit']=='x'\n",
+    );
+    cfg.public_examples = Some(examples.clone());
+    let result =
+        swarm::execute_swarm(&cfg, "implement policy_metrics", &["impl.py".into()]).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert_eq!(result.verdict.label(), "approved");
+    assert!(result.applied);
+    let events = run_events(&cfg);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.get("event").unwrap().as_str() == Some("public_gate"))
+            .count(),
+        0
+    );
+    fs::remove_file(examples).ok();
     fs::remove_dir_all(cfg.repo_root).unwrap();
 }
